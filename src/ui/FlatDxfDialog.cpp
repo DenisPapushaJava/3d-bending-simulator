@@ -8,9 +8,10 @@
 #include "bending/ui/Preferences.h"
 
 #include <QButtonGroup>
-#include <QCheckBox>
+#include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGridLayout>
@@ -23,6 +24,9 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScreen>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStringList>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
@@ -30,12 +34,18 @@
 #include <QWidgetAction>
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace bending::ui {
 namespace {
 constexpr auto layerKey = "flatDxf/bendLayerName";
 constexpr auto legacyLayerKey = "flatDxf/bendLayer";
 constexpr auto colorKey = "flatDxf/bendColor";
+constexpr auto markCountKey = "flatDxf/bendMarkCount";
+constexpr auto notchDiameterKey = "flatDxf/bendNotchDiameterMm";
+constexpr double defaultNotchDiameterMm = 2.;
+
+enum class BendMarking { Off, Full, Marks, Notches };
 
 struct BendColor {
     int aci;
@@ -93,7 +103,9 @@ void FlatDxfDialog::refreshSize() {
                        : QString{});
 }
 void FlatDxfDialog::keyPressEvent(QKeyEvent *event) {
-    if (event->key() == Qt::Key_Escape) {
+    const auto key = event->key();
+    // An editor can commit its value and still pass Enter to the dialog.
+    if (key == Qt::Key_Escape || key == Qt::Key_Return || key == Qt::Key_Enter) {
         event->accept();
         return;
     }
@@ -176,35 +188,73 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     auto *openFolder = new QPushButton(QStringLiteral("Открыть папку"), this);
     openFolder->setObjectName(QStringLiteral("flatDxfOpenFolder"));
     openFolder->hide();
-    connect(openFolder, &QPushButton::clicked, this, [this, status, &controller] {
-        const auto &saved = controller.dxfExport();
-        if (!saved)
-            return;
-        const QFileInfo file(saved->path);
-        if (!file.isAbsolute() || !file.isFile()) {
-            const auto message = QStringLiteral("Сохранённый DXF не найден.");
-            status->setText(message);
-            auto *warning = new QMessageBox(QMessageBox::Warning, windowTitle(), message,
-                                            QMessageBox::Ok, this);
-            warning->setObjectName(QStringLiteral("flatDxfMissingFile"));
-            warning->setAttribute(Qt::WA_DeleteOnClose);
-            warning->button(QMessageBox::Ok)->setText(QStringLiteral("ОК"));
-            warning->open();
-        } else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(file.absolutePath()))) {
-            status->setText(QStringLiteral("Не удалось открыть папку сохранения."));
-        } else {
-            status->setText(QStringLiteral("DXF сохранён."));
-        }
-    });
     auto *size = size_ = new QLabel(this);
     size->setWordWrap(true);
     layout->addRow(size);
 
-    auto *bends = new QCheckBox(QStringLiteral("Добавить линии гиба"), this);
-    bends->setChecked(!planar && (!savedExport || savedExport->includeBends));
-    bends->setEnabled(!planar);
-    layout->addRow(bends);
     const auto settings = preferences();
+    auto *bendMode = new QComboBox(this);
+    bendMode->setObjectName(QStringLiteral("flatDxfBendMode"));
+    bendMode->addItem(QStringLiteral("Без разметки"), int(BendMarking::Off));
+    bendMode->addItem(QStringLiteral("Сплошные линии"), int(BendMarking::Full));
+    bendMode->addItem(QStringLiteral("Короткие метки"), int(BendMarking::Marks));
+    bendMode->addItem(QStringLiteral("Метки-вырезы"), int(BendMarking::Notches));
+    const auto previousMarkCount = savedExport ? savedExport->bendMarkCount : 0;
+    const auto *previousNotchDiameter = savedExport && savedExport->bendNotchDiameterMm
+                                            ? &*savedExport->bendNotchDiameterMm
+                                            : nullptr;
+    auto defaultMode = BendMarking::Full;
+    if (planar)
+        defaultMode = BendMarking::Off;
+    else if (previousNotchDiameter)
+        defaultMode = BendMarking::Notches;
+    else if (savedExport && !savedExport->includeBends)
+        defaultMode = BendMarking::Off;
+    else if (previousMarkCount >= 2)
+        defaultMode = BendMarking::Marks;
+    bendMode->setCurrentIndex(bendMode->findData(int(defaultMode)));
+    bendMode->setEnabled(!planar);
+    auto *bendModeLabel = new QLabel(QStringLiteral("Разметка гибов"), sidebar);
+    bendModeLabel->setBuddy(bendMode);
+    layout->addRow(bendModeLabel);
+    layout->addRow(bendMode);
+    const auto parameterRow = layout->rowCount();
+    auto *markCount = new QSpinBox(this);
+    markCount->setObjectName(QStringLiteral("flatDxfBendMarkCount"));
+    markCount->setKeyboardTracking(false);
+    const auto initialMarkCount = previousMarkCount >= 2
+                                      ? previousMarkCount
+                                      : std::max(2, settings->value(markCountKey, 2).toInt());
+    markCount->setRange(2, initialMarkCount);
+    markCount->setValue(initialMarkCount);
+    markCount->setToolTip(QStringLiteral("До указанного числа меток на гиб. "
+                                         "Длина метки — 15 мм. Зазор до реза — не менее 1 мм, "
+                                         "между метками — не менее 5 мм."));
+    auto *markCountLabel = new QLabel(QStringLiteral("Меток на гиб"), sidebar);
+    markCountLabel->setBuddy(markCount);
+    markCountLabel->hide();
+    markCount->hide();
+    auto *notchDiameter = new QDoubleSpinBox(this);
+    notchDiameter->setObjectName(QStringLiteral("flatDxfBendNotchDiameter"));
+    notchDiameter->setKeyboardTracking(false);
+    notchDiameter->setDecimals(2);
+    notchDiameter->setRange(.01, 1.e8);
+    notchDiameter->setSingleStep(.1);
+    notchDiameter->setSuffix(QStringLiteral(" мм"));
+    const auto initialDiameter =
+        previousNotchDiameter
+            ? *previousNotchDiameter
+            : settings->value(notchDiameterKey, defaultNotchDiameterMm).toDouble();
+    notchDiameter->setValue(std::isfinite(initialDiameter) &&
+                                    initialDiameter >= notchDiameter->minimum() &&
+                                    initialDiameter <= notchDiameter->maximum()
+                                ? initialDiameter
+                                : defaultNotchDiameterMm);
+    notchDiameter->setToolTip(QStringLiteral("Диаметр основной дуги. Переходы к кромке R0,2 мм."));
+    auto *notchDiameterLabel = new QLabel(QStringLiteral("Диаметр ⌀"), sidebar);
+    notchDiameterLabel->setBuddy(notchDiameter);
+    notchDiameterLabel->hide();
+    notchDiameter->hide();
     const auto defaultLayer = FlatDxfOptions{}.bendLayer;
     auto savedLayer = settings->value(layerKey).toString();
     if (!settings->contains(layerKey)) {
@@ -215,6 +265,7 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     if (savedExport)
         savedLayer = QString::fromStdString(savedExport->bendLayer);
     auto *layer = new QLineEdit(validBendLayer(savedLayer) ? savedLayer : defaultLayer, this);
+    layer->setObjectName(QStringLiteral("flatDxfBendLayer"));
     layer->setMaxLength(63);
     layer->setToolTip(QStringLiteral("Латинские буквы, цифры, дефис и подчёркивание"));
     layout->addRow(QStringLiteral("Слой"), layer);
@@ -298,31 +349,95 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
         return inputsCurrent() ? controller.dxfFlatPattern() : nullptr;
     };
     const auto saveDialogName = QStringLiteral("flatDxfFileDialog");
+    const auto marking = [bendMode] {
+        return static_cast<BendMarking>(bendMode->currentData().toInt());
+    };
     const auto options = [=] {
-        return FlatDxfOptions{bends->isChecked(), layer->text().trimmed(), colors->checkedId()};
+        const auto mode = marking();
+        return FlatDxfOptions{
+            mode == BendMarking::Full || mode == BendMarking::Marks, layer->text().trimmed(),
+            colors->checkedId(), mode == BendMarking::Marks ? markCount->value() : 0,
+            mode == BendMarking::Notches ? std::optional{notchDiameter->value()} : std::nullopt};
+    };
+    const auto setParameter = [=](BendMarking mode) {
+        QWidget *wanted = mode == BendMarking::Marks     ? static_cast<QWidget *>(markCount)
+                          : mode == BendMarking::Notches ? notchDiameter
+                                                         : nullptr;
+        const auto *item = layout->itemAt(parameterRow, QFormLayout::FieldRole);
+        auto *currentField = item ? item->widget() : nullptr;
+        if (currentField == wanted)
+            return;
+        // Recreate the layout row because unhiding it can retain zero height.
+        if (currentField == markCount || currentField == notchDiameter) {
+            const QSignalBlocker blocker(currentField);
+            layout->labelForField(currentField)->hide();
+            currentField->hide();
+            const auto row = layout->takeRow(currentField);
+            delete row.labelItem;
+            delete row.fieldItem;
+        }
+        if (wanted) {
+            auto *label = wanted == markCount ? markCountLabel : notchDiameterLabel;
+            layout->insertRow(parameterRow, label, wanted);
+            label->show();
+            wanted->show();
+        }
+    };
+    const auto setExportStatus = [status](QString message, const DxfBendMarkLayout *marks) {
+        if (marks && marks->maximumCount >= 2 && !marks->unmarkedBends.empty()) {
+            QStringList names;
+            for (const auto index : marks->unmarkedBends) {
+                if (index >= application::maximumFlatBendSegments) {
+                    names.push_back(QStringLiteral("гибы без номера"));
+                    break;
+                }
+                names.push_back(QStringLiteral("B%1").arg(index + 1, 2, 10, QLatin1Char('0')));
+            }
+            message += QStringLiteral("\nБез меток — %1").arg(names.join(QStringLiteral(", ")));
+        }
+        status->setText(message);
     };
     const auto refresh = [=, &controller, this] {
         const auto flat = current();
         const auto profile = flat ? flat->info().cutProfile : nullptr;
+        preview->setPattern(profile ? flat : nullptr);
+        const auto mode = marking();
+        const bool useMarks = mode == BendMarking::Marks;
+        const bool useNotches = mode == BendMarking::Notches;
+        const auto *marks = useMarks && profile ? &preview->bendMarkLayout() : nullptr;
+        const bool validMarks = !useMarks || (marks && marks->maximumCount >= 2);
+        setParameter(mode);
+        markCount->setEnabled(useMarks && validMarks);
+        if (marks) {
+            const QSignalBlocker blocker(markCount);
+            markCount->setMaximum(std::max(2, marks->maximumCount));
+        }
         const auto selected = options();
+        const auto *notches = preview->setBendNotches(selected.bendNotchDiameterMm);
+        const bool validNotches = !useNotches || (notches && notches->exterior);
+        notchDiameter->setEnabled(useNotches && profile);
         const auto &saved = controller.dxfExport();
         const bool useBends = selected.includeBends;
-        const bool validLayer = !useBends || validBendLayer(layer->text().trimmed());
+        const bool validLayer = !useBends || validBendLayer(selected.bendLayer);
+        const bool canSave = profile && validLayer && validMarks && validNotches;
         const bool showExport =
-            profile && validLayer && saved && saved->includeBends == useBends &&
+            canSave && saved && saved->includeBends == useBends &&
+            saved->bendNotchDiameterMm == selected.bendNotchDiameterMm &&
             (!useBends || (saved->bendLayer == selected.bendLayer.toStdString() &&
-                           saved->bendColor == selected.bendColor));
+                           saved->bendColor == selected.bendColor &&
+                           saved->bendMarkCount == selected.bendMarkCount));
         openFolder->setVisible(showExport);
         if (showExport)
             openFolder->setToolTip(QDir::toNativeSeparators(QFileInfo(saved->path).filePath()));
-        preview->setPattern(profile ? flat : nullptr);
-        preview->setBends(useBends, QColor::fromRgb(bendColor(colors->checkedId()).rgb));
+        preview->setBends(useBends && validMarks,
+                          QColor::fromRgb(bendColor(selected.bendColor).rgb),
+                          selected.bendMarkCount);
         fit->setEnabled(bool(profile));
         measure->setEnabled(bool(profile));
         if (!profile)
             measure->setChecked(false);
         refreshSize();
-        save->setEnabled(profile && validLayer);
+        save->setEnabled(canSave);
         layer->setEnabled(useBends);
         color->setEnabled(useBends);
         if (!inputsCurrent())
@@ -339,23 +454,74 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
             status->setText(QStringLiteral("Не удалось подтвердить контуры сквозной резки."));
         else if (!validLayer)
             status->setText(QStringLiteral("Укажите допустимое имя слоя гибов."));
-        else if (showExport) {
-            const QFileInfo file(saved->path);
-            status->setText(file.isAbsolute() && file.isFile()
-                                ? QStringLiteral("DXF сохранён.")
-                                : QStringLiteral("Сохранённый DXF не найден."));
+        else if (!validMarks) {
+            const auto problem = marks && !marks->unmarkedBends.empty()
+                                     ? QStringLiteral("Две метки не помещаются ни на одном гибе.")
+                                     : QStringLiteral("Не удалось подтвердить короткие метки.");
+            status->setText(problem +
+                            QStringLiteral("\nВыберите сплошные линии или экспорт без разметки."));
+        } else if (!validNotches) {
+            const auto limited = notches ? notches->limitingBend : std::nullopt;
+            const auto problem = limited && *limited < application::maximumFlatBendSegments
+                                     ? QStringLiteral("Нельзя разместить вырезы для гиба B%1.")
+                                           .arg(*limited + 1, 2, 10, QLatin1Char('0'))
+                                     : QStringLiteral("Не удалось подтвердить вырезы на контуре.");
+            using Failure = DxfBendNotchLayout::Failure;
+            auto hint = QStringLiteral("\nВыберите другой режим.");
+            if (notches && notches->failure == Failure::Clearance &&
+                notchDiameter->value() > notchDiameter->minimum() &&
+                preview->canFitBendNotches(notchDiameter->minimum()))
+                hint = QStringLiteral("\nУменьшите диаметр или выберите другой режим.");
+            else if (notches && notches->failure == Failure::Crossing)
+                hint = QStringLiteral("\nПроверьте, что концы оси пересекают прямые кромки, "
+                                      "или выберите другой режим.");
+            status->setText(problem + hint);
         } else {
-            auto message = QStringLiteral("Контуры резки в слое 0 · 1:1, мм");
-            if (planar)
-                message.prepend(QStringLiteral("Деталь без гибов\n"));
-            if (profile->midThickness)
-                message += QStringLiteral("\nРасчётный контур по середине толщины");
-            if (profile->blindOpenings)
-                message +=
-                    QStringLiteral("\nГлухих вырезов исключено: %1").arg(profile->blindOpenings);
-            status->setText(message);
+            QString message;
+            if (showExport) {
+                const QFileInfo file(saved->path);
+                message = file.isAbsolute() && file.isFile()
+                              ? QStringLiteral("DXF сохранён.")
+                              : QStringLiteral("Сохранённый DXF не найден.");
+            } else {
+                message = QStringLiteral("Контуры резки в слое 0 · 1:1, мм");
+                if (planar)
+                    message.prepend(QStringLiteral("Деталь без гибов\n"));
+                if (marks)
+                    message += QStringLiteral("\nМетки по 15 мм · до %1 на гиб")
+                                   .arg(selected.bendMarkCount);
+                if (useNotches)
+                    message += QStringLiteral("\nМетки-вырезы входят в контур резки");
+                if (profile->midThickness)
+                    message += QStringLiteral("\nРасчётный контур по середине толщины");
+                if (profile->blindOpenings)
+                    message += QStringLiteral("\nГлухих вырезов исключено: %1")
+                                   .arg(profile->blindOpenings);
+            }
+            setExportStatus(std::move(message), marks);
         }
     };
+    connect(openFolder, &QPushButton::clicked, this, [=, this, &controller] {
+        const auto &saved = controller.dxfExport();
+        if (!saved)
+            return;
+        const auto *marks = marking() == BendMarking::Marks ? &preview->bendMarkLayout() : nullptr;
+        const QFileInfo file(saved->path);
+        if (!file.isAbsolute() || !file.isFile()) {
+            const auto message = QStringLiteral("Сохранённый DXF не найден.");
+            setExportStatus(message, marks);
+            auto *warning = new QMessageBox(QMessageBox::Warning, windowTitle(), message,
+                                            QMessageBox::Ok, this);
+            warning->setObjectName(QStringLiteral("flatDxfMissingFile"));
+            warning->setAttribute(Qt::WA_DeleteOnClose);
+            warning->button(QMessageBox::Ok)->setText(QStringLiteral("ОК"));
+            warning->open();
+        } else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(file.absolutePath()))) {
+            setExportStatus(QStringLiteral("Не удалось открыть папку сохранения."), marks);
+        } else {
+            setExportStatus(QStringLiteral("DXF сохранён."), marks);
+        }
+    });
     auto *rebuildTimer = new QTimer(this);
     rebuildTimer->setSingleShot(true);
     connect(rebuildTimer, &QTimer::timeout, this, [=, this, &controller] {
@@ -389,7 +555,9 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                     !rebuildTimer->isActive())
                     rebuildTimer->start(0);
             });
-    connect(bends, &QCheckBox::toggled, this, refresh);
+    connect(bendMode, &QComboBox::currentIndexChanged, this, refresh);
+    connect(markCount, &QSpinBox::valueChanged, this, refresh);
+    connect(notchDiameter, &QDoubleSpinBox::valueChanged, this, refresh);
     connect(layer, &QLineEdit::textChanged, this, refresh);
     connect(colors, &QButtonGroup::idClicked, this, refresh);
     connect(save, &QPushButton::clicked, this, [=, this, &controller] {
@@ -413,15 +581,22 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                     return;
                 }
                 rememberFlatDxfDirectory(path);
-                if (selected.includeBends) {
+                if (selected.includeBends || selected.bendNotchDiameterMm) {
                     auto saved = preferences();
-                    saved->setValue(layerKey, selected.bendLayer);
-                    saved->setValue(colorKey, selected.bendColor);
+                    if (selected.includeBends) {
+                        saved->setValue(layerKey, selected.bendLayer);
+                        saved->setValue(colorKey, selected.bendColor);
+                        if (selected.bendMarkCount)
+                            saved->setValue(markCountKey, selected.bendMarkCount);
+                    }
+                    if (selected.bendNotchDiameterMm)
+                        saved->setValue(notchDiameterKey, *selected.bendNotchDiameterMm);
                     saved->sync();
                 }
                 controller.recordDxfExport({QFileInfo(path).filesystemAbsoluteFilePath(),
                                             selected.includeBends, selected.bendLayer.toStdString(),
-                                            selected.bendColor});
+                                            selected.bendColor, selected.bendMarkCount,
+                                            selected.bendNotchDiameterMm});
                 refresh();
             });
     });

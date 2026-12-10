@@ -1,3 +1,4 @@
+#include "FlatDxfDialog.h"
 #include "FlatDxfExport.h"
 #include "FlatDxfGeometry.h"
 #include "FlatDxfPreview.h"
@@ -13,8 +14,8 @@
 #include "bending/viewer/ViewerWidget.h"
 #include <QAction>
 #include <QApplication>
-#include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -38,11 +39,14 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QTextBrowser>
 #include <QTextDocumentFragment>
 #include <QThread>
 #include <QToolButton>
+#include <QUrl>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -211,6 +215,530 @@ void sharedFlatWorkflow(const QString &sample) {
     check(c.session().document() && !c.flatPattern() && !c.flatPatternError(),
           "Opening another document reused the old flat job");
 }
+QByteArray readDxfTestFile(const QString &path) {
+    QFile file(path);
+    check(file.open(QIODevice::ReadOnly), "Cannot read the DXF marking fixture");
+    return file.readAll();
+}
+QStringList dxfGeometryEntities(const QByteArray &bytes, const QString &layer) {
+    const auto dxf = QString::fromLatin1(unpaddedDxfTags(bytes));
+    const QRegularExpression pattern(
+        QStringLiteral("\\n0\\n(LINE|ARC|CIRCLE)\\n5\\n[^\\n]+\\n330\\n[^\\n]+\\n100\\n"
+                       "AcDbEntity\\n8\\n%1\\n(.*?)(?=\\n0\\n(?:LINE|ARC|CIRCLE|ENDSEC)\\n)")
+            .arg(layer),
+        QRegularExpression::DotMatchesEverythingOption);
+    QStringList result;
+    auto matches = pattern.globalMatch(dxf);
+    while (matches.hasNext()) {
+        const auto entity = matches.next();
+        result.push_back(entity.captured(1) + '\n' + entity.captured(2));
+    }
+    return result;
+}
+
+void checkShortDxfMarks() {
+    constexpr double tolerance = 1.e-6;
+    const auto near = [](double a, double b) { return std::abs(a - b) < tolerance; };
+    auto profile = std::make_shared<application::FlatCutProfile>();
+    const application::FlatCutLoop outer{
+        {{{0, 0, 0}}, {{102, 0, 0}}, {{102, 30, 0}}, {{0, 30, 0}}}};
+    profile->loops = {outer};
+    application::FlatPatternInfo flat;
+    flat.cutProfile = profile;
+    flat.bends = {{0, {-10, 15, 0}, {112, 15, 0}, {}, 1, 1, 2, .5, 5}};
+
+    const auto checkMarks = [&](const ui::DxfBendMarkLayout &layout, int count) {
+        auto marks = layout.lines(count);
+        check(marks.size() == static_cast<std::size_t>(count), "Incorrect short DXF mark count");
+        std::sort(marks.begin(), marks.end(),
+                  [](const QLineF &a, const QLineF &b) { return a.x1() < b.x1(); });
+        for (std::size_t i = 0; i < marks.size(); ++i) {
+            const auto &mark = marks[i];
+            check(near(mark.y1(), flat.bends.front().start.y) && near(mark.y1(), mark.y2()) &&
+                      near(mark.length(), 15),
+                  "A DXF mark moved off the bend axis or changed length");
+            check(i == 0 || mark.x1() - marks[i - 1].x2() >= 5 - tolerance,
+                  "Adjacent DXF marks were less than 5 mm apart");
+        }
+        return marks;
+    };
+    const auto straight = ui::prepareDxfBendMarks(flat);
+    check(straight.maximumCount == 5 && straight.lines(6).empty() && straight.lines(1).empty(),
+          "Incorrect short DXF mark capacity for 100 mm of usable material");
+    for (const int count : {2, 3, 4, 5}) {
+        const auto marks = checkMarks(straight, count);
+        check(near(marks.front().x1(), 1) && near(marks.back().x2(), 101),
+              "Changing the mark count moved one of the end marks");
+        const auto pitch = (marks.back().x1() - marks.front().x1()) / (count - 1);
+        for (std::size_t i = 1; i < marks.size(); ++i)
+            check(near(marks[i].x1() - marks[i - 1].x1(), pitch),
+                  "Interior DXF marks are not equally spaced on a clear bend");
+    }
+
+    // At 45 degrees the shortest distance is the axial retreat divided by sqrt(2).
+    profile->loops = {{{{{0, 0, 0}}, {{120, 0, 0}}, {{140, 20, 0}}, {{20, 20, 0}}}}};
+    flat.bends.front().start = {-10, 10, 0};
+    flat.bends.front().end = {150, 10, 0};
+    const auto angled = checkMarks(ui::prepareDxfBendMarks(flat), 2);
+    check(near(angled.front().x1(), 10 + std::sqrt(2.)) &&
+              near(angled.back().x2(), 130 - std::sqrt(2.)),
+          "The angled cut edge was given an axial rather than true 1 mm clearance");
+
+    // This slot does not cross the axis, but the original central mark is too close to it.
+    profile->loops = {outer, {{{{46, 15.5, 0}}, {{56, 15.5, 0}}, {{56, 17, 0}}, {{46, 17, 0}}}}};
+    flat.bends.front().start = {-10, 15, 0};
+    flat.bends.front().end = {112, 15, 0};
+    const auto slot = checkMarks(ui::prepareDxfBendMarks(flat), 3);
+    const auto &middle = slot[1];
+    const auto dx = std::max({0., 46 - middle.x2(), middle.x1() - 56});
+    check(near(std::hypot(dx, .5), 1), "A DXF mark missed the clearance of a nearby parallel slot");
+    profile->loops[1] = {
+        {{{46, 15.5, 0}, -1}, {{46, 19.5, 0}}, {{56, 19.5, 0}, -1}, {{56, 15.5, 0}}}};
+    const auto roundedSlot = checkMarks(ui::prepareDxfBendMarks(flat), 3);
+    const auto arcLimit = std::sqrt(3 * 3 - 2.5 * 2.5);
+    check(near(roundedSlot[1].x2(), 46 - arcLimit) || near(roundedSlot[1].x1(), 56 + arcLimit),
+          "The nearest valid DXF mark did not respect the circular ends of the slot");
+
+    // A circular hole splits material into two intervals, not into two separate bends.
+    profile->loops = {outer, {{}, {51, 15, 0}, 5}};
+    const auto circle = ui::prepareDxfBendMarks(flat);
+    check(circle.maximumCount == 4 && circle.lines(5).empty(),
+          "Capacity did not account for a split engraving axis");
+    const auto markedLines = checkMarks(circle, 3);
+    for (const auto &mark : markedLines)
+        check(mark.x2() <= 45 + tolerance || mark.x1() >= 57 - tolerance,
+              "A DXF engraving mark crossed or came within 1 mm of a circular cut");
+    check(near(markedLines.front().x1(), 1) && near(markedLines.back().x2(), 101) &&
+              (near(markedLines[1].x1(), 30) || near(markedLines[1].x1(), 57)),
+          "A hole displaced an end mark or the interior mark moved too far");
+
+    QTemporaryDir output;
+    check(output.isValid(), "Cannot create short DXF marks test folder");
+    const auto fullPath = output.filePath("full.dxf");
+    const auto shortPath = output.filePath("marks.dxf");
+    const auto cutOnlyPath = output.filePath("cuts.dxf");
+    check(ui::writeFlatDxf(fullPath, flat, {}).isEmpty() &&
+              ui::writeFlatDxf(shortPath, flat, {true, "BEND", 1, 3}).isEmpty() &&
+              ui::writeFlatDxf(cutOnlyPath, flat, {false, {}, 0}).isEmpty(),
+          "Cannot compare the three DXF engraving modes");
+    const auto bytes = readDxfTestFile(shortPath);
+    const auto cutGeometry = dxfGeometryEntities(bytes, QStringLiteral("0"));
+    check(cutGeometry.size() == 5 &&
+              cutGeometry == dxfGeometryEntities(readDxfTestFile(fullPath), QStringLiteral("0")) &&
+              cutGeometry == dxfGeometryEntities(readDxfTestFile(cutOnlyPath), QStringLiteral("0")),
+          "Changing DXF engraving changed a cut contour or primitive");
+    const auto shortGeometry = dxfGeometryEntities(bytes, QStringLiteral("BEND"));
+    check(shortGeometry.size() == 3 &&
+              dxfGeometryEntities(readDxfTestFile(cutOnlyPath), QStringLiteral("BEND")).isEmpty(),
+          "Short DXF marks were not exported separately on the bend layer");
+    const QRegularExpression lineCoordinates(
+        QStringLiteral("^LINE\\n100\\nAcDbLine\\n10\\n([^\\n]+)\\n20\\n([^\\n]+)\\n30\\n0\\n"
+                       "11\\n([^\\n]+)\\n21\\n([^\\n]+)\\n31\\n0$"));
+    const auto checkExportedLines = [&](const QStringList &geometry,
+                                        const std::vector<QLineF> &lines) {
+        check(static_cast<std::size_t>(geometry.size()) == lines.size(),
+              "The DXF marking entity count does not match the prepared engraving");
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto coords = lineCoordinates.match(geometry[static_cast<qsizetype>(i)]);
+            const auto &mark = lines[i];
+            check(coords.hasMatch() && near(coords.captured(1).toDouble(), mark.x1()) &&
+                      near(coords.captured(2).toDouble(), mark.y1()) &&
+                      near(coords.captured(3).toDouble(), mark.x2()) &&
+                      near(coords.captured(4).toDouble(), mark.y2()),
+                  "The DXF marking does not match the prepared engraving geometry");
+        }
+    };
+    checkExportedLines(shortGeometry, markedLines);
+
+    auto boundary = flat;
+    auto boundaryProfile = std::make_shared<application::FlatCutProfile>();
+    boundaryProfile->loops = {{{{{.05, 0, 0}}, {{77.05, 0, 0}}, {{77.05, 40, 0}}, {{.05, 40, 0}}}}};
+    boundary.cutProfile = boundaryProfile;
+    boundary.bends = {{0, {0, 6, 0}, {80, 6, 0}, {}, 1, 1, 2, .5, 5},
+                      {1, {3, 26, 0}, {76, 26, 0}, {}, 1, 1, 2, .5, 5}};
+    const auto exact = ui::prepareDxfBendMarks(boundary);
+    const auto exactLines = exact.lines(4);
+    check(exact.maximumCount == 4 && exactLines.size() == 7,
+          "Roundoff on a 77 mm plate lost an exact-spacing bend or discarded other bends");
+    for (std::size_t i = 0; i < 4; ++i)
+        check(near(exactLines[i].x1(), 1.05 + 20 * i) && near(exactLines[i].length(), 15) &&
+                  near(exactLines[i].y1(), 6),
+              "The 77 mm plate did not retain both 1 mm end gaps and every 5 mm mark gap");
+    const auto boundaryPath = output.filePath("exact-spacing.dxf");
+    check(ui::writeFlatDxf(boundaryPath, boundary, {true, "BEND", 1, 4}).isEmpty(),
+          "The exact-spacing bend still blocked DXF export");
+    checkExportedLines(dxfGeometryEntities(readDxfTestFile(boundaryPath), QStringLiteral("BEND")),
+                       exactLines);
+    boundaryProfile->loops.front().vertices[1].point.x -= .001;
+    boundaryProfile->loops.front().vertices[2].point.x -= .001;
+    check(ui::prepareDxfBendMarks(boundary).maximumCount == 3,
+          "A truly undersized bend fit four marks after the numerical boundary adjustment");
+
+    const auto checkBoundaryPair = [&](bool fits, const char *description, bool compareDxf) {
+        const auto marks = ui::prepareDxfBendMarks(boundary).lines(2);
+        check(marks.size() == (fits ? 2u : 0u), description);
+        for (const auto &mark : marks)
+            check(near(mark.length(), 15), "A boundary mark was shortened to make it fit");
+        if (compareDxf) {
+            check(ui::writeFlatDxf(boundaryPath, boundary, {true, "BEND", 1, 2}).isEmpty(),
+                  "The accepted boundary marks were rejected by DXF export");
+            checkExportedLines(
+                dxfGeometryEntities(readDxfTestFile(boundaryPath), QStringLiteral("BEND")), marks);
+        }
+        return marks;
+    };
+    for (const double offset : {0., .001}) {
+        boundaryProfile->loops = {
+            {{{{offset, 0, 0}}, {{42 + offset, 0, 0}}, {{42 + offset, 40, 0}}, {{offset, 40, 0}}}},
+            {{}, {21 + offset, 20, 0}, 4}};
+        boundary.bends = {{0, {0, 20, 0}, {50, 20, 0}, {}, 1, 1, 2, .5, 5}};
+        for (int direction = 0; direction < 2; ++direction) {
+            for (const double radius : {3.999, 4., 4.001}) {
+                boundaryProfile->loops[1].radiusMm = radius;
+                const auto marks = checkBoundaryPair(
+                    radius <= 4, "Incorrect acceptance at the 15 mm limit", radius == 4);
+                for (const auto &mark : marks) {
+                    const auto low = std::min(mark.x1(), mark.x2());
+                    const auto high = std::max(mark.x1(), mark.x2());
+                    check(low >= offset + 1 - tolerance && high <= offset + 41 + tolerance &&
+                              (high <= offset + 20 - radius + tolerance ||
+                               low >= offset + 22 + radius - tolerance),
+                          "A 15 mm boundary mark lost its clearance to a cut edge");
+                }
+            }
+            std::swap(boundary.bends.front().start, boundary.bends.front().end);
+        }
+    }
+
+    for (const double offset : {0., .4}) {
+        boundaryProfile->loops = {
+            {{{{0, offset, 0}}, {{80, offset, 0}}, {{80, 40 + offset, 0}}, {{0, 40 + offset, 0}}}}};
+        for (const double gap : {.999, 1., 1.001}) {
+            const auto y = offset + gap;
+            boundary.bends = {{0, {0, y, 0}, {80, y, 0}, {}, 1, 1, 2, .5, 5}};
+            for (int direction = 0; direction < 2; ++direction) {
+                const auto marks = checkBoundaryPair(
+                    gap >= 1, "Incorrect acceptance at the 1 mm parallel clearance limit",
+                    gap == 1);
+                for (const auto &mark : marks)
+                    check(near(mark.y1(), y) && near(mark.y2(), y),
+                          "A boundary mark moved off the original bend axis");
+                std::swap(boundary.bends.front().start, boundary.bends.front().end);
+            }
+        }
+    }
+
+    const application::FlatBend tooShort{7, {37, 25, 0}, {69, 25, 0}, {}, 1, 1, 2, .5, 5};
+    flat.bends.insert(flat.bends.begin(), tooShort);
+    flat.bends.push_back({3, {26, 5, 0}, {76, 5, 0}, {}, 1, 1, 2, .5, 5});
+    const auto mixed = ui::prepareDxfBendMarks(flat);
+    check(mixed.maximumCount == 4 && mixed.unmarkedBends.size() == 1 &&
+              mixed.unmarkedBends.front() == 7,
+          "The shortest bend limited all DXF marking or was not reported");
+    const auto partialLines = mixed.lines(4);
+    check(partialLines.size() == 6 &&
+              std::count_if(partialLines.begin(), partialLines.end(),
+                            [&](const QLineF &mark) { return near(mark.y1(), 15); }) == 4 &&
+              std::count_if(partialLines.begin(), partialLines.end(),
+                            [&](const QLineF &mark) { return near(mark.y1(), 5); }) == 2 &&
+              std::all_of(partialLines.begin(), partialLines.end(),
+                          [&](const QLineF &mark) {
+                              return near(mark.length(), 15) && near(mark.y1(), mark.y2());
+                          }),
+          "Partial marking did not put four marks on the long bend, two on the medium bend, "
+          "and none on the short bend");
+
+    auto snapshot = std::make_shared<LateBuilder::Snapshot>();
+    snapshot->data = flat;
+    ui::FlatDxfPreview preview;
+    preview.setPattern(snapshot);
+    preview.setBends(true, Qt::red, 4);
+    const auto items = preview.scene()->items();
+    check(std::any_of(
+              items.begin(), items.end(),
+              [&](const QGraphicsItem *item) {
+                  const auto *engraving = qgraphicsitem_cast<const QGraphicsPathItem *>(item);
+                  if (!engraving || !engraving->isVisible() || engraving->pen().color() != Qt::red)
+                      return false;
+                  const auto path = engraving->path();
+                  if (static_cast<std::size_t>(path.elementCount()) != 2 * partialLines.size())
+                      return false;
+                  for (std::size_t i = 0; i < partialLines.size(); ++i) {
+                      const auto &line = partialLines[i];
+                      const auto a = path.elementAt(static_cast<int>(2 * i));
+                      const auto b = path.elementAt(static_cast<int>(2 * i + 1));
+                      if (!near(a.x, line.x1()) || !near(a.y, -line.y1()) ||
+                          !near(b.x, line.x2()) || !near(b.y, -line.y2()))
+                          return false;
+                  }
+                  return true;
+              }),
+          "The partial DXF marking preview did not match the engraving geometry");
+
+    check(ui::writeFlatDxf(shortPath, flat, {true, "BEND", 1, 4}).isEmpty(),
+          "One short bend blocked export of all short marks");
+    const auto partialBytes = readDxfTestFile(shortPath);
+    check(dxfGeometryEntities(partialBytes, QStringLiteral("0")) == cutGeometry,
+          "Partial marking changed the cut geometry");
+    checkExportedLines(dxfGeometryEntities(partialBytes, QStringLiteral("BEND")), partialLines);
+
+    flat.bends = {tooShort};
+    const auto empty = ui::prepareDxfBendMarks(flat);
+    check(empty.maximumCount < 2 && empty.lines(2).empty(),
+          "A short bend received a single engraving mark");
+    check(!ui::writeFlatDxf(shortPath, flat, {true, "BEND", 1, 2}).isEmpty() &&
+              readDxfTestFile(shortPath) == partialBytes,
+          "An all-empty engraving request replaced a valid DXF or exported without marking");
+
+    struct FixtureBuilder final : application::FlatPatternBuilder {
+        application::FlatPatternInfo data;
+        application::FlatPatternResult build(application::DocumentPtr,
+                                             application::FlatPatternRequest request,
+                                             std::stop_token) const override {
+            auto fixture = std::make_shared<LateBuilder::Snapshot>();
+            fixture->data = data;
+            fixture->data.settings = request.settings;
+            fixture->data.thicknessMm = 1;
+            fixture->data.bounds.maximum = {102, 30, 1};
+            return application::FlatPatternPtr(std::move(fixture));
+        }
+    };
+    ui::ImportController controller(
+        std::make_shared<cad::StepImporter>(),
+        [](application::DocumentPtr, std::uint64_t) { return QString{}; });
+    const auto model = QString::fromUtf8(BENDING_EXAMPLE_DIR) + "/bend-90-6mm.step";
+    controller.open(native(model));
+    wait([&] { return !controller.hasWork(); });
+    const auto openDialog = [&](const application::FlatPatternInfo &data, double k,
+                                bool hasSavedExport = false) {
+        auto builder = std::make_shared<FixtureBuilder>();
+        builder->data = data;
+        check(controller.setUnfoldSettings({core::SheetMaterial::MildSteel, k, 1}) &&
+                  controller.prepareFlatPattern(builder),
+              "Cannot prepare the dialog marking fixture");
+        wait([&] { return !controller.hasWork(); });
+        if (hasSavedExport)
+            controller.recordDxfExport({native(shortPath), true, "BEND", 1, 4});
+        auto dialog = std::make_unique<ui::FlatDxfDialog>(controller, builder, model, nullptr);
+        dialog->show();
+        return dialog;
+    };
+    const auto checkDialog = [&](const application::FlatPatternInfo &data, double k, bool canSave,
+                                 const QString &report, bool checkOpenFolder = false) {
+        const auto dialog = openDialog(data, k, checkOpenFolder);
+        auto *mode = dialog->findChild<QComboBox *>("flatDxfBendMode");
+        auto *save = dialog->findChild<QPushButton *>("flatDxfSave");
+        const auto *status = dialog->findChild<QLabel *>("flatDxfStatus");
+        check(mode && save && status, "The DXF marking dialog controls are missing");
+        mode->setCurrentIndex(2);
+        check(save->isEnabled() == canSave && status->text().contains(report) &&
+                  !status->text().contains(QStringLiteral("B65")),
+              "Partial or unavailable marking has the wrong save state or status");
+        if (checkOpenFolder) {
+            auto *folder = dialog->findChild<QPushButton *>("flatDxfOpenFolder");
+            check(folder && folder->isVisible(), "A saved partial DXF has no folder action");
+            struct FileUrlReceiver final : QTextBrowser {
+                QUrl opened;
+                void doSetSource(const QUrl &url, QTextDocument::ResourceType) override {
+                    opened = url;
+                }
+            } receiver;
+            QDesktopServices::setUrlHandler(QStringLiteral("file"), &receiver, "setSource");
+            folder->click();
+            QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+            check(receiver.opened == QUrl::fromLocalFile(output.path()) &&
+                      status->text().contains(report),
+                  "Opening the export folder lost the list of bends without marks");
+        }
+        for (const int index : {1, 0}) {
+            mode->setCurrentIndex(index);
+            check(save->isEnabled() && !status->text().contains(report),
+                  "Switching away from short marks did not restore the other export modes");
+        }
+    };
+    checkDialog(snapshot->data, .45, true, QStringLiteral("Без меток — B08"), true);
+    checkDialog(flat, .46, false,
+                QStringLiteral("Выберите сплошные линии или экспорт без разметки."));
+    auto legacy = snapshot->data;
+    legacy.bends.front().bendIndex = application::maximumFlatBendSegments;
+    checkDialog(legacy, .47, true, QStringLiteral("Без меток"));
+
+    auto notch = flat;
+    auto notchProfile = std::make_shared<application::FlatCutProfile>();
+    notchProfile->loops = {{{{{0, 0, 0}}, {{102, 0, 0}}, {{102, 40, 0}}, {{0, 40, 0}}}}};
+    notch.cutProfile = notchProfile;
+    const auto checkNotchHint = [&](double k, bool smallerDiameterHelps, const QString &hint) {
+        check(ui::prepareDxfBendNotches(notch, .01).exterior.has_value() == smallerDiameterHelps,
+              "The notch hint fixture has the wrong minimum-diameter feasibility");
+        const auto dialog = openDialog(notch, k);
+        auto *mode = dialog->findChild<QComboBox *>("flatDxfBendMode");
+        auto *save = dialog->findChild<QPushButton *>("flatDxfSave");
+        const auto *status = dialog->findChild<QLabel *>("flatDxfStatus");
+        check(mode && save && status, "The DXF notch dialog controls are missing");
+        mode->setCurrentIndex(3);
+        const auto text = status->text();
+        check(!save->isEnabled() && text.contains(QStringLiteral("B04")) &&
+                  text.contains(QStringLiteral("Уменьшите диаметр")) == smallerDiameterHelps &&
+                  text.contains(hint),
+              "The notch hint suggested an unavailable solution or lost its explanation");
+    };
+    notch.bends = {{3, {0, .8, 0}, {102, .8, 0}, {}, 1, 1, 2, .5, 5}};
+    checkNotchHint(.48, true, QStringLiteral("Уменьшите диаметр"));
+    notch.bends.front().end.x = 70;
+    checkNotchHint(.49, false, QStringLiteral("прямые кромки"));
+    notch.bends.front().start = {0, .03, 0};
+    notch.bends.front().end = {102, .03, 0};
+    checkNotchHint(.50, false, QStringLiteral("Выберите другой режим"));
+    notch.bends.insert(notch.bends.begin(),
+                       application::FlatBend{3, {0, .8, 0}, {102, .8, 0}, {}, 1, 1, 2, .5, 5});
+    notch.bends.back().bendIndex = 4;
+    checkNotchHint(.51, false, QStringLiteral("Выберите другой режим"));
+}
+
+void checkDxfNotches() {
+    constexpr double tolerance = 1.e-6;
+    const auto near = [](double a, double b) { return std::abs(a - b) < tolerance; };
+    const auto profile = std::make_shared<application::FlatCutProfile>();
+    const application::FlatCutLoop outer{
+        {{{0, 0, 0}}, {{100, 0, 0}}, {{100, 40, 0}}, {{0, 40, 0}}}};
+    const application::FlatCutLoop hole{{}, {50, 9, 0}, 2};
+    profile->loops = {outer, hole};
+    application::FlatPatternInfo flat;
+    flat.cutProfile = profile;
+    flat.bends = {{3, {0, 20, 0}, {100, 20, 0}, {}, 1, 1, 2, .5, 5}};
+
+    const auto checkExterior = [&](const ui::DxfBendNotchLayout &layout, double winding,
+                                   QPointF left, QPointF right) {
+        check(layout.exterior && layout.exterior->vertices.size() == 12 &&
+                  layout.exterior->radiusMm == 0,
+              "Two notches were not spliced into one closed exterior cut outline");
+        const auto &vertices = layout.exterior->vertices;
+        int mainArcs = 0, shoulders = 0, wideMouthPoints = 0;
+        std::array<int, 2> centreHits{};
+        const auto tangent = [&](std::size_t edge, bool atEnd) {
+            const auto &start = vertices[edge];
+            const auto &end = vertices[(edge + 1) % vertices.size()].point;
+            QPointF direction(end.x - start.point.x, end.y - start.point.y);
+            if (start.bulge != 0) {
+                const auto arc = ui::cutArc(start.point, end, start.bulge);
+                const auto p = atEnd ? end : start.point;
+                direction =
+                    std::copysign(1., arc.sweep) * QPointF(arc.centre.y - p.y, p.x - arc.centre.x);
+            }
+            const auto length = std::hypot(direction.x(), direction.y());
+            check(length > 0, "A DXF notch collapsed a segment of the cut contour");
+            return direction / length;
+        };
+        const bool horizontal = near(left.y(), right.y()) && near(left.x(), 0);
+        for (std::size_t i = 0; i < vertices.size(); ++i) {
+            const auto next = (i + 1) % vertices.size();
+            const auto &vertex = vertices[i];
+            const auto &end = vertices[next];
+            if (vertex.bulge != 0 || end.bulge != 0) {
+                check(near(QPointF::dotProduct(tangent(i, true), tangent(next, false)), 1),
+                      "A DXF notch join is not tangent to its neighbouring arc or edge");
+                if (horizontal && (vertex.bulge == 0 || end.bulge == 0)) {
+                    constexpr double mouthSquared = 1.4;
+                    check((near(end.point.x, left.x()) || near(end.point.x, right.x())) &&
+                              near(std::pow(end.point.y - left.y(), 2), mouthSquared),
+                          "A DXF notch is not opening beyond its diameter on the cut edge");
+                    ++wideMouthPoints;
+                }
+            }
+            if (vertex.bulge == 0)
+                continue;
+            const auto arc = ui::cutArc(vertex.point, end.point, vertex.bulge);
+            if (near(arc.radius, 1)) {
+                const QPointF centre(arc.centre.x, arc.centre.y);
+                const bool atLeft = near(QLineF(left, centre).length(), 0);
+                const bool atRight = near(QLineF(right, centre).length(), 0);
+                check(arc.sweep * winding < 0 && (atLeft || atRight),
+                      "The main notch is not recessed or centred at its bend-axis crossing");
+                ++centreHits[atLeft ? 0u : 1u];
+                ++mainArcs;
+            } else {
+                check(near(arc.radius, .2) && arc.sweep * winding > 0,
+                      "A DXF notch shoulder lost its R0.2 blend or was inverted");
+                ++shoulders;
+            }
+        }
+        check(mainArcs == 2 && shoulders == 4 && centreHits == std::array{1, 1} &&
+                  (!horizontal || wideMouthPoints == 4),
+              "A DXF notch does not have one main arc and two shoulders at each end");
+    };
+    checkExterior(ui::prepareDxfBendNotches(flat, 2), 1, {0, 20}, {100, 20});
+    auto reversed = flat;
+    auto reversedProfile = std::make_shared<application::FlatCutProfile>(*profile);
+    reversed.cutProfile = reversedProfile;
+    auto &reversedVertices = reversedProfile->loops.front().vertices;
+    std::reverse(reversedVertices.begin(), reversedVertices.end());
+    std::swap(reversed.bends.front().start, reversed.bends.front().end);
+    checkExterior(ui::prepareDxfBendNotches(reversed, 2), -1, {0, 20}, {100, 20});
+
+    auto oblique = flat;
+    auto obliqueProfile = std::make_shared<application::FlatCutProfile>(*profile);
+    oblique.cutProfile = obliqueProfile;
+    obliqueProfile->loops.front().vertices[2].point.x += 20;
+    obliqueProfile->loops.front().vertices[3].point.x += 20;
+    oblique.bends.front().start.x = 10;
+    oblique.bends.front().end.x = 110;
+    checkExterior(ui::prepareDxfBendNotches(oblique, 2), 1, {10, 20}, {110, 20});
+
+    QTemporaryDir output;
+    check(output.isValid(), "Cannot create a DXF notch test folder");
+    const auto originalPath = output.filePath("outline.dxf");
+    const auto notchPath = output.filePath("notches.dxf");
+    const ui::FlatDxfOptions options{false, {}, 0, 0, 2.};
+    check(ui::writeFlatDxf(originalPath, flat, {false, {}, 0}).isEmpty() &&
+              ui::writeFlatDxf(notchPath, flat, options).isEmpty(),
+          "Cannot export the original and the notched DXF cut contours");
+    const auto notched = readDxfTestFile(notchPath);
+    const auto outline = dxfGeometryEntities(notched, QStringLiteral("0"));
+    const auto original = dxfGeometryEntities(readDxfTestFile(originalPath), QStringLiteral("0"));
+    const auto entityCount = [&](const char *name) {
+        return std::count_if(outline.begin(), outline.end(), [&](const QString &entity) {
+            return entity.startsWith(QLatin1String(name));
+        });
+    };
+    check(outline.size() == 13 && entityCount("ARC\n") == 6 && entityCount("LINE\n") == 6 &&
+              outline.back() == original.back() && outline.back().startsWith("CIRCLE\n") &&
+              !notched.contains("\nBEND\r\n"),
+          "DXF notches added disconnected cuts, an engraving layer, or changed the original hole");
+
+    const auto rejected = [&](const application::FlatPatternInfo &invalid, const char *description,
+                              bool requiresBendId = true) {
+        const auto layout = ui::prepareDxfBendNotches(invalid, 2);
+        check(!layout.exterior && (!requiresBendId || layout.limitingBend.has_value()),
+              description);
+        check(!ui::writeFlatDxf(notchPath, invalid, options).isEmpty() &&
+                  readDxfTestFile(notchPath) == notched,
+              "A rejected notch case partially overwrote the last good export");
+    };
+    auto nearCorner = flat;
+    nearCorner.bends.front().start.y = nearCorner.bends.front().end.y = .8;
+    rejected(nearCorner, "A notch may not cross a vertex of the plate");
+    auto interiorEnd = flat;
+    interiorEnd.bends.front().end.x = 70;
+    rejected(interiorEnd, "A bend ending within the plate cannot receive two exterior notches");
+    auto overlapping = flat;
+    overlapping.bends.push_back({4, {0, 21, 0}, {100, 21, 0}, {}, 1, 1, 2, .5, 5});
+    rejected(overlapping, "Overlapping end notches should be rejected");
+    auto obstructed = flat;
+    auto obstructedProfile = std::make_shared<application::FlatCutProfile>(*profile);
+    obstructedProfile->loops.push_back({{}, {1.1, 20, 0}, .3});
+    obstructed.cutProfile = obstructedProfile;
+    rejected(obstructed, "A notch reaching a through hole should be rejected");
+    auto curved = flat;
+    auto curvedProfile = std::make_shared<application::FlatCutProfile>();
+    curvedProfile->loops = {{{}, {50, 20, 0}, 20}};
+    curved.cutProfile = curvedProfile;
+    rejected(curved, "A notch on a curved receiving edge should be rejected", false);
+    check(!ui::prepareDxfBendNotches(flat, 0).exterior &&
+              !ui::writeFlatDxf(notchPath, flat, {false, {}, 0, 0, 0.}).isEmpty() &&
+              readDxfTestFile(notchPath) == notched,
+          "An invalid notch diameter was applied or overwrote the last good export");
+}
+
 void checkDxfMeasurements() {
     auto pattern = std::make_shared<LateBuilder::Snapshot>();
     auto profile = std::make_shared<application::FlatCutProfile>();
@@ -277,6 +805,14 @@ void checkDxfMeasurements() {
     move(50, 33);
     check(hasInk(yInk, view.mapFromScene(QPointF(50, -80))),
           "DXF quick span did not reach the cut edge after hiding bends");
+    view.setBends(true, Qt::red, 2);
+    move(50, 33);
+    check(!hasInk(yInk, bendHit) && hasInk(yInk, farEdge),
+          "DXF ruler snapped to the omitted middle of the bend axis");
+    move(8, 33);
+    check(hasInk(yInk, view.mapFromScene(QPointF(8, -40))) &&
+              !hasInk(yInk, view.mapFromScene(QPointF(8, -80))),
+          "DXF ruler ignored an actual short bend mark");
     view.setBends(true, Qt::red);
     click(50, 0);
     move(50, 33);
@@ -469,9 +1005,13 @@ void checkPlanarDxf(ui::MainWindow &window) {
     check(dialog && controller.flatPattern() && controller.flatPattern()->info().cutProfile,
           "Opening planar DXF did not prepare a cutting profile");
     auto *preview = dialog->findChild<ui::FlatDxfPreview *>("flatDxfPreview");
-    auto *bends = dialog->findChild<QCheckBox *>();
-    check(preview && !preview->drawingSize().isEmpty() && bends && !bends->isEnabled() &&
-              !bends->isChecked() && !dialog->findChild<QLineEdit *>()->isEnabled() &&
+    auto *bendMode = dialog->findChild<QComboBox *>("flatDxfBendMode");
+    auto *markCount = dialog->findChild<QSpinBox *>("flatDxfBendMarkCount");
+    auto *diameter = dialog->findChild<QDoubleSpinBox *>("flatDxfBendNotchDiameter");
+    auto *layer = dialog->findChild<QLineEdit *>("flatDxfBendLayer");
+    check(preview && !preview->drawingSize().isEmpty() && bendMode && !bendMode->isEnabled() &&
+              bendMode->currentIndex() == 0 && markCount && !markCount->isVisible() && diameter &&
+              !diameter->isVisible() && layer && !layer->isEnabled() &&
               !dialog->findChild<QToolButton *>("flatDxfColor")->isEnabled() &&
               dialog->findChild<QPushButton *>("flatDxfMeasure")->isEnabled() &&
               dialog->findChild<QPushButton *>("flatDxfFit")->isEnabled() &&
@@ -493,12 +1033,14 @@ void checkPlanarDxf(ui::MainWindow &window) {
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     try {
+        checkDxfNotches();
         checkDxfMeasurements();
         const bool graphics = app.arguments().contains(QStringLiteral("--graphics"));
         auto files = std::make_shared<project::ProjectFiles>();
         QTemporaryDir preferencesDir;
         check(preferencesDir.isValid(), "No temporary settings directory");
         ui::setPreferencesFile(preferencesDir.filePath("settings.ini"));
+        checkShortDxfMarks();
         const auto setSteelK = [](double factor) {
             auto settings = ui::preferences();
             settings->setValue("materials/presets", QVariantList{QVariantMap{{"k", factor}}});
@@ -597,9 +1139,175 @@ int main(int argc, char **argv) {
                               }),
               "DXF colour selection did not update the bend preview");
         auto *saveDxf = dxfDialog->findChild<QPushButton *>("flatDxfSave");
-        auto *layer = dxfDialog->findChild<QLineEdit *>();
-        check(saveDxf->isEnabled() && layer->text() == "BEND",
-              "The legacy DXF layer default was not updated");
+        auto *layer = dxfDialog->findChild<QLineEdit *>("flatDxfBendLayer");
+        auto *bendMode = dxfDialog->findChild<QComboBox *>("flatDxfBendMode");
+        auto *markCount = dxfDialog->findChild<QSpinBox *>("flatDxfBendMarkCount");
+        auto *notchDiameter = dxfDialog->findChild<QDoubleSpinBox *>("flatDxfBendNotchDiameter");
+        check(saveDxf->isEnabled() && layer && layer->text() == "BEND" && bendMode &&
+                  bendMode->count() == 4 && bendMode->currentIndex() == 1 && markCount &&
+                  !markCount->isVisible() && notchDiameter && !notchDiameter->isVisible(),
+              "The legacy DXF defaults or engraving selector are incorrect");
+        const auto key = [](QWidget *target, int code, const QString &text) {
+            const auto modifiers = code == Qt::Key_Enter ? Qt::KeypadModifier : Qt::NoModifier;
+            QKeyEvent press(QEvent::KeyPress, code, modifiers, text);
+            QKeyEvent release(QEvent::KeyRelease, code, modifiers, text);
+            QApplication::sendEvent(target, &press);
+            QApplication::sendEvent(target, &release);
+            QApplication::processEvents();
+        };
+        const auto commitThree = [&](auto *spin, int enterKey) {
+            auto *editor = spin->template findChild<QLineEdit *>();
+            check(editor && spin->value() == 2, "Cannot begin testing the DXF numeric editor");
+            dxfDialog->activateWindow();
+            spin->setFocus(Qt::TabFocusReason);
+            QApplication::processEvents();
+            editor->selectAll();
+            key(editor, Qt::Key_3, QStringLiteral("3"));
+            check(spin->value() == 2 && editor->text().startsWith(QLatin1Char('3')),
+                  "Typing a DXF number did not leave the edit pending before Enter");
+            key(editor, enterKey, QStringLiteral("\r"));
+            const auto *focus = QApplication::focusWidget();
+            check(spin->value() == 3 && (focus == editor || focus == spin) &&
+                      dxfDialog->isVisible() &&
+                      !dxfDialog->findChild<QFileDialog *>("flatDxfFileDialog"),
+                  "Enter did not commit the DXF number in place or unexpectedly opened Save");
+        };
+        const auto markLayout = ui::prepareDxfBendMarks(first->info());
+        if (markLayout.maximumCount >= 2) {
+            const auto preparationCalls = builder->calls.load();
+            bendMode->setCurrentIndex(2);
+            check(markCount->isVisible() && markCount->minimum() == 2 && markCount->value() == 2 &&
+                      markCount->maximum() == markLayout.maximumCount && saveDxf->isEnabled(),
+                  "The short DXF marking count did not follow the verified blank geometry");
+            const auto markZoom = preview->transform();
+            if (markLayout.maximumCount >= 3)
+                commitThree(markCount, Qt::Key_Enter);
+            const auto engravingItems = preview->scene()->items();
+            const auto segments = markLayout.lines(markCount->value());
+            const bool correctOverlay =
+                std::any_of(engravingItems.begin(), engravingItems.end(), [&](QGraphicsItem *item) {
+                    const auto *path = qgraphicsitem_cast<QGraphicsPathItem *>(item);
+                    return path && path->isVisible() &&
+                           path->pen().color() == QColor(255, 127, 0) &&
+                           static_cast<std::size_t>(path->path().elementCount()) ==
+                               2 * segments.size();
+                });
+            check(correctOverlay && preview->transform() == markZoom &&
+                      builder->calls == preparationCalls && c.flatPattern() == first &&
+                      !c.hasWork(),
+                  "Updating short marks did not change only the expected preview overlay");
+            if (const auto path = qEnvironmentVariable("BENDING_FLAT_SNAPSHOT"); !path.isEmpty()) {
+                QApplication::processEvents();
+                check(dxfDialog->grab().save(path + "-dxf-marks.png"),
+                      "Could not capture the short DXF marking preview");
+            }
+            bendMode->setCurrentIndex(1);
+            check(!markCount->isVisible(), "Short mark count stayed visible in full line mode");
+        }
+        const auto notchLayout = ui::prepareDxfBendNotches(first->info(), 2.);
+        if (notchLayout.exterior) {
+            const auto preparationCalls = builder->calls.load();
+            const auto cutSize = preview->drawingSize();
+            const auto unchangedZoom = preview->transform();
+            bendMode->setCurrentIndex(3);
+            check(notchDiameter->isVisible() && notchDiameter->isEnabled() &&
+                      notchDiameter->value() == 2. && !markCount->isVisible() &&
+                      !layer->isEnabled() && !colorButton->isEnabled() && saveDxf->isEnabled() &&
+                      preview->drawingSize() == cutSize && preview->transform() == unchangedZoom &&
+                      c.flatPattern() == first && !c.hasWork() &&
+                      builder->calls == preparationCalls,
+                  "Notched DXF mode did not preserve the view and prepared blank or disable "
+                  "engraving");
+            if (ui::prepareDxfBendNotches(first->info(), 3.).exterior) {
+                commitThree(notchDiameter, Qt::Key_Return);
+                notchDiameter->setValue(2.);
+            }
+            if (const auto path = qEnvironmentVariable("BENDING_FLAT_SNAPSHOT"); !path.isEmpty()) {
+                QApplication::processEvents();
+                check(dxfDialog->grab().save(path + "-dxf-notches.png"),
+                      "Could not capture the DXF notch preview");
+            }
+            bendMode->setCurrentIndex(1);
+            check(!notchDiameter->isVisible() && layer->isEnabled() && colorButton->isEnabled(),
+                  "Returning to full curves did not restore the engraving controls");
+        }
+        if (markLayout.maximumCount >= 2 && notchLayout.exterior) {
+            const auto labelWithText = [&](const QString &text) -> QLabel * {
+                for (auto *label : dxfDialog->findChildren<QLabel *>())
+                    if (label->text() == text)
+                        return label;
+                return nullptr;
+            };
+            const auto *countLabel = labelWithText(QStringLiteral("Меток на гиб"));
+            const auto *diameterLabel = labelWithText(QStringLiteral("Диаметр ⌀"));
+            check(countLabel && diameterLabel, "DXF marking parameters lost their labels");
+            const auto enteredCount = markCount->value();
+            const auto expectedElements = 2 * markLayout.lines(enteredCount).size();
+            const auto checkMode = [&](int mode) {
+                if (graphics) {
+                    bendMode->showPopup();
+                    QApplication::processEvents();
+                    auto *menu = bendMode->view();
+                    const auto item = bendMode->model()->index(mode, bendMode->modelColumn());
+                    menu->scrollTo(item);
+                    menu->setCurrentIndex(item);
+                    QApplication::processEvents();
+                    const QPointF point = menu->visualRect(item).center();
+                    const QPointF global = menu->viewport()->mapToGlobal(point.toPoint());
+                    QMouseEvent down(QEvent::MouseButtonPress, point, global, Qt::LeftButton,
+                                     Qt::LeftButton, Qt::NoModifier);
+                    QMouseEvent up(QEvent::MouseButtonRelease, point, global, Qt::LeftButton,
+                                   Qt::NoButton, Qt::NoModifier);
+                    QApplication::sendEvent(menu->viewport(), &down);
+                    QApplication::sendEvent(menu->viewport(), &up);
+                } else {
+                    bendMode->setCurrentIndex(mode);
+                }
+                QApplication::processEvents();
+                check(bendMode->currentIndex() == mode && !bendMode->view()->isVisible(),
+                      "The DXF marking menu did not activate and close on the selected mode");
+                check(markCount->isVisible() == (mode == 2) &&
+                          countLabel->isVisible() == (mode == 2) &&
+                          markCount->isEnabled() == (mode == 2) &&
+                          notchDiameter->isVisible() == (mode == 3) &&
+                          diameterLabel->isVisible() == (mode == 3) &&
+                          notchDiameter->isEnabled() == (mode == 3),
+                      "Switching DXF marking modes did not restore the correct fields and labels");
+                check((mode != 2 ||
+                       (!markCount->geometry().isEmpty() && !countLabel->geometry().isEmpty())) &&
+                          (mode != 3 || (!notchDiameter->geometry().isEmpty() &&
+                                         !diameterLabel->geometry().isEmpty())),
+                      "The visible DXF parameter row or its label collapsed to zero size");
+                if (mode == 2) {
+                    const auto items = preview->scene()->items();
+                    check(markCount->value() == enteredCount && saveDxf->isEnabled() &&
+                              std::any_of(items.begin(), items.end(),
+                                          [&](QGraphicsItem *item) {
+                                              const auto *markPath =
+                                                  qgraphicsitem_cast<QGraphicsPathItem *>(item);
+                                              return markPath && markPath->isVisible() &&
+                                                     markPath->pen().color() ==
+                                                         QColor(255, 127, 0) &&
+                                                     static_cast<std::size_t>(
+                                                         markPath->path().elementCount()) ==
+                                                         expectedElements;
+                                          }),
+                          "Returning to short DXF marks lost the count or its preview");
+                }
+            };
+            for (const int mode : {2, 3, 1, 2, 3, 1, 2, 1})
+                checkMode(mode);
+        }
+        dxfDialog->activateWindow();
+        saveDxf->setFocus(Qt::TabFocusReason);
+        QApplication::processEvents();
+        check(QApplication::focusWidget() == saveDxf, "DXF Save did not take keyboard focus");
+        key(saveDxf, Qt::Key_Return, QStringLiteral("\r"));
+        auto *keyboardPicker = dxfDialog->findChild<QFileDialog *>("flatDxfFileDialog");
+        check(keyboardPicker && keyboardPicker->isVisible(),
+              "Enter on the focused DXF Save button did not open the file picker");
+        keyboardPicker->reject();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         auto drawingBuilder = std::make_shared<SharedDrawingBuilder>();
         window.setDrawingBuilder(drawingBuilder);
         auto *drawingAction = window.findChild<QAction *>("bendingDrawingAction");
@@ -638,8 +1346,7 @@ int main(int argc, char **argv) {
         measure->click();
         layer->setText("cut");
         check(!saveDxf->isEnabled(), "Bends can overwrite the cut layer");
-        auto *bendLines = dxfDialog->findChild<QCheckBox *>();
-        bendLines->setChecked(false);
+        bendMode->setCurrentIndex(0);
         check(saveDxf->isEnabled() && !layer->isEnabled(), "Cut-only mode cannot export");
         QKeyEvent layerEscape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QApplication::sendEvent(layer, &layerEscape);
@@ -1012,7 +1719,17 @@ int main(int argc, char **argv) {
         livePdf->findChild<QPushButton *>("prepareDrawing")->click();
         wait([&] { return livePdfSave->isEnabled(); });
         check(drawingBuilder->prepared == updatedFlat, "PDF did not use the recalculated flat");
-        liveDxf->findChild<QCheckBox *>()->setChecked(false);
+        auto *liveMode = liveDxf->findChild<QComboBox *>("flatDxfBendMode");
+        auto *liveCount = liveDxf->findChild<QSpinBox *>("flatDxfBendMarkCount");
+        check(liveMode && liveCount, "DXF engraving controls are missing");
+        const auto liveCapacity = ui::prepareDxfBendMarks(updatedFlat->info()).maximumCount;
+        if (!app.arguments().contains(QStringLiteral("--sample")))
+            check(liveCapacity >= 3, "The standard STEP cannot exercise short DXF mark settings");
+        const int chosenCount = liveCapacity >= 2 ? std::min(3, liveCapacity) : 0;
+        const int chosenMode = chosenCount ? 2 : 0;
+        liveMode->setCurrentIndex(chosenMode);
+        if (chosenCount)
+            liveCount->setValue(chosenCount);
         liveSave->click();
         auto *newPicker = liveDxf->findChild<QFileDialog *>("flatDxfFileDialog");
         check(newPicker, "Cannot save the recalculated DXF");
@@ -1024,8 +1741,18 @@ int main(int argc, char **argv) {
         check(QFile::exists(newPath) && liveDxf->isVisible(),
               "Saving the current DXF failed or closed the comparison window");
         check(openDxfFolder->isVisible() &&
-                  openDxfFolder->toolTip() == QDir::toNativeSeparators(newPath),
-              "DXF folder action did not use the actual destination");
+                  openDxfFolder->toolTip() == QDir::toNativeSeparators(newPath) && c.dxfExport() &&
+                  c.dxfExport()->bendMarkCount == chosenCount,
+              "DXF folder action did not use the actual destination and marking settings");
+        const ui::FlatDxfOptions savedDxfOptions{c.dxfExport()->includeBends,
+                                                 QString::fromStdString(c.dxfExport()->bendLayer),
+                                                 c.dxfExport()->bendColor, chosenCount};
+        if (chosenCount > 2) {
+            liveCount->setValue(chosenCount - 1);
+            check(!openDxfFolder->isVisible(), "Changing only the mark count reused an old DXF");
+            liveCount->setValue(chosenCount);
+            check(openDxfFolder->isVisible(), "Restoring the saved mark count lost the DXF link");
+        }
         QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         liveSave->click();
         auto *reopenedPicker = liveDxf->findChild<QFileDialog *>("flatDxfFileDialog");
@@ -1044,7 +1771,10 @@ int main(int argc, char **argv) {
         check(openDxfFolder->isVisible() &&
                   openDxfFolder->toolTip() == QDir::toNativeSeparators(newPath) &&
                   liveStatus->text() == QStringLiteral("DXF сохранён.") &&
-                  !liveDxf->findChild<QCheckBox *>()->isChecked(),
+                  liveDxf->findChild<QComboBox *>("flatDxfBendMode")->currentIndex() ==
+                      chosenMode &&
+                  (!chosenCount ||
+                   liveDxf->findChild<QSpinBox *>("flatDxfBendMarkCount")->value() == chosenCount),
               "Reopening the DXF window lost the saved file or export options");
         const auto originalDxf = [&] {
             QFile file(newPath);
@@ -1055,6 +1785,37 @@ int main(int argc, char **argv) {
         c.saveProject(bundle, files);
         wait([&] { return !c.hasWork(); });
         check(c.saveError().isEmpty(), "Cannot save project with DXF");
+        const auto notchBundle = native(exportDir.filePath("portable-notches.bend"));
+        const auto savedNotchPath = exportDir.filePath("saved-notches.dxf");
+        constexpr double savedDiameter = 2.4;
+        const bool verifyNotchRestore =
+            ui::prepareDxfBendNotches(updatedFlat->info(), savedDiameter).exterior.has_value();
+        if (!app.arguments().contains(QStringLiteral("--sample")))
+            check(verifyNotchRestore, "The standard STEP cannot exercise DXF notch settings");
+        if (verifyNotchRestore) {
+            liveDxf->findChild<QComboBox *>("flatDxfBendMode")->setCurrentIndex(3);
+            auto *liveDiameter = liveDxf->findChild<QDoubleSpinBox *>("flatDxfBendNotchDiameter");
+            check(liveDiameter && liveDiameter->isVisible() && !openDxfFolder->isVisible(),
+                  "Changing to notches reused the earlier engraved export");
+            liveDiameter->setValue(savedDiameter);
+            liveSave->click();
+            auto *notchPicker = liveDxf->findChild<QFileDialog *>("flatDxfFileDialog");
+            check(notchPicker, "Cannot save DXF notches through the preview");
+            notchPicker->selectFile(savedNotchPath);
+            QMetaObject::invokeMethod(notchPicker, "accept", Qt::DirectConnection);
+            check(QFile::exists(savedNotchPath) && c.dxfExport() &&
+                      c.dxfExport()->bendNotchDiameterMm == savedDiameter &&
+                      !c.dxfExport()->includeBends && openDxfFolder->isVisible(),
+                  "Saving notches lost the selected diameter or DXF location");
+            liveDiameter->setValue(2.);
+            check(!openDxfFolder->isVisible(), "Changing only the diameter reused an old DXF");
+            liveDiameter->setValue(savedDiameter);
+            check(openDxfFolder->isVisible(),
+                  "Restoring the saved notch diameter lost the DXF link");
+            c.saveProject(notchBundle, files);
+            wait([&] { return !c.hasWork(); });
+            check(c.saveError().isEmpty(), "Cannot save project with DXF notches");
+        }
         QFile packed(qtPath(bundle));
         check(packed.open(QIODevice::ReadOnly), "Cannot read the cached project");
         auto staleRoot = project_fixture::compactRoot(packed.readAll());
@@ -1086,11 +1847,46 @@ int main(int argc, char **argv) {
               "A changed project rule reused stale DXF data");
         c.closeDocument();
         const auto beforeRestore = builder->calls.load();
+        if (verifyNotchRestore) {
+            c.open(notchBundle);
+            wait([&] { return c.session().document() && !c.hasWork(); });
+            check(c.dxfFlatPattern() && c.dxfExport() &&
+                      c.dxfExport()->bendNotchDiameterMm == savedDiameter &&
+                      c.dxfExport()->path == native(savedNotchPath) &&
+                      !c.dxfExport()->includeBends && builder->calls == beforeRestore &&
+                      dxfButton->isEnabled(),
+                  "Restoring a project lost the notched DXF or recalculated its blank");
+            dxfButton->click();
+            auto *notchedDialog = window.findChild<QDialog *>("flatDxfDialog");
+            check(notchedDialog &&
+                      notchedDialog->findChild<QComboBox *>("flatDxfBendMode")->currentIndex() ==
+                          3 &&
+                      notchedDialog->findChild<QDoubleSpinBox *>("flatDxfBendNotchDiameter")
+                              ->value() == savedDiameter &&
+                      notchedDialog->findChild<QPushButton *>("flatDxfOpenFolder")->isVisible(),
+                  "The saved notch diameter or preview mode did not survive project reopening");
+            const auto repeatedNotches = exportDir.filePath("repeated-notches.dxf");
+            check(ui::writeFlatDxf(repeatedNotches, c.dxfFlatPattern()->info(),
+                                   {false, {}, 0, 0, savedDiameter})
+                          .isEmpty() &&
+                      readDxfTestFile(repeatedNotches) == readDxfTestFile(savedNotchPath),
+                  "Re-exporting notches from a saved project changed the actual cut contour");
+            c.closeDocument();
+            QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        }
         c.open(native(relocatedProject));
         wait([&] { return c.session().document() && !c.hasWork(); });
         check(c.dxfFlatPattern() && c.dxfExport() && c.dxfExport()->path == native(relocatedDxf) &&
-                  !c.flatPattern() && builder->calls == beforeRestore && dxfButton->isEnabled(),
-              "Restoring a project did not resolve its relative DXF without a CAD calculation");
+                  c.dxfExport()->bendMarkCount == chosenCount && !c.flatPattern() &&
+                  builder->calls == beforeRestore && dxfButton->isEnabled(),
+              "Restoring a project lost the DXF options or recalculated its blank");
+        const auto &restoredBends = c.dxfFlatPattern()->info().bends;
+        const auto &originalBends = updatedFlat->info().bends;
+        check(
+            restoredBends.size() == originalBends.size() &&
+                std::equal(restoredBends.begin(), restoredBends.end(), originalBends.begin(),
+                           [](const auto &a, const auto &b) { return a.bendIndex == b.bendIndex; }),
+            "Restoring the DXF blank lost the source bend identities");
         auto *restoredPreview = window.findChild<QDialog *>("flatDxfDialog");
         check(!restoredPreview, "Import kept a DXF window from the previous document");
         dxfButton->click();
@@ -1099,10 +1895,14 @@ int main(int argc, char **argv) {
         liveSave = liveDxf->findChild<QPushButton *>("flatDxfSave");
         openDxfFolder = liveDxf->findChild<QPushButton *>("flatDxfOpenFolder");
         liveStatus = liveDxf->findChild<QLabel *>("flatDxfStatus");
-        check(openDxfFolder->isVisible() && !liveDxf->findChild<QCheckBox *>()->isChecked(),
-              "The saved DXF action or cut-only setting did not survive reopening the project");
+        check(openDxfFolder->isVisible() &&
+                  liveDxf->findChild<QComboBox *>("flatDxfBendMode")->currentIndex() ==
+                      chosenMode &&
+                  (!chosenCount ||
+                   liveDxf->findChild<QSpinBox *>("flatDxfBendMarkCount")->value() == chosenCount),
+              "The saved DXF action or marking mode did not survive reopening the project");
         const auto repeatedDxf = relocated.filePath("repeated.dxf");
-        check(ui::writeFlatDxf(repeatedDxf, c.dxfFlatPattern()->info(), {false, {}, 0}).isEmpty(),
+        check(ui::writeFlatDxf(repeatedDxf, c.dxfFlatPattern()->info(), savedDxfOptions).isEmpty(),
               "Cannot re-export cached DXF");
         QFile repeated(repeatedDxf);
         check(repeated.open(QIODevice::ReadOnly) && repeated.readAll() == originalDxf &&
