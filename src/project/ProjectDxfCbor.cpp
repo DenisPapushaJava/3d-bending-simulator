@@ -12,6 +12,8 @@ namespace bending::project {
 namespace {
 using namespace application;
 constexpr int cacheVersion = 1;
+constexpr int marksCacheVersion = 2;
+constexpr int notchesCacheVersion = 3;
 constexpr qsizetype maximumCutItems = 32768;
 constexpr qsizetype maximumBytes = 2 * 1024 * 1024;
 constexpr double invalidNumber = std::numeric_limits<double>::quiet_NaN();
@@ -60,26 +62,34 @@ QCborMap cutData(const FlatPatternInfo &info) {
             loops.append(vertices);
         }
     }
-    QCborArray bends;
+    QCborArray bends, indices;
     for (const auto &bend : info.bends) {
         const auto ends = bend.centreLine();
         bends.append(QCborArray{ends[0].x, ends[0].y, ends[1].x, ends[1].y});
+        if (bend.bendIndex < maximumFlatBendSegments)
+            indices.append(static_cast<qint64>(bend.bendIndex));
     }
-    return {{QStringLiteral("loops"), loops},
-            {QStringLiteral("bends"), bends},
-            {QStringLiteral("blind"), qint64(info.cutProfile->blindOpenings)},
-            {QStringLiteral("mid"), info.cutProfile->midThickness}};
+    QCborMap data{{QStringLiteral("loops"), loops},
+                  {QStringLiteral("bends"), bends},
+                  {QStringLiteral("blind"), qint64(info.cutProfile->blindOpenings)},
+                  {QStringLiteral("mid"), info.cutProfile->midThickness}};
+    if (!indices.isEmpty() && indices.size() == bends.size())
+        data.insert(QStringLiteral("bendIndices"), indices);
+    return data;
 }
 
 FlatPatternPtr readCutData(const QCborMap &data) {
     const auto loops = data.value(QStringLiteral("loops")).toArray();
     const auto bendLines = data.value(QStringLiteral("bends")).toArray();
+    const auto indexData = data.value(QStringLiteral("bendIndices"));
+    const auto indices = indexData.toArray();
     const auto blind = data.value(QStringLiteral("blind")).toInteger(-1);
     const auto mid = data.value(QStringLiteral("mid"));
     if (loops.isEmpty() || loops.size() > maximumCutItems || !mid.isBool() || blind < 0 ||
         blind > maximumCutItems ||
         bendLines.size() > static_cast<qsizetype>(maximumFlatBendSegments) ||
-        !data.value(QStringLiteral("bends")).isArray())
+        !data.value(QStringLiteral("bends")).isArray() ||
+        (!indexData.isUndefined() && (!indexData.isArray() || indices.size() != bendLines.size())))
         return {};
     auto profile = std::make_shared<FlatCutProfile>();
     profile->blindOpenings = static_cast<std::size_t>(blind);
@@ -114,12 +124,21 @@ FlatPatternPtr readCutData(const QCborMap &data) {
     }
     auto flat = std::make_shared<DxfSnapshot>();
     flat->data.cutProfile = std::move(profile);
-    for (const auto value : bendLines) {
-        const auto line = value.toArray();
+    for (qsizetype i = 0; i < bendLines.size(); ++i) {
+        const auto line = bendLines.at(i).toArray();
         FlatBend bend{};
         if (line.size() != 4 || !xy(line, 0, bend.start) || !xy(line, 2, bend.end) ||
             bend.lengthMm() <= 1.e-8)
             return {};
+        // Old snapshots store axes in layout order, which is not the bend numbering.
+        bend.bendIndex = maximumFlatBendSegments;
+        if (!indexData.isUndefined()) {
+            const auto index = indices.at(i).toInteger(-1);
+            if (!indices.at(i).isInteger() || index < 0 ||
+                index >= static_cast<qint64>(maximumFlatBendSegments))
+                return {};
+            bend.bendIndex = static_cast<std::size_t>(index);
+        }
         flat->data.bends.push_back(bend);
     }
     return flat;
@@ -132,11 +151,16 @@ QCborMap writeReference(const DxfExportReference &ref, const std::filesystem::pa
     const auto relative = folder.relativeFilePath(absolute);
     const bool local =
         !QDir::isAbsolutePath(relative) && !relative.startsWith(QStringLiteral("../"));
-    return {{QStringLiteral("path"), local ? relative : absolute},
-            {QStringLiteral("relative"), local},
-            {QStringLiteral("includeBends"), ref.includeBends},
-            {QStringLiteral("layer"), QString::fromStdString(ref.bendLayer)},
-            {QStringLiteral("color"), ref.bendColor}};
+    QCborMap data{{QStringLiteral("path"), local ? relative : absolute},
+                  {QStringLiteral("relative"), local},
+                  {QStringLiteral("includeBends"), ref.includeBends},
+                  {QStringLiteral("layer"), QString::fromStdString(ref.bendLayer)},
+                  {QStringLiteral("color"), ref.bendColor}};
+    if (ref.includeBends && ref.bendMarkCount >= 2)
+        data.insert(QStringLiteral("bendMarkCount"), ref.bendMarkCount);
+    if (!ref.includeBends && ref.bendNotchDiameterMm)
+        data.insert(QStringLiteral("bendNotchDiameterMm"), *ref.bendNotchDiameterMm);
+    return data;
 }
 
 std::optional<DxfExportReference> readReference(const QCborMap &ref,
@@ -147,16 +171,28 @@ std::optional<DxfExportReference> readReference(const QCborMap &ref,
     const auto color = ref.value(QStringLiteral("color")).toInteger();
     const auto bends = ref.value(QStringLiteral("includeBends"));
     const auto relative = ref.value(QStringLiteral("relative"));
+    const auto marks = ref.value(QStringLiteral("bendMarkCount"));
+    const auto markCount = marks.toInteger(-1);
+    const auto notches = ref.value(QStringLiteral("bendNotchDiameterMm"));
+    const auto diameter = notches.toDouble(invalidNumber);
     if (path.size() > 32768 || path.contains(QChar::Null) ||
         !clean.endsWith(QStringLiteral(".dxf"), Qt::CaseInsensitive) || !relative.isBool() ||
         (relative.toBool() &&
          (QDir::isAbsolutePath(clean) || clean.startsWith(QStringLiteral("../")))) ||
-        !bends.isBool() || layer.size() > 63 || color < 1 || color > 255)
+        !bends.isBool() || layer.size() > 63 || color < 1 || color > 255 ||
+        (!marks.isUndefined() && (!marks.isInteger() || !bends.toBool() || markCount < 2 ||
+                                  markCount > std::numeric_limits<int>::max())) ||
+        (!notches.isUndefined() &&
+         (bends.toBool() || !marks.isUndefined() || !coordinate(diameter) || diameter <= 0)))
         return {};
     const auto resolved =
         relative.toBool() ? QFileInfo(project).absoluteDir().absoluteFilePath(clean) : clean;
-    return DxfExportReference{QFileInfo(resolved).filesystemFilePath(), bends.toBool(),
-                              layer.toStdString(), static_cast<int>(color)};
+    return DxfExportReference{QFileInfo(resolved).filesystemFilePath(),
+                              bends.toBool(),
+                              layer.toStdString(),
+                              static_cast<int>(color),
+                              marks.isUndefined() ? 0 : static_cast<int>(markCount),
+                              notches.isUndefined() ? std::nullopt : std::optional{diameter}};
 }
 } // namespace
 
@@ -167,12 +203,19 @@ QCborMap writeProjectDxf(const ProjectDxf &dxf, const QCborMap &inputs,
     auto data = cutData(dxf.flat->info());
     if (data.isEmpty())
         return {};
-    if (dxf.exported && QFileInfo(dxf.exported->path).isAbsolute())
-        data.insert(QStringLiteral("export"), writeReference(*dxf.exported, project));
+    auto version = cacheVersion;
+    if (dxf.exported && QFileInfo(dxf.exported->path).isAbsolute()) {
+        const auto reference = writeReference(*dxf.exported, project);
+        if (reference.contains(QStringLiteral("bendNotchDiameterMm")))
+            version = notchesCacheVersion;
+        else if (reference.contains(QStringLiteral("bendMarkCount")))
+            version = marksCacheVersion;
+        data.insert(QStringLiteral("export"), reference);
+    }
     const auto payload = QCborValue(data).toCbor();
     if (payload.size() > maximumBytes)
         return {};
-    return {{QStringLiteral("version"), cacheVersion},
+    return {{QStringLiteral("version"), version},
             {QStringLiteral("payload"), payload},
             {QStringLiteral("sha256"), fingerprint(inputs, payload)}};
 }
@@ -180,7 +223,8 @@ QCborMap writeProjectDxf(const ProjectDxf &dxf, const QCborMap &inputs,
 ProjectDxf readProjectDxf(const QCborValue &value, const QCborMap &inputs,
                           const std::filesystem::path &project) {
     const auto record = value.toMap();
-    if (record.value(QStringLiteral("version")).toInteger() != cacheVersion)
+    const auto version = record.value(QStringLiteral("version")).toInteger();
+    if (version != cacheVersion && version != marksCacheVersion && version != notchesCacheVersion)
         return {};
     const auto payload = record.value(QStringLiteral("payload")).toByteArray();
     if (payload.isEmpty() || payload.size() > maximumBytes ||

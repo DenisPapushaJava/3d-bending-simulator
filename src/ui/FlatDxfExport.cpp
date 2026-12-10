@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numbers>
 #include <numeric>
@@ -15,6 +16,11 @@ namespace {
 using application::PointMm;
 constexpr double axisTolerance = 1.e-8;
 constexpr double markingGapMm = .3;
+constexpr double markClearanceMm = 1.;
+constexpr double markLengthMm = 15.;
+constexpr double markPitchMm = markLengthMm + 5.;
+// Keep extremely large coordinates from expanding the drawing to millions of entities.
+constexpr int maximumMarkEntities = 32768;
 constexpr double fullTurn = 2 * std::numbers::pi;
 constexpr auto cutLayer = "0";
 bool finite(const PointMm &p) {
@@ -499,6 +505,240 @@ void collectAxisEvents(const application::FlatCutProfile &profile, QPointF origi
         }
     }
 }
+
+using AxisInterval = std::pair<double, double>;
+
+void collectMaterialIntervals(const application::FlatCutProfile &profile, QPointF origin,
+                              QPointF unit, double length, double gap,
+                              std::vector<AxisEvent> &events,
+                              std::vector<AxisInterval> &intervals) {
+    events.clear();
+    intervals.clear();
+    collectAxisEvents(profile, origin, unit, events);
+    std::sort(events.begin(), events.end(), [](const auto &a, const auto &b) { return a.x < b.x; });
+    bool inside = false;
+    int boundary = 0;
+    std::size_t i = 0;
+    while (i < events.size()) {
+        const auto left = events[i].x;
+        do {
+            inside ^= events[i].crossing;
+            boundary += events[i++].boundaryDelta;
+        } while (i < events.size() && events[i].x - left <= axisTolerance);
+        if (i == events.size() || !inside || boundary > 0)
+            continue;
+        const auto from = std::max(0., events[i - 1].x + gap);
+        const auto to = std::min(length, events[i].x - gap);
+        if (to - from > axisTolerance)
+            intervals.emplace_back(from, to);
+    }
+}
+
+std::optional<AxisInterval> diskSlice(QPointF centre, double radius) {
+    if (radius - std::abs(centre.y()) <= axisTolerance)
+        return {};
+    const auto half = circleHalfChord(centre, radius);
+    return AxisInterval{centre.x() - half, centre.x() + half};
+}
+
+bool clipSlab(AxisInterval &range, double slope, double intercept, double low, double high) {
+    if (slope == 0)
+        return low < intercept && intercept < high;
+    const auto a = (low - intercept) / slope, b = (high - intercept) / slope;
+    range.first = std::max(range.first, std::min(a, b));
+    range.second = std::min(range.second, std::max(a, b));
+    return range.first < range.second;
+}
+
+void addEndDisk(QPointF centre, std::vector<AxisInterval> &forbidden) {
+    if (const auto disk = diskSlice(centre, markClearanceMm))
+        forbidden.push_back(*disk);
+}
+
+void addLineClearance(QPointF a, QPointF b, double axisLength,
+                      std::vector<AxisInterval> &forbidden) {
+    // A tangent edge is outside the open clearance band, even after roundoff.
+    const auto tangentLimit = markClearanceMm - axisTolerance;
+    if (std::min(a.y(), b.y()) >= tangentLimit || std::max(a.y(), b.y()) <= -tangentLimit)
+        return;
+    addEndDisk(a, forbidden);
+    addEndDisk(b, forbidden);
+    // The part of a capsule between its two end disks is a finite strip.
+    const auto delta = b - a;
+    const auto length = std::hypot(delta.x(), delta.y());
+    if (length == 0)
+        return;
+    const auto unit = delta / length;
+    AxisInterval range{0, axisLength};
+    if (clipSlab(range, unit.x(), -QPointF::dotProduct(a, unit), 0, length) &&
+        clipSlab(range, -unit.y(), unit.y() * a.x() - unit.x() * a.y(), -markClearanceMm,
+                 markClearanceMm))
+        forbidden.push_back(range);
+}
+
+void addArcClearance(QPointF centre, double radius, double sweep, QPointF a, QPointF b,
+                     std::vector<AxisInterval> &forbidden) {
+    const auto outer = diskSlice(centre, radius + markClearanceMm);
+    if (!outer)
+        return;
+    const bool full = sweep == 0;
+    if (!full) {
+        addEndDisk(a, forbidden);
+        addEndDisk(b, forbidden);
+    }
+    const auto inner = diskSlice(centre, radius - markClearanceMm);
+    // The nearest point in the interior of a circular arc lies on the same ray.
+    // Its admissibility can change only at the two radii or the sweep boundaries.
+    std::array<double, 6> cuts;
+    cuts.fill(outer->second);
+    cuts.front() = outer->first;
+    std::size_t count = 1;
+    const auto split = [&](double x) {
+        if (x > outer->first && x < outer->second)
+            cuts[count++] = x;
+    };
+    if (inner) {
+        split(inner->first);
+        split(inner->second);
+    }
+    if (!full && centre.y() == 0)
+        split(centre.x());
+    else if (!full)
+        for (auto end : {a, b}) {
+            end -= centre;
+            if (end.y() != 0)
+                split(centre.x() - centre.y() * (end.x() / end.y()));
+        }
+    std::sort(cuts.begin(), cuts.end());
+    const auto start = std::atan2(a.y() - centre.y(), a.x() - centre.x());
+    for (std::size_t i = 1; i < cuts.size(); ++i) {
+        const auto middle = std::midpoint(cuts[i - 1], cuts[i]);
+        if (cuts[i - 1] == cuts[i] || (inner && middle > inner->first && middle < inner->second))
+            continue;
+        const auto angle = std::atan2(-centre.y(), middle - centre.x());
+        const auto progress =
+            std::fmod((angle - start) * std::copysign(1., sweep) + fullTurn, fullTurn);
+        if (full || progress <= std::abs(sweep))
+            forbidden.emplace_back(cuts[i - 1], cuts[i]);
+    }
+}
+
+bool collectClearance(const application::FlatCutProfile &profile, QPointF origin, QPointF unit,
+                      double length, std::vector<AxisInterval> &forbidden) {
+    const auto local = [=](const PointMm &point) {
+        const auto dx = point.x - origin.x(), dy = point.y - origin.y();
+        return QPointF(dx * unit.x() + dy * unit.y(), dy * unit.x() - dx * unit.y());
+    };
+    const auto valid = [](QPointF p) { return std::isfinite(p.x()) && std::isfinite(p.y()); };
+    forbidden.clear();
+    for (const auto &loop : profile.loops) {
+        if (loop.radiusMm > 0) {
+            const auto centre = local(loop.centre);
+            if (!valid(centre) || !std::isfinite(loop.radiusMm))
+                return false;
+            addArcClearance(centre, loop.radiusMm, 0, {}, {}, forbidden);
+            continue;
+        }
+        if (loop.radiusMm != 0 || loop.vertices.size() < 2)
+            return false;
+        for (std::size_t i = 0; i < loop.vertices.size(); ++i) {
+            const auto &start = loop.vertices[i];
+            const auto &end = loop.vertices[(i + 1) % loop.vertices.size()].point;
+            const auto a = local(start.point), b = local(end);
+            if (!valid(a) || !valid(b) || !std::isfinite(start.bulge) ||
+                (a.x() == b.x() && a.y() == b.y()))
+                return false;
+            if (start.bulge == 0) {
+                addLineClearance(a, b, length, forbidden);
+            } else {
+                const auto arc = cutArc(start.point, end, start.bulge);
+                const auto centre = local(arc.centre);
+                if (!valid(centre) || !std::isfinite(arc.radius) || arc.radius <= 0)
+                    return false;
+                addArcClearance(centre, arc.radius, arc.sweep, a, b, forbidden);
+            }
+        }
+    }
+    return true;
+}
+
+std::vector<AxisInterval> markStarts(const std::vector<AxisInterval> &material,
+                                     std::vector<AxisInterval> &forbidden) {
+    std::sort(forbidden.begin(), forbidden.end());
+    std::size_t merged = 0;
+    for (const auto &interval : forbidden) {
+        if (merged && interval.first <= forbidden[merged - 1].second)
+            forbidden[merged - 1].second = std::max(forbidden[merged - 1].second, interval.second);
+        else
+            forbidden[merged++] = interval;
+    }
+    forbidden.resize(merged);
+    std::vector<AxisInterval> result;
+    const auto add = [&](double from, double to) {
+        const auto last = to - markLengthMm;
+        if (last >= from) {
+            result.emplace_back(from, last);
+        } else if (from - last <= axisTolerance) {
+            // An exact-length strip has one valid start, not an inverted interval.
+            const auto start = std::midpoint(from, last);
+            result.emplace_back(start, start);
+        }
+    };
+    std::size_t i = 0;
+    for (const auto &[left, right] : material) {
+        auto from = left;
+        while (i < forbidden.size() && forbidden[i].second <= from)
+            ++i;
+        for (; i < forbidden.size() && forbidden[i].first < right; ++i) {
+            add(from, forbidden[i].first);
+            from = std::max(from, forbidden[i].second);
+            if (from >= right)
+                break;
+        }
+        add(from, right);
+    }
+    return result;
+}
+
+int markCapacity(const std::vector<AxisInterval> &starts) {
+    if (starts.empty())
+        return 0;
+    // Reserve the far-end mark, then pack the rest from the near end.
+    const auto last = starts.back().second;
+    auto next = starts.front().first;
+    int count = 1;
+    for (const auto &[low, high] : starts) {
+        const auto first = std::max(low, next), limit = std::min(high, last - markPitchMm);
+        if (first > limit + axisTolerance)
+            continue;
+        const auto fit = std::floor((limit - first + axisTolerance) / markPitchMm) + 1;
+        if (fit >= std::numeric_limits<int>::max() - count)
+            return std::numeric_limits<int>::max();
+        count += static_cast<int>(fit);
+        next = first + fit * markPitchMm;
+    }
+    return count;
+}
+
+std::optional<double> nearestMarkStart(const std::vector<AxisInterval> &starts, double ideal,
+                                       double minimum, double maximum) {
+    if (minimum > maximum + axisTolerance)
+        return {};
+    // At an exact pitch, the two bounds can round to opposite sides of the same point.
+    const auto target = std::clamp(ideal, std::min(minimum, maximum), maximum);
+    const auto after =
+        std::lower_bound(starts.begin(), starts.end(), target,
+                         [](const auto &range, double x) { return range.second < x; });
+    std::optional<double> best;
+    if (after != starts.end() && after->first <= maximum + axisTolerance)
+        best = std::max(after->first, target);
+    if (after != starts.begin()) {
+        const auto before = std::prev(after)->second;
+        if (before >= minimum - axisTolerance && (!best || target - before <= *best - target))
+            best = before;
+    }
+    return best;
+}
 } // namespace
 
 FlatDxfFrame flatDxfFrame(const application::FlatPatternInfo &flat) {
@@ -601,6 +841,7 @@ std::vector<QLineF> dxfBendLines(const application::FlatPatternInfo &flat) {
     if (!flat.cutProfile)
         return result;
     std::vector<AxisEvent> events;
+    std::vector<AxisInterval> material;
     for (const auto &bend : flat.bends) {
         const auto ends = bend.centreLine();
         const QPointF origin(ends[0].x, ends[0].y), target(ends[1].x, ends[1].y);
@@ -608,26 +849,92 @@ std::vector<QLineF> dxfBendLines(const application::FlatPatternInfo &flat) {
         if (!std::isfinite(length) || length <= axisTolerance)
             continue;
         const auto unit = (target - origin) / length;
-        events.clear();
-        collectAxisEvents(*flat.cutProfile, origin, unit, events);
-        std::sort(events.begin(), events.end(),
-                  [](const auto &a, const auto &b) { return a.x < b.x; });
-        bool inside = false;
-        int boundary = 0;
-        std::size_t i = 0;
-        while (i < events.size()) {
-            const auto left = events[i].x;
-            do {
-                inside ^= events[i].crossing;
-                boundary += events[i++].boundaryDelta;
-            } while (i < events.size() && events[i].x - left <= axisTolerance);
-            if (i == events.size() || !inside || boundary > 0)
-                continue;
-            const auto from = std::max(0., events[i - 1].x + markingGapMm);
-            const auto to = std::min(length, events[i].x - markingGapMm);
-            if (to - from > axisTolerance)
-                result.emplace_back(origin + unit * from, origin + unit * to);
+        collectMaterialIntervals(*flat.cutProfile, origin, unit, length, markingGapMm, events,
+                                 material);
+        for (const auto &[from, to] : material)
+            result.emplace_back(origin + unit * from, origin + unit * to);
+    }
+    return result;
+}
+
+DxfBendMarkLayout prepareDxfBendMarks(const application::FlatPatternInfo &flat) {
+    DxfBendMarkLayout result;
+    if (!flat.cutProfile || flat.cutProfile->loops.empty() ||
+        flat.bends.size() > application::maximumFlatBendSegments)
+        return result;
+    result.axes.reserve(flat.bends.size());
+    std::vector<AxisEvent> events;
+    std::vector<AxisInterval> material, forbidden;
+    for (const auto &bend : flat.bends) {
+        const auto ends = bend.centreLine();
+        const QPointF origin(ends[0].x, ends[0].y), target(ends[1].x, ends[1].y);
+        const auto length = QLineF(origin, target).length();
+        if (!std::isfinite(length) || length <= axisTolerance)
+            return {};
+        if (length + axisTolerance < markLengthMm + markPitchMm) {
+            result.unmarkedBends.push_back(bend.bendIndex);
+            continue;
         }
+        const auto unit = (target - origin) / length;
+        if (!collectClearance(*flat.cutProfile, origin, unit, length, forbidden))
+            return {};
+        collectMaterialIntervals(*flat.cutProfile, origin, unit, length, 0, events, material);
+        auto starts = markStarts(material, forbidden);
+        const auto capacity = markCapacity(starts);
+        if (capacity < 2) {
+            result.unmarkedBends.push_back(bend.bendIndex);
+            continue;
+        }
+        result.maximumCount = std::max(result.maximumCount, capacity);
+        result.axes.push_back({origin, unit, std::move(starts), capacity});
+    }
+    if (!result.axes.empty()) {
+        const auto entityLimit = maximumMarkEntities / static_cast<int>(result.axes.size());
+        result.maximumCount = std::min(result.maximumCount, entityLimit);
+    }
+    auto &unmarked = result.unmarkedBends;
+    std::sort(unmarked.begin(), unmarked.end());
+    unmarked.erase(std::unique(unmarked.begin(), unmarked.end()), unmarked.end());
+    return result;
+}
+
+std::vector<QLineF> DxfBendMarkLayout::lines(int requested) const {
+    if (requested < 2 || requested > maximumCount)
+        return {};
+    std::vector<QLineF> result;
+    result.reserve(axes.size() * static_cast<std::size_t>(requested));
+    std::vector<double> latest(static_cast<std::size_t>(requested));
+    for (const auto &axis : axes) {
+        const auto count = std::min(requested, axis.capacity);
+        const auto first = axis.starts.front().first, last = axis.starts.back().second;
+        // Bound each middle mark from the far end so a choice cannot crowd out its successors.
+        latest[static_cast<std::size_t>(count - 1)] = last;
+        auto limit = axis.starts.end();
+        for (int i = count - 2; i > 0; --i) {
+            const auto high = latest[static_cast<std::size_t>(i + 1)] - markPitchMm;
+            limit = std::upper_bound(axis.starts.begin(), limit, high + axisTolerance,
+                                     [](double x, const auto &range) { return x < range.first; });
+            if (limit == axis.starts.begin())
+                return {};
+            const auto &[low, end] = *std::prev(limit);
+            latest[static_cast<std::size_t>(i)] = std::clamp(high, low, end);
+        }
+        const auto add = [&](double from) {
+            result.emplace_back(axis.origin + axis.unit * from,
+                                axis.origin + axis.unit * (from + markLengthMm));
+        };
+        add(first);
+        auto previous = first;
+        for (int i = 1; i < count - 1; ++i) {
+            const auto ideal = std::lerp(first, last, static_cast<double>(i) / (count - 1));
+            const auto position = nearestMarkStart(axis.starts, ideal, previous + markPitchMm,
+                                                   latest[static_cast<std::size_t>(i)]);
+            if (!position)
+                return {};
+            previous = *position;
+            add(previous);
+        }
+        add(last);
     }
     return result;
 }
@@ -645,7 +952,17 @@ QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &fl
                      const FlatDxfOptions &options) {
     if (!flat.cutProfile || flat.cutProfile->loops.empty())
         return QStringLiteral("Контуры для резки не подтверждены.");
-    const bool includeBends = options.includeBends && !flat.bends.empty();
+    const auto notches = options.bendNotchDiameterMm
+                             ? prepareDxfBendNotches(flat, *options.bendNotchDiameterMm)
+                             : DxfBendNotchLayout{};
+    if (options.bendNotchDiameterMm && !notches.exterior)
+        return QStringLiteral("Не удалось разместить метки-вырезы на контуре резки.");
+    const bool includeBends = !notches.exterior && options.includeBends && !flat.bends.empty();
+    const auto invalidMarks =
+        QStringLiteral("Не удалось разместить короткие метки с заданными параметрами.");
+    if (!notches.exterior && options.includeBends && options.bendMarkCount != 0 &&
+        (!includeBends || options.bendMarkCount < 2))
+        return invalidMarks;
     if (includeBends &&
         (!validBendLayer(options.bendLayer) || options.bendColor < 1 || options.bendColor > 255))
         return QStringLiteral("Проверьте имя и цвет слоя линий гиба.");
@@ -653,7 +970,9 @@ QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &fl
     Dxf dxf;
     dxf.begin(includeBends ? bendLayer : QByteArray{}, options.bendColor);
     const auto frame = flatDxfFrame(flat);
-    for (const auto &loop : flat.cutProfile->loops) {
+    for (std::size_t loopIndex = 0; loopIndex < flat.cutProfile->loops.size(); ++loopIndex) {
+        const auto &loop = loopIndex == 0 && notches.exterior ? *notches.exterior
+                                                              : flat.cutProfile->loops[loopIndex];
         if (loop.radiusMm > 0 && std::isfinite(loop.radiusMm) && finite(loop.centre)) {
             const auto centre = frame.map(loop.centre);
             const auto radius = loop.radiusMm;
@@ -683,7 +1002,12 @@ QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &fl
                 std::hypot(ends[1].x - ends[0].x, ends[1].y - ends[0].y) <= 1.e-8)
                 return QStringLiteral("Некорректная линия гиба.");
         }
-        for (const auto &line : dxfBendLines(flat))
+        auto lines = options.bendMarkCount == 0
+                         ? dxfBendLines(flat)
+                         : prepareDxfBendMarks(flat).lines(options.bendMarkCount);
+        if (options.bendMarkCount != 0 && lines.empty())
+            return invalidMarks;
+        for (const auto &line : lines)
             dxf.line(bendLayer, frame.map({line.x1(), line.y1(), 0}),
                      frame.map({line.x2(), line.y2(), 0}));
     }

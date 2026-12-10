@@ -1,10 +1,13 @@
 #pragma once
 
-#include "bending/application/FlatPattern.h"
+#include "FlatDxfExport.h"
+#include "FlatDxfGeometry.h"
 #include "bending/application/MeasurementDisplay.h"
 #include <QGraphicsView>
 #include <array>
 #include <optional>
+#include <utility>
+#include <vector>
 
 class QGraphicsPathItem;
 
@@ -14,7 +17,10 @@ class FlatDxfPreview final : public QGraphicsView {
   public:
     explicit FlatDxfPreview(QWidget *parent = nullptr);
     void setPattern(application::FlatPatternPtr pattern);
-    void setBends(bool visible, const QColor &color);
+    const DxfBendMarkLayout &bendMarkLayout();
+    const DxfBendNotchLayout *setBendNotches(std::optional<double> diameterMm);
+    bool canFitBendNotches(double diameterMm);
+    void setBends(bool visible, const QColor &color, int markCount = 0);
     void setMeasuring(bool enabled);
     void setDimensionDecimals(int decimals);
     void fitDrawing();
@@ -66,6 +72,8 @@ class FlatDxfPreview final : public QGraphicsView {
     void updateHover(const QPoint &position, Qt::KeyboardModifiers modifiers);
     Dimension between(const Pick &first, const Pick &second) const;
     void clearMeasurement();
+    void updateBendLines(const std::vector<QLineF> &);
+    void updateCutGeometry(const application::FlatCutLoop *exterior);
     void selectAt(const QPoint &position, Qt::KeyboardModifiers modifiers);
     [[nodiscard]] std::array<QString, 3> dimensionText(const Dimension &) const;
     void publishMeasurement();
@@ -74,11 +82,17 @@ class FlatDxfPreview final : public QGraphicsView {
                             const QRectF &arcBounds) const;
 
     application::FlatPatternPtr pattern_;
-    QGraphicsPathItem *bends_ = nullptr;
+    QGraphicsPathItem *cut_ = nullptr, *bends_ = nullptr;
     QWidget *axesIndicator_ = nullptr;
     std::vector<Curve> outline_;
     std::vector<QRectF> circles_;
-    std::vector<QLineF> bendLines_;
+    std::vector<QLineF> fullBendLines_, bendLines_;
+    FlatDxfFrame frame_;
+    std::optional<DxfBendMarkLayout> markLayout_;
+    std::optional<double> notchDiameterMm_;
+    DxfBendNotchLayout notchLayout_;
+    std::optional<std::pair<double, bool>> notchFit_;
+    int bendMarkCount_ = 0;
     QRectF drawingBounds_;
     std::optional<QPoint> panPosition_;
     std::optional<Pick> hover_;
