@@ -200,8 +200,9 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     bendMode->addItem(QStringLiteral("Короткие метки"), int(BendMarking::Marks));
     bendMode->addItem(QStringLiteral("Метки-вырезы"), int(BendMarking::Notches));
     const auto previousMarkCount = savedExport ? savedExport->bendMarkCount : 0;
-    const auto previousNotchDiameter =
-        savedExport ? savedExport->bendNotchDiameterMm : std::nullopt;
+    const auto *previousNotchDiameter = savedExport && savedExport->bendNotchDiameterMm
+                                            ? &*savedExport->bendNotchDiameterMm
+                                            : nullptr;
     auto defaultMode = BendMarking::Full;
     if (planar)
         defaultMode = BendMarking::Off;
@@ -240,8 +241,10 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     notchDiameter->setRange(.01, 1.e8);
     notchDiameter->setSingleStep(.1);
     notchDiameter->setSuffix(QStringLiteral(" мм"));
-    const auto initialDiameter = previousNotchDiameter.value_or(
-        settings->value(notchDiameterKey, defaultNotchDiameterMm).toDouble());
+    const auto initialDiameter =
+        previousNotchDiameter
+            ? *previousNotchDiameter
+            : settings->value(notchDiameterKey, defaultNotchDiameterMm).toDouble();
     notchDiameter->setValue(std::isfinite(initialDiameter) &&
                                     initialDiameter >= notchDiameter->minimum() &&
                                     initialDiameter <= notchDiameter->maximum()
