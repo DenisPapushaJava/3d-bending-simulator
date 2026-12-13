@@ -14,9 +14,13 @@ struct FlatDxfOptions {
     int bendColor = 1;     // AutoCAD Color Index (ACI), red by default.
     int bendMarkCount = 0; // Requested maximum per bend. 0 keeps full bend lines.
     std::optional<double> bendNotchDiameterMm = std::nullopt;
+    bool nominalCircleHoles = false;
+    bool operator==(const FlatDxfOptions &) const = default;
 };
 
 bool validBendLayer(const QString &name);
+[[nodiscard]] std::optional<application::FlatPatternInfo>
+flatDxfNominalHolePattern(const application::FlatPatternInfo &flat);
 // Clipped marking segments in the source flat XY frame, before DXF orientation.
 std::vector<QLineF> dxfBendLines(const application::FlatPatternInfo &flat);
 struct DxfBendMarkLayout {

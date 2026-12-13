@@ -10,6 +10,7 @@ struct DxfExportReference {
     int bendColor = 1;
     int bendMarkCount = 0; // Zero preserves the original continuous bend lines.
     std::optional<double> bendNotchDiameterMm = std::nullopt;
+    bool nominalCircleHoles = false;
 };
 
 // Numerical cut geometry for the DXF workflow only. No CAD shape or simulation state.

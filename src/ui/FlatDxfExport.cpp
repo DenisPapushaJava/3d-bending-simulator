@@ -948,8 +948,33 @@ bool validBendLayer(const QString &name) {
            pattern.match(name).hasMatch();
 }
 
-QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &flat,
+std::optional<application::FlatPatternInfo>
+flatDxfNominalHolePattern(const application::FlatPatternInfo &flat) {
+    if (!flat.cutProfile || flat.cutProfile->nominalCircles.empty())
+        return {};
+    auto profile = std::make_shared<application::FlatCutProfile>(*flat.cutProfile);
+    std::vector<bool> replaced(profile->loops.size());
+    for (const auto &circle : profile->nominalCircles) {
+        if (circle.loopIndex == 0 || circle.loopIndex >= profile->loops.size() ||
+            replaced[circle.loopIndex] || !finite(circle.centre) ||
+            !std::isfinite(circle.radiusMm) || circle.radiusMm <= 0)
+            return {};
+        profile->loops[circle.loopIndex] = {{}, circle.centre, circle.radiusMm};
+        replaced[circle.loopIndex] = true;
+    }
+    profile->nominalCircles.clear();
+    auto result = flat;
+    result.cutProfile = std::move(profile);
+    return result;
+}
+
+QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &source,
                      const FlatDxfOptions &options) {
+    const auto selected =
+        options.nominalCircleHoles ? flatDxfNominalHolePattern(source) : std::nullopt;
+    if (options.nominalCircleHoles && !selected)
+        return QStringLiteral("Вариант с круглыми отверстиями недоступен.");
+    const auto &flat = selected ? *selected : source;
     if (!flat.cutProfile || flat.cutProfile->loops.empty())
         return QStringLiteral("Контуры для резки не подтверждены.");
     const auto notches = options.bendNotchDiameterMm

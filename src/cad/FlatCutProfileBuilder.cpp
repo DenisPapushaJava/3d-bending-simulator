@@ -7,18 +7,23 @@
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepTools.hxx>
 #include <BRepTools_WireExplorer.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <GeomConvert_BSplineCurveToBezierCurve.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_BezierCurve.hxx>
+#include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
@@ -138,7 +143,8 @@ bool repairCutJoin(const CurveEnd &current, const CurveEnd &following, PointMm &
 
 std::optional<FlatCutLoop> readLoop(const TopoDS_Wire &wire, double tolerance,
                                     bool *approximated = nullptr, std::stop_token stop = {},
-                                    bool allowSplineJoin = false) {
+                                    bool allowSplineJoin = false,
+                                    std::optional<double> maximumCutError = {}) {
     FlatCutLoop loop;
     std::vector<CurveEnd> ends;
     TopTools_IndexedMapOfShape edges;
@@ -156,7 +162,9 @@ std::optional<FlatCutLoop> readLoop(const TopoDS_Wire &wire, double tolerance,
             return {};
         const auto vertex = loop.vertices.size();
         if (approximated && curve.GetType() == GeomAbs_BSplineCurve) {
-            const double chordError = allowSplineJoin ? splineJoinBudget : maximumChordError;
+            const double chordError =
+                maximumCutError ? std::min(maximumChordError, *maximumCutError * .75)
+                                : (allowSplineJoin ? splineJoinBudget : maximumChordError);
             if (!appendSpline(curve, reversed, tolerance, chordError, loop.vertices, stop))
                 return {};
             *approximated = true;
@@ -192,7 +200,14 @@ std::optional<FlatCutLoop> readLoop(const TopoDS_Wire &wire, double tolerance,
         const auto &following = ends[(i + 1) % ends.size()];
         auto &next = loop.vertices[following.firstCutVertex].point;
         const auto &end = ends[i].point;
-        if (std::hypot(end.X() - next.x, end.Y() - next.y) > joinTolerance) {
+        const double gap = std::hypot(end.X() - next.x, end.Y() - next.y);
+        if (maximumCutError) {
+            const double bulge = std::abs(loop.vertices[ends[i].firstCutVertex].bulge);
+            // An arc over a semicircle can move farther than its edited endpoint.
+            const double shift = gap * (bulge > 1 ? (bulge + 1 / bulge) / 2 : 1);
+            if (shift > std::min(joinTolerance, *maximumCutError / 4))
+                return {};
+        } else if (gap > joinTolerance) {
             if (!approximated ||
                 !repairCutJoin(ends[i], following, next, tolerance, allowSplineJoin))
                 return {};
@@ -210,6 +225,12 @@ std::optional<FlatCutLoop> readLoop(const TopoDS_Wire &wire, double tolerance,
 // Rebuild the emitted contour for validation when any curve was approximated.
 TopoDS_Wire makeCutWire(const FlatCutLoop &loop, std::stop_token stop) {
     BRepBuilderAPI_MakeWire wire;
+    if (loop.radiusMm > 0) {
+        const gp_Circ circle(gp_Ax2(gp_Pnt(loop.centre.x, loop.centre.y, 0), vertical),
+                             loop.radiusMm);
+        wire.Add(BRepBuilderAPI_MakeEdge(circle).Edge());
+        return wire.IsDone() ? wire.Wire() : TopoDS_Wire();
+    }
     for (std::size_t i = 0; i < loop.vertices.size(); ++i) {
         if (stop.stop_requested())
             return {};
@@ -227,6 +248,86 @@ TopoDS_Wire makeCutWire(const FlatCutLoop &loop, std::stop_token stop) {
             return {};
     }
     return wire.Wire();
+}
+
+bool verifyNominalCircles(const std::vector<FlatCutLoop> &loops,
+                          const std::vector<NominalCutCircle> &circles, double tolerance,
+                          std::stop_token stop) {
+    if (loops.empty() || circles.empty() || stop.stop_requested())
+        return false;
+    std::vector<bool> replaced(loops.size());
+    for (const auto &circle : circles) {
+        if (circle.loopIndex == 0 || circle.loopIndex >= loops.size() ||
+            replaced[circle.loopIndex] || !std::isfinite(circle.centre.x) ||
+            !std::isfinite(circle.centre.y) || !std::isfinite(circle.radiusMm) ||
+            circle.radiusMm <= tolerance)
+            return false;
+        replaced[circle.loopIndex] = true;
+    }
+
+    // Validate the alternative against the actual cut primitives, including
+    // any tessellated contours and openings restored from the original sheet.
+    const gp_Pln plane(gp_Pnt(0, 0, 0), vertical);
+    BRepBuilderAPI_MakeFace sheet(plane);
+    BRep_Builder builder;
+    TopoDS_Compound boundaries;
+    builder.MakeCompound(boundaries);
+    std::vector<gp_Pnt> boundaryPoints;
+    for (std::size_t i = 0; i < loops.size(); ++i) {
+        if (stop.stop_requested())
+            return false;
+        if (replaced[i])
+            continue;
+        const auto wire = makeCutWire(loops[i], stop);
+        if (wire.IsNull())
+            return false;
+        const BRepBuilderAPI_MakeFace region(plane, wire, true);
+        if (!region.IsDone())
+            return false;
+        auto boundary = BRepTools::OuterWire(region.Face());
+        const TopExp_Explorer vertices(boundary, TopAbs_VERTEX);
+        if (!vertices.More())
+            return false;
+        boundaryPoints.push_back(BRep_Tool::Pnt(TopoDS::Vertex(vertices.Current())));
+        builder.Add(boundaries, boundary);
+        if (i == 0)
+            sheet.Init(region.Face());
+        else {
+            boundary.Reverse();
+            sheet.Add(boundary);
+        }
+    }
+    if (!sheet.IsDone() || !BRepCheck_Analyzer(sheet.Face()).IsValid())
+        return false;
+
+    for (std::size_t i = 0; i < circles.size(); ++i) {
+        if (stop.stop_requested())
+            return false;
+        const auto &circle = circles[i];
+        const gp_Pnt centre(circle.centre.x, circle.centre.y, 0);
+        const auto radius = circle.radiusMm;
+        const gp_Pnt onCircle(centre.X() + radius, centre.Y(), 0);
+        if (BRepClass_FaceClassifier(sheet.Face(), onCircle, tolerance).State() != TopAbs_IN)
+            return false;
+        // A disjoint boundary can still lie completely inside the new hole.
+        if (std::any_of(boundaryPoints.begin(), boundaryPoints.end(), [&](const auto &point) {
+                return centre.Distance(point) <= radius + tolerance;
+            }))
+            return false;
+        const auto wire = makeCutWire(FlatCutLoop{{}, circle.centre, radius}, stop);
+        if (wire.IsNull())
+            return false;
+        const BRepExtrema_DistShapeShape distance(wire, boundaries);
+        if (!distance.IsDone() || distance.Value() <= tolerance)
+            return false;
+        for (std::size_t other = 0; other < i; ++other) {
+            const auto &b = circles[other];
+            if (std::hypot(centre.X() - b.centre.x, centre.Y() - b.centre.y) <=
+                radius + b.radiusMm + tolerance)
+                return false;
+        }
+    }
+    return true;
 }
 
 double signedArea(const FlatCutLoop &loop) {
@@ -465,7 +566,9 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
                     const application::ClosedCutouts &cutouts, const SheetLayout &layout,
                     const std::map<std::size_t, std::size_t> &owners, const gp_Trsf &origin,
                     double thickness, double tolerance, std::stop_token stop, bool midThickness,
-                    CutJoinPolicy joinPolicy, TopoDS_Face *verifiedStock) {
+                    CutJoinPolicy joinPolicy, TopoDS_Face *verifiedStock,
+                    std::optional<double> maximumInnerCutError,
+                    std::span<const NominalCircleSource> nominalCircles) {
     if (cutouts.status != ClosedCutoutStatus::None && cutouts.status != ClosedCutoutStatus::Filled)
         return {};
     auto result = std::make_shared<FlatCutProfile>();
@@ -487,6 +590,8 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
         return {};
     result->loops.push_back(std::move(*exterior));
     std::vector<TopoDS_Wire> innerForCheck;
+    std::vector<NominalCutCircle> replacements;
+    replacements.reserve(nominalCircles.size());
     for (TopoDS_Iterator w(face); w.More(); w.Next()) {
         if (w.Value().IsSame(outer))
             continue;
@@ -494,7 +599,8 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
             return {};
         const auto wire = TopoDS::Wire(w.Value());
         bool innerApproximated = false;
-        auto loop = readLoop(wire, tolerance, &innerApproximated, stop, joinSplineLines);
+        auto loop = readLoop(wire, tolerance, &innerApproximated, stop, joinSplineLines,
+                             maximumInnerCutError);
         if (!loop)
             return {};
         if (innerApproximated) {
@@ -507,6 +613,13 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
             return {};
         approximated |= innerApproximated;
         innerForCheck.push_back(std::move(checked));
+        for (const auto &nominal : nominalCircles) {
+            if (wire.IsSame(nominal.opening)) {
+                replacements.push_back(
+                    {result->loops.size(), xy(nominal.circle.Location()), nominal.circle.Radius()});
+                break;
+            }
+        }
         result->loops.push_back(std::move(*loop));
     }
     if (approximated) {
@@ -523,7 +636,7 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
         if (!openings)
             return {};
         result->blindOpenings = openings->blind;
-        if (openings->through.empty() && !verifiedStock)
+        if (openings->through.empty() && !verifiedStock && replacements.empty())
             return result;
         BRepBuilderAPI_MakeFace check(face);
         const double normal = BRepAdaptor_Surface(face).Plane().Axis().Direction().Z();
@@ -552,6 +665,14 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
     }
     if (verifiedStock && result->blindOpenings == 0)
         *verifiedStock = face;
+    if (replacements.size() == nominalCircles.size() && !replacements.empty()) {
+        try {
+            if (verifyNominalCircles(result->loops, replacements, tolerance, stop))
+                result->nominalCircles = std::move(replacements);
+        } catch (const Standard_Failure &) {
+            // An unsupported alternative leaves the verified DXF available.
+        }
+    }
     return result;
 }
 } // namespace bending::cad

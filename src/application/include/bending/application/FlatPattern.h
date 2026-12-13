@@ -43,7 +43,12 @@ struct FlatPatternInfo {
     std::optional<bool> positiveZIsSideA = {};
     std::shared_ptr<const ModelMeasurements> measurements = {};
     std::shared_ptr<const FlatCutProfile> cutProfile = {};
+    std::size_t ignoredCrossBendCutouts = 0;
 };
+[[nodiscard]] inline bool canUseFlatPatternOnDrawing(const FlatPatternInfo &info) noexcept {
+    return !info.ignoredCrossBendCutouts || (info.cutProfile && !info.cutProfile->loops.empty() &&
+                                             info.cutProfile->blindOpenings == 0);
+}
 class FlatPattern {
   public:
     virtual ~FlatPattern() = default;
@@ -53,6 +58,7 @@ using FlatPatternPtr = std::shared_ptr<const FlatPattern>;
 struct FlatPatternRequest {
     core::UnfoldSettings settings;
     std::optional<double> manualThicknessMm;
+    bool allowCrossBendCutouts = false;
     bool operator==(const FlatPatternRequest &) const = default;
 };
 enum class FlatPatternErrorCode {
@@ -65,6 +71,7 @@ enum class FlatPatternErrorCode {
 struct FlatPatternError {
     FlatPatternErrorCode code;
     std::string detail;
+    std::size_t crossBendCutouts = 0;
 };
 using FlatPatternResult = std::variant<FlatPatternPtr, FlatPatternError>;
 class FlatPatternBuilder {

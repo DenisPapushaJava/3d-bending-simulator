@@ -1,5 +1,8 @@
 #include "bending/cad/FlatPatternBuilder.h"
+#include "BendRecognizer.h"
 #include "BendSectorOwnership.h"
+#include "CrossBendCutouts.h"
+#include "CrossBendOpeningProfile.h"
 #include "FlatCutProfileBuilder.h"
 #include "FlatPatternDisplay.h"
 #include "FlatWallRegions.h"
@@ -9,10 +12,12 @@
 #include "SheetGeometry.h"
 #include "SheetOrientation.h"
 #include "TrimmedBend.h"
+#include "bending/application/BendPreparation.h"
 #include "bending/cad/CadDocument.h"
 #include "bending/cad/occt/DocumentAccess.h"
 #include "bending/cad/occt/FlatPatternAccess.h"
 #include "bending/simulation/SingleBend.h"
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
@@ -31,6 +36,7 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <GProp_GProps.hxx>
@@ -63,6 +69,8 @@ class CadFlatPattern final : public FlatPattern {
     FlatPatternInfo data;
     TopoDS_Shape display;
     TopoDS_Shape geometry;
+    TopoDS_Face drawingCutFace;
+    std::optional<RecognizedBend> restoredDrawingBend;
     std::vector<std::vector<PointMm>> contours;
     std::vector<std::array<TopoDS_Shape, 2>> lines;
     SheetLayout layout;
@@ -556,6 +564,13 @@ const TopoDS_Shape &OcctFlatPatternAccess::shape(const FlatPattern &p) {
 const TopoDS_Shape &OcctFlatPatternAccess::geometry(const FlatPattern &p) {
     return dynamic_cast<const CadFlatPattern &>(p).geometry;
 }
+const TopoDS_Face &OcctFlatPatternAccess::drawingCutFace(const FlatPattern &p) {
+    return dynamic_cast<const CadFlatPattern &>(p).drawingCutFace;
+}
+const RecognizedBend *OcctFlatPatternAccess::restoredDrawingBend(const FlatPattern &p) {
+    const auto &bend = dynamic_cast<const CadFlatPattern &>(p).restoredDrawingBend;
+    return bend ? &*bend : nullptr;
+}
 const std::vector<std::vector<PointMm>> &
 OcctFlatPatternAccess::openingContours(const FlatPattern &p) {
     return dynamic_cast<const CadFlatPattern &>(p).contours;
@@ -668,8 +683,174 @@ static FlatPatternPtr buildPlanarCutStock(const std::shared_ptr<const CadDocumen
     result->display = result->geometry;
     return result;
 }
+struct RepairedSheet {
+    CrossBendCutouts cutouts;
+    BendAnalysis analysis;
+};
+
+static int originalCylinderSkin(const TopoDS_Face &skin, const TopTools_IndexedMapOfShape &original,
+                                double tolerance, std::stop_token stop) {
+    const auto target = BRepAdaptor_Surface(skin, false).Cylinder();
+    const double targetArea = area(skin);
+    if (!std::isfinite(targetArea) || targetArea <= 1.e-8)
+        return 0;
+    const double areaTolerance = std::max(1.e-9, targetArea * 1.e-7);
+    Bnd_Box targetBox;
+    BRepBndLib::AddOptimal(skin, targetBox, false, false);
+    targetBox.Enlarge(tolerance);
+    int match = 0, comparisons = 0;
+    for (int i = 1; i <= original.Extent(); ++i) {
+        cancelled(stop);
+        const auto candidate = TopoDS::Face(original(i));
+        const BRepAdaptor_Surface surface(candidate, false);
+        if (surface.GetType() != GeomAbs_Cylinder)
+            continue;
+        const auto cylinder = surface.Cylinder();
+        if (!cylinder.Axis().Direction().IsParallel(target.Axis().Direction(), 1.e-7) ||
+            gp_Lin(target.Axis()).Distance(cylinder.Location()) > tolerance ||
+            std::abs(cylinder.Radius() - target.Radius()) > tolerance)
+            continue;
+        Bnd_Box candidateBox;
+        BRepBndLib::AddOptimal(candidate, candidateBox, false, false);
+        if (targetBox.IsOut(candidateBox))
+            continue;
+        if (++comparisons > 16)
+            return 0;
+        const double candidateArea = area(candidate);
+        if (!std::isfinite(candidateArea) || std::abs(candidateArea - targetArea) > areaTolerance)
+            continue;
+        if (!skin.IsSame(candidate)) {
+            const auto common = boolean<BRepAlgoAPI_Common>(skin, candidate, tolerance, stop,
+                                                            "Cannot identify original bend skin");
+            const double overlap = area(common);
+            if (!std::isfinite(overlap) || std::abs(overlap - targetArea) > areaTolerance ||
+                std::abs(overlap - candidateArea) > areaTolerance)
+                continue;
+        }
+        if (match)
+            return 0;
+        match = i;
+    }
+    return match;
+}
+
+static std::optional<RecognizedBend>
+restoredSourceBend(RecognizedBend bend, const SheetBendRegion &region, const CadFlatPattern &flat,
+                   const TopoDS_Shape &original, const TopTools_IndexedMapOfShape &repairedFaces,
+                   const std::vector<CrossBendOpening> &openings, double tolerance,
+                   std::stop_token stop) {
+    if (openings.empty())
+        return {};
+    const auto &skins = openings.front().bendSkins;
+    if (std::any_of(openings.begin(), openings.end(), [&](const auto &opening) {
+            return !opening.bendSkins[0].IsSame(skins[0]) || !opening.bendSkins[1].IsSame(skins[1]);
+        }))
+        return {};
+    TopTools_IndexedMapOfShape originalFaces;
+    TopExp::MapShapes(original, TopAbs_FACE, originalFaces);
+    const auto inner = originalCylinderSkin(skins[0], originalFaces, tolerance, stop);
+    const auto outer = originalCylinderSkin(skins[1], originalFaces, tolerance, stop);
+    if (!inner || !outer || inner == outer)
+        return {};
+
+    TopTools_IndexedDataMapOfShapeListOfShape neighbors;
+    TopExp::MapShapesAndAncestors(original, TopAbs_EDGE, TopAbs_FACE, neighbors);
+    const auto start = point(bend.axisStart), end = point(bend.axisEnd);
+    const gp_Dir axis(gp_Vec(start, end));
+    const gp_Vec axial(axis);
+    for (const int skin : {inner, outer}) {
+        const BRepAdaptor_Surface surface(TopoDS::Face(originalFaces(skin)));
+        const double offset = gp_Vec(start, surface.Cylinder().Location()).Dot(axial);
+        const double sign = surface.Cylinder().Axis().Direction().Dot(axis);
+        const double first = offset + sign * surface.FirstVParameter();
+        const double last = offset + sign * surface.LastVParameter();
+        if (!std::isfinite(first) || !std::isfinite(last) ||
+            std::abs(std::min(first, last)) > tolerance ||
+            std::abs(std::max(first, last) - start.Distance(end)) > tolerance)
+            return {};
+    }
+
+    bend.innerFace = static_cast<std::size_t>(inner);
+    bend.outerFace = static_cast<std::size_t>(outer);
+    for (std::size_t side = 0; side < 2; ++side) {
+        const auto pair = wall(bend, side);
+        const auto owner =
+            flat.layout.walls.at(region.parent).faces == pair ? region.parent : region.child;
+        if (flat.layout.walls.at(owner).faces != pair)
+            return {};
+        for (std::size_t layer = 0; layer < 2; ++layer) {
+            cancelled(stop);
+            auto &flange = bend.flangeFaces[side * 2 + layer];
+            const auto expected = plane(repairedFaces, flange);
+            const int skin = layer == 0 ? inner : outer;
+            std::size_t match = 0;
+            for (TopExp_Explorer it(originalFaces(skin), TopAbs_EDGE); it.More(); it.Next()) {
+                const auto edge = TopoDS::Edge(it.Current());
+                const BRepAdaptor_Curve curve(edge);
+                if (curve.GetType() != GeomAbs_Line ||
+                    !curve.Line().Direction().IsParallel(axis, 1.e-7))
+                    continue;
+                for (const auto &other : neighbors.FindFromKey(edge)) {
+                    const auto id = static_cast<std::size_t>(originalFaces.FindIndex(other));
+                    const auto found = flat.sourceWallOwners.find(id);
+                    if (found == flat.sourceWallOwners.end() || found->second != owner)
+                        continue;
+                    const auto source = BRepAdaptor_Surface(TopoDS::Face(other), false).Plane();
+                    if (!source.Axis().Direction().IsParallel(expected.Axis().Direction(), 1.e-7) ||
+                        source.Distance(expected.Location()) > tolerance)
+                        continue;
+                    if (match && match != id)
+                        return {};
+                    match = id;
+                }
+            }
+            if (!match)
+                return {};
+            flange = match;
+        }
+    }
+    // The drawing seed proves the original faces and overall span only.
+    bend.minimumStraightLengthMm = 0;
+    bend.straightIntervalMm.reset();
+    bend.preferWorkpieceReversed = false;
+    bend.interruptedStroke = 0;
+    return bend;
+}
+
+static TopoDS_Face withCrossBendOpenings(TopoDS_Face stock,
+                                         const std::vector<DevelopedCrossBendOpening> &openings,
+                                         double tolerance, std::stop_token stop,
+                                         std::vector<NominalCircleSource> &nominalCircles) {
+    stock.Orientation(TopAbs_FORWARD);
+    const auto plane = BRepAdaptor_Surface(stock).Plane();
+    BRepBuilderAPI_MakeFace combined(stock);
+    for (const auto &opening : openings) {
+        cancelled(stop);
+        const BRepBuilderAPI_MakeFace disk(plane, opening.wire, true);
+        if (!disk.IsDone() || !BRepCheck_Analyzer(disk.Face()).IsValid() ||
+            area(disk.Face()) <= 1.e-5)
+            return {};
+        auto boundary = BRepTools::OuterWire(disk.Face());
+        const auto vertex = TopExp_Explorer(boundary, TopAbs_VERTEX);
+        if (!vertex.More() || BRepClass_FaceClassifier(
+                                  combined.Face(), BRep_Tool::Pnt(TopoDS::Vertex(vertex.Current())),
+                                  std::min(tolerance, 1.e-4))
+                                      .State() != TopAbs_IN)
+            return {};
+        boundary.Reverse();
+        combined.Add(boundary);
+        if (opening.nominalCircle)
+            nominalCircles.push_back({boundary, *opening.nominalCircle});
+    }
+    if (nominalCircles.size() != openings.size())
+        nominalCircles.clear();
+    return combined.IsDone() && BRepCheck_Analyzer(combined.Face()).IsValid() ? combined.Face()
+                                                                              : TopoDS_Face();
+}
+
 static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest request,
-                                    std::stop_token stop, bool geometryOnly) {
+                                    std::stop_token stop, bool geometryOnly,
+                                    const RepairedSheet *repaired = nullptr) {
     try {
         cancelled(stop);
         const auto native = std::dynamic_pointer_cast<const CadDocument>(document);
@@ -682,8 +863,9 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
             return FlatPatternError{FlatPatternErrorCode::MissingMaterial,
                                     "Choose a material or set K"};
         const bool cutoutsIgnored =
-            native->metadata().closedCutouts.status == ClosedCutoutStatus::Filled;
-        const auto &analysis = OcctDocumentAccess::simulationBends(*native);
+            repaired || native->metadata().closedCutouts.status == ClosedCutoutStatus::Filled;
+        const auto &analysis =
+            repaired ? repaired->analysis : OcctDocumentAccess::simulationBends(*native);
         require(analysis.interiorContourDiagnostics.empty(),
                 "Openings in a bend zone are not yet supported for unfolding");
         require(analysis.status == BendRecognitionStatus::Completed && !analysis.bends.empty(),
@@ -697,7 +879,8 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
                                           std::abs(*request.manualThicknessMm - t) > tolerance))
             return FlatPatternError{FlatPatternErrorCode::ThicknessConflict,
                                     "Thickness differs from CAD"};
-        const auto &simulationShape = OcctDocumentAccess::simulationShape(*native);
+        const auto &simulationShape =
+            repaired ? repaired->cutouts.shape : OcctDocumentAccess::simulationShape(*native);
         auto source = BRepBuilderAPI_Copy(simulationShape, true, false).Shape();
         TopTools_IndexedMapOfShape faces;
         TopExp::MapShapes(source, TopAbs_FACE, faces);
@@ -754,6 +937,8 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
         result->data.settings = request.settings;
         result->data.thicknessMm = t;
         result->data.cutoutsIgnored = cutoutsIgnored;
+        if (repaired)
+            result->data.ignoredCrossBendCutouts = repaired->cutouts.count;
         // Reserve wall slots in traversal order so links remain stable as children
         // are discovered. All solid/mapping fields are filled before publication.
         std::map<Wall, std::size_t> wallIndices{{root, 0}};
@@ -1232,7 +1417,8 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
         // Separating neighbouring bend sectors can require isolating the real
         // walls even when they have constant sections. Prove each wall still
         // matches the prism that generated its cutting patch.
-        if (!stop.stop_requested()) {
+        bool restoredOwnershipVerified = false;
+        if ((!repaired || !request.allowCrossBendCutouts) && !stop.stop_requested()) {
             try {
                 bool cutStock = !nonRadialEnds && reconstruction.IsSame(original);
                 if (!nonRadialEnds && !cutStock &&
@@ -1243,15 +1429,39 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
                                                     tolerance, 1.e-9, stop);
                 }
                 if (cutStock || nonRadialEnds) {
-                    const auto cutFace =
+                    auto cutFace =
                         nonRadialEnds ? midThicknessFace(result->layout, origin, t, tolerance, stop)
                                       : TopoDS::Face(TopExp_Explorer(flat, TopAbs_FACE).Current());
-                    result->data.cutProfile = buildFlatCutProfile(
-                        cutFace, OcctDocumentAccess::shape(*native),
-                        native->metadata().closedCutouts, result->layout, result->sourceWallOwners,
-                        origin, t, tolerance, stop, nonRadialEnds,
-                        sourceCaps ? CutJoinPolicy::SplineLine : CutJoinPolicy::LinearOnly,
-                        sourceCaps ? &verifiedStock : nullptr);
+                    std::optional<double> maximumInnerCutError;
+                    std::vector<NominalCircleSource> nominalCircles;
+                    if (repaired) {
+                        double maximumStretch = 1;
+                        for (const auto &bend : result->data.bends)
+                            maximumStretch = std::max(
+                                maximumStretch, (bend.radiusMm + t) / (bend.radiusMm + bend.k * t));
+                        maximumInnerCutError = tolerance / (4 * maximumStretch);
+                        const auto wires = reconstructCrossBendOpeningWires(
+                            repaired->cutouts.openings, result->layout, origin, tolerance * .75,
+                            stop);
+                        restoredOwnershipVerified =
+                            wires && !wires->empty() &&
+                            std::all_of(wires->begin(), wires->end(), [&](const auto &opening) {
+                                return opening.bendIndex == bends.size() - 1;
+                            });
+                        cutFace = wires && wires->size() == repaired->cutouts.count
+                                      ? withCrossBendOpenings(cutFace, *wires, tolerance, stop,
+                                                              nominalCircles)
+                                      : TopoDS_Face();
+                    }
+                    if (!cutFace.IsNull())
+                        result->data.cutProfile = buildFlatCutProfile(
+                            cutFace, OcctDocumentAccess::shape(*native),
+                            native->metadata().closedCutouts, result->layout,
+                            result->sourceWallOwners, origin, t, tolerance, stop,
+                            nonRadialEnds || repaired,
+                            sourceCaps ? CutJoinPolicy::SplineLine : CutJoinPolicy::LinearOnly,
+                            (sourceCaps || repaired) ? &verifiedStock : nullptr,
+                            maximumInnerCutError, nominalCircles);
                 }
             } catch (const FlatPatternError &) {
                 // A failed section only affects the optional DXF.
@@ -1260,6 +1470,31 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
             } catch (const Standard_Failure &) {
                 // Optional cutting data must not invalidate display or PDF.
             }
+        }
+        cancelled(stop);
+        if (repaired && !request.allowCrossBendCutouts && !result->data.cutProfile)
+            return FlatPatternError{FlatPatternErrorCode::UnsupportedGeometry,
+                                    "Could not verify the cut profile at the cross-bend openings",
+                                    repaired->cutouts.count};
+        if (repaired)
+            result->drawingCutFace = verifiedStock;
+        if (restoredOwnershipVerified && !result->drawingCutFace.IsNull()) {
+            const auto &regions = result->layout.bends;
+            const auto region =
+                std::find_if(regions.begin(), regions.end(), [&](const auto &entry) {
+                    return entry.bendIndex == bends.size() - 1;
+                });
+            if (region != regions.end()) {
+                try {
+                    result->restoredDrawingBend = restoredSourceBend(
+                        bends.back(), *region, *result, OcctDocumentAccess::shape(*native), faces,
+                        repaired->cutouts.openings, tolerance, stop);
+                } catch (const FlatPatternError &) {
+                    // The drawing can still use the verified flat contours.
+                } catch (const Standard_Failure &) {
+                }
+            }
+            cancelled(stop);
         }
         bool stockDisplay = !cutoutsIgnored;
         if (cutoutsIgnored) {
@@ -1345,7 +1580,70 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
 }
 FlatPatternResult FlatPatternBuilder::build(DocumentPtr document, FlatPatternRequest request,
                                             std::stop_token stop) const {
-    return buildSheet(std::move(document), request, stop, false);
+    const auto native = std::dynamic_pointer_cast<const CadDocument>(document);
+    if (!native || native->metadata().confirmedTubeProfile)
+        return buildSheet(std::move(document), request, stop, false);
+    const auto &original = OcctDocumentAccess::simulationBends(*native);
+    if (original.status != BendRecognitionStatus::Completed || original.bends.empty() ||
+        !original.interiorContourDiagnostics.empty() ||
+        original.bends.size() >= maximumFlatBendSegments)
+        return buildSheet(std::move(document), request, stop, false);
+    const auto &shape = OcctDocumentAccess::simulationShape(*native);
+    const auto tolerance = std::max(1.e-6, original.lengthToleranceMm);
+    std::optional<FlatPatternError> ordinaryError;
+    if (!request.allowCrossBendCutouts) {
+        auto normal = buildSheet(document, request, stop, false);
+        auto *error = std::get_if<FlatPatternError>(&normal);
+        if (!error || error->code != FlatPatternErrorCode::UnsupportedGeometry)
+            return normal;
+        ordinaryError = std::move(*error);
+    }
+
+    auto filled = prepareCrossBendCutouts(shape, tolerance, stop, true);
+    if (stop.stop_requested())
+        return FlatPatternError{FlatPatternErrorCode::Cancelled, "Cancelled"};
+    if (filled.count == 0) {
+        if (ordinaryError)
+            return std::move(*ordinaryError);
+        return buildSheet(std::move(document), request, stop, false);
+    }
+    const auto reject = [](const char *detail) {
+        return FlatPatternError{FlatPatternErrorCode::UnsupportedGeometry, detail};
+    };
+    if (filled.shape.IsNull())
+        return reject("Could not verify the stock with the cross-bend openings filled");
+
+    auto healed = recognizeBends(filled.shape, native->metadata().maximumToleranceMm, stop);
+    if (stop.stop_requested())
+        return FlatPatternError{FlatPatternErrorCode::Cancelled, "Cancelled"};
+    if (healed.status != BendRecognitionStatus::Completed ||
+        healed.bends.size() != original.bends.size() + 1 ||
+        !healed.interiorContourDiagnostics.empty())
+        return reject("Could not recover the complete bend at the cross-bend openings");
+    // Keep source bend IDs. The recovered bend is present only on this flat snapshot.
+    std::vector<BendPreparation> anchors;
+    anchors.reserve(healed.bends.size());
+    for (const auto &bend : original.bends)
+        anchors.push_back(
+            {"source-" + std::to_string(anchors.size()),
+             {bend.axisStart, bend.axisEnd, bend.angleRadians, bend.innerRadiusMm, bend.thicknessMm,
+              bend.lengthMm, bend.trimmedEnds, bend.minimumStraightLengthMm},
+             BendReview::Pending,
+             std::nullopt,
+             std::nullopt});
+    const auto bindings = restoreBendPreparations(healed, anchors);
+    if (!bindings.unresolved.empty() || anchors.size() != healed.bends.size())
+        return reject("Could not match the previously recognized bends to the repaired sheet");
+    auto ordered = healed.bends;
+    for (std::size_t i = 0; i < healed.bends.size(); ++i) {
+        const auto index = bindings.byRecognizedBend[i];
+        if (!index || *index >= ordered.size())
+            return reject("Could not identify all bends on the repaired sheet");
+        ordered[*index] = healed.bends[i];
+    }
+    healed.bends = std::move(ordered);
+    const RepairedSheet repaired{std::move(filled), std::move(healed)};
+    return buildSheet(std::move(document), request, stop, false, &repaired);
 }
 SheetGeometryResult prepareSheetGeometry(DocumentPtr document, std::stop_token stop) {
     const auto result =

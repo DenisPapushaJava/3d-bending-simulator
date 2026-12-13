@@ -1,6 +1,7 @@
 #pragma once
 #include "bending/application/FlatPattern.h"
 #include "bending/cad/occt/SheetOrientation.h"
+#include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <functional>
 #include <gp_Ax3.hxx>
@@ -39,6 +40,11 @@ class OcctFlatPatternAccess final {
     [[nodiscard]] static const TopoDS_Shape &shape(const application::FlatPattern &);
     // Verified calculation solid; closed cutouts may be filled, unlike the display skin.
     [[nodiscard]] static const TopoDS_Shape &geometry(const application::FlatPattern &);
+    // Verified cut face of a restored cross-bend flat pattern for the drawing.
+    [[nodiscard]] static const TopoDS_Face &drawingCutFace(const application::FlatPattern &);
+    // Drawing-only bend, with face indices in the original STEP solid.
+    [[nodiscard]] static const application::RecognizedBend *
+    restoredDrawingBend(const application::FlatPattern &);
     [[nodiscard]] static const std::vector<std::vector<application::PointMm>> &
     openingContours(const application::FlatPattern &);
     // One pair of presentation edges per bend, above and below the sheet.

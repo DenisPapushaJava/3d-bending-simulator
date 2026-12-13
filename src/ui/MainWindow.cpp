@@ -1255,6 +1255,14 @@ class MainWindow::Impl {
         const auto document = s.document();
         const bool planar = document && isPlanarCutCandidate(document->metadata().bendAnalysis);
         const bool editable = s.document() && !controller->hasWork();
+        const auto crossBendCutouts = controller->crossBendCutouts();
+        const bool allowCrossBendCutouts = controller->allowCrossBendCutouts();
+        const bool offerCrossBendCutouts =
+            document && !planar && !s.activeRequest() && crossBendCutouts != 0;
+        ignoreCrossBendCutouts->setVisible(offerCrossBendCutouts);
+        ignoreCrossBendCutouts->setEnabled(offerCrossBendCutouts && editable && flatBuilder &&
+                                           s.hasPartInputs());
+        ignoreCrossBendCutouts->setChecked(allowCrossBendCutouts);
         partInputs->setText(partInputsSummary(s));
         editInputs->setEnabled(editable);
         flatAction->setEnabled(!planar && flatBuilder && controller->canPrepareFlatPattern() &&
@@ -1282,7 +1290,8 @@ class MainWindow::Impl {
                                       : ready && s.hasPartInputs())));
             flatDxfAction->setStatusTip(
                 !document ? QStringLiteral("Откройте деталь")
-                : failed  ? QStringLiteral("Контуры резки недоступны")
+                : crossBendCutouts ? QStringLiteral("Контуры отверстий на гибе требуют проверки")
+                : failed ? QStringLiteral("Контуры резки недоступны")
                 : planar && !ready && controller->isPreparingFlatPattern()
                     ? QStringLiteral("Проверяем контур резки…")
                 : planar ? QStringLiteral("Деталь без гибов")
@@ -1300,13 +1309,22 @@ class MainWindow::Impl {
         }
         QString status;
         if (!planar && controller->isPreparingFlatPattern())
-            status = QStringLiteral("Раскладываем стенки и проверяем полный контур…");
+            status = allowCrossBendCutouts
+                         ? QStringLiteral("Пересчитываем развёртку с заполненными отверстиями…")
+                         : QStringLiteral("Раскладываем стенки и проверяем полный контур…");
         else if (const auto flatError = controller->flatPatternError(); !planar && flatError) {
-            status = flatError->code == FlatPatternErrorCode::ThicknessConflict
-                         ? QStringLiteral("Толщина отличается от CAD.")
-                     : flatError->code == FlatPatternErrorCode::MissingMaterial
-                         ? QStringLiteral("Выберите материал или свой K.")
-                         : QStringLiteral("Развёртка этой формы пока не поддерживается.");
+            if (flatError->code == FlatPatternErrorCode::ThicknessConflict)
+                status = QStringLiteral("Толщина отличается от CAD.");
+            else if (flatError->code == FlatPatternErrorCode::MissingMaterial)
+                status = QStringLiteral("Выберите материал или свой K.");
+            else if (offerCrossBendCutouts)
+                status = allowCrossBendCutouts
+                             ? QStringLiteral("Не удалось построить развёртку с заполненными "
+                                              "отверстиями на гибе.")
+                             : QStringLiteral("Отверстий на гибе — %1. Контуры требуют проверки.")
+                                   .arg(crossBendCutouts);
+            else
+                status = QStringLiteral("Развёртка этой формы пока не поддерживается.");
             flatStatus->setToolTip(text(flatError->detail));
         } else if (!planar && flat) {
             const auto &info = flat->info();
@@ -1314,13 +1332,22 @@ class MainWindow::Impl {
                          "Расчётная развёртка %1 × %2 мм · t %3 · гибов %4\nСвободная гибка · %5")
                          .arg(number(info.bounds.maximum.x), number(info.bounds.maximum.y),
                               number(info.thicknessMm))
-                         .arg(bendRows.size())
+                         .arg(info.ignoredCrossBendCutouts ? info.bends.size() : bendRows.size())
                          .arg(settings.manualK ? QStringLiteral("K задан вручную")
                                                : QStringLiteral("справочник Wiz Parts v1"));
             QString details =
                 QStringLiteral("Теоретический расчёт без калибровки станка. Координаты линий гибов "
                                "— от края заготовки, не X упора.");
-            if (info.cutoutsIgnored) {
+            if (info.ignoredCrossBendCutouts && info.cutProfile) {
+                status += QStringLiteral("\nКонтуры отверстий проверены для DXF (%1 шт.).")
+                              .arg(info.ignoredCrossBendCutouts);
+                details += QStringLiteral(" Проверка относится к контурам резки.");
+            } else if (info.ignoredCrossBendCutouts) {
+                status += QStringLiteral("\nВлияние отверстий на гибку не учтено (%1 шт.).")
+                              .arg(info.ignoredCrossBendCutouts);
+                details += QStringLiteral(" Для расчёта использована копия с заполненными "
+                                          "отверстиями. Контуры на гибе показаны условно.");
+            } else if (info.cutoutsIgnored) {
                 status +=
                     QStringLiteral("\nОтверстия показаны; их влияние на гибку не учитывается.");
                 details += QStringLiteral(" Проверена отдельная копия без замкнутых вырезов. "
@@ -3774,6 +3801,7 @@ class MainWindow::Impl {
     QPushButton *flatButton = nullptr, *checkFlatButton = nullptr, *flatSource = nullptr,
                 *checkFlatSource = nullptr;
     QLabel *flatStatus = nullptr, *checkFlatStatus = nullptr;
+    QCheckBox *ignoreCrossBendCutouts = nullptr;
     QAction *drawingAction = nullptr;
     QAction *flatDxfAction = nullptr;
     QPointer<DrawingDialog> drawingDialog;
@@ -4198,6 +4226,19 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     });
     layout->addWidget(impl_->flatSource);
     impl_->flatStatus = label(QStringLiteral("flatPatternStatus"));
+    impl_->ignoreCrossBendCutouts =
+        new QCheckBox(QStringLiteral("Не учитывать отверстия на гибе"), panel);
+    impl_->ignoreCrossBendCutouts->setObjectName(QStringLiteral("ignoreCrossBendCutouts"));
+    impl_->ignoreCrossBendCutouts->setToolTip(
+        QStringLiteral("Заполнить отверстия на временной копии для расчёта развёртки"));
+    impl_->ignoreCrossBendCutouts->hide();
+    layout->addWidget(impl_->ignoreCrossBendCutouts);
+    connect(impl_->ignoreCrossBendCutouts, &QCheckBox::clicked, this, [this](bool checked) {
+        if (impl_->controller->setAllowCrossBendCutouts(checked))
+            impl_->showFlat();
+        else
+            impl_->refreshFlat();
+    });
     leftLayout->removeWidget(impl_->project);
     leftLayout->setContentsMargins(0, 0, 0, 0);
     impl_->bendList->setMaximumHeight(180);

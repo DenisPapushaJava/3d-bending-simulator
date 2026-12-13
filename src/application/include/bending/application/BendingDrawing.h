@@ -230,7 +230,7 @@ struct DrawingRequest {
     std::optional<core::UnfoldSettings> unfoldSettings = {};
     FlatPatternPtr preparedFlatPattern = {}; // Optional cache; not an input affecting equality.
     std::vector<DrawingSectionEdit> sectionEdits;
-    std::optional<FlatPatternError> preparedFlatError = {}; // Matching in-flight preparation only.
+    std::optional<FlatPatternError> preparedFlatError = {}; // Matching flat-pattern preparation.
     bool operator==(const DrawingRequest &other) const {
         return baseFace == other.baseFace && reverseView == other.reverseView &&
                quarterTurns == other.quarterTurns && allowBreaks == other.allowBreaks &&

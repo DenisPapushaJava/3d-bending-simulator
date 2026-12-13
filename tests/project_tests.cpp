@@ -5,6 +5,7 @@
 #include "bending/project/ToolCatalog.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -54,6 +55,81 @@ QJsonObject withoutWorkpieceOrientation(QJsonObject root) {
     root.insert("bends", bends);
     return root;
 }
+void testNominalDxfCache(const bending::project::ProjectFiles &files, const Document &document,
+                         const QString &folder) {
+    class Snapshot final : public FlatPattern {
+      public:
+        FlatPatternInfo data;
+        const FlatPatternInfo &info() const noexcept override {
+            return data;
+        }
+    };
+    auto profile = std::make_shared<FlatCutProfile>();
+    profile->midThickness = true;
+    profile->loops = {
+        {{{{0, 0, 0}}, {{40, 0, 0}}, {{40, 40, 0}}, {{0, 40, 0}}}},
+        {{{{20, 10, 0}, .415}, {{30, 20, 0}, .415}, {{20, 30, 0}, .415}, {{10, 20, 0}, .41}}},
+        {{{{31, 31, 0}}, {{34, 31, 0}}, {{34, 34, 0}}, {{31, 34, 0}}}},
+    };
+    profile->nominalCircles = {{1, {20, 20, 0}, 10}};
+    auto flat = std::make_shared<Snapshot>();
+    flat->data.cutProfile = profile;
+    const auto path = folder + QStringLiteral("/nominal.bend");
+    const auto exported = nativePath(folder + QStringLiteral("/circle.dxf"));
+    ProjectDxf dxf{flat, DxfExportReference{exported, true, "BEND", 1, 0, {}, true}};
+    require(!files.save(nativePath(path), document, {}, {}, {}, {}, {}, dxf),
+            "Cannot save optional nominal DXF geometry");
+    const auto rebound = files.load(nativePath(path), {}, {});
+    const auto &cache = std::get<OpenedProject>(rebound).dxf;
+    require(cache.flat && cache.exported && cache.exported->path == exported &&
+                cache.exported->nominalCircleHoles,
+            "DXF export history lost its geometry mode");
+    const auto &roundTrip = *cache.flat->info().cutProfile;
+    require(roundTrip.loops.size() == 3 && roundTrip.loops[1].radiusMm == 0 &&
+                roundTrip.nominalCircles.size() == 1 &&
+                roundTrip.nominalCircles[0].loopIndex == 1 &&
+                roundTrip.nominalCircles[0].centre.x == 20 &&
+                roundTrip.nominalCircles[0].centre.y == 20 &&
+                roundTrip.nominalCircles[0].radiusMm == 10,
+            "The cached alternative did not preserve the checked source geometry");
+
+    auto root = project_fixture::compactRoot(read(path));
+    auto record = root.value("dxf").toMap();
+    require(record.value("version").toInteger() == 4, "Expected the nominal DXF cache version");
+    auto data = QCborValue::fromCbor(record.value("payload").toByteArray()).toMap();
+    const QCborMap inputs{
+        {QStringLiteral("source"), root.value("source").toMap().value(QStringLiteral("sha256"))},
+        {QStringLiteral("parameters"), root.value(QStringLiteral("parameters"))}};
+    for (const QCborArray &invalid :
+         {QCborArray{QCborArray{0, 20, 20, 10}},
+          QCborArray{QCborArray{1, 20, 20, 10}, QCborArray{1, 20, 20, 10}},
+          QCborArray{QCborArray{1, 20, 20, 0}}}) {
+        data.insert(QStringLiteral("nominalCircles"), invalid);
+        const auto payload = QCborValue(data).toCbor();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        hash.addData(QCborValue(inputs).toCbor(QCborValue::SortKeysInMaps));
+        hash.addData(payload);
+        record.insert(QStringLiteral("payload"), payload);
+        record.insert(QStringLiteral("sha256"), hash.result());
+        root.insert(QStringLiteral("dxf"), record);
+        write(path, project_fixture::compactBytes(root));
+        const auto rejected = files.load(nativePath(path), {}, {});
+        require(!std::get<OpenedProject>(rejected).dxf.flat,
+                "Malformed circle alternative passed the project cache checks");
+    }
+
+    profile->nominalCircles.clear();
+    require(!files.save(nativePath(path), document, {}, {}, {}, {}, {}, dxf),
+            "Cannot save an ordinary DXF cache with a stale nominal reference");
+    require(project_fixture::compactRoot(read(path)).value("dxf").toMap().value("version") == 1,
+            "An ordinary profile must keep the original cache version");
+    const auto ordinary = files.load(nativePath(path), {}, {});
+    const auto &ordinaryCache = std::get<OpenedProject>(ordinary).dxf;
+    require(ordinaryCache.flat && ordinaryCache.flat->info().cutProfile->nominalCircles.empty() &&
+                !ordinaryCache.exported,
+            "Ordinary cache kept an unavailable nominal export reference");
+}
+
 void testProject() {
     bending::project::ProjectFiles files;
     QTemporaryDir temporary;
@@ -66,6 +142,7 @@ void testProject() {
     const auto document = resultDocument(loaded);
     require(document && document->metadata().thickness.thicknessMm.has_value(),
             "No recognized plate");
+    testNominalDxfCache(files, *document, temporary.path());
     const auto originalBytes = read(source);
     write(source, "source changed after import");
     const auto destination = temporary.path() + QStringLiteral("/Проект.bend");

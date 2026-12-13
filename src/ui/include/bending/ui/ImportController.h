@@ -102,6 +102,9 @@ class ImportController final : public QObject {
     bool setUnfoldSettings(core::UnfoldSettings);
     bool setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
                        std::optional<double> manualThicknessMm, core::UnfoldSettings);
+    [[nodiscard]] std::size_t crossBendCutouts() const;
+    [[nodiscard]] bool allowCrossBendCutouts() const;
+    bool setAllowCrossBendCutouts(bool allow);
     bool prepareFlatPattern(std::shared_ptr<const application::FlatPatternBuilder>);
     bool prefetchFlatPattern(std::shared_ptr<const application::FlatPatternBuilder>);
     [[nodiscard]] bool canPrepareFlatPattern() const;

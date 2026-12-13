@@ -13,9 +13,16 @@ struct FlatCutLoop {
     PointMm centre{};
     double radiusMm = 0; // Positive for a complete circle.
 };
+struct NominalCutCircle {
+    std::size_t loopIndex = 0;
+    PointMm centre{};
+    double radiusMm = 0;
+};
 struct FlatCutProfile {
     std::vector<FlatCutLoop> loops; // Exterior first, then all through openings.
     std::size_t blindOpenings = 0;
     bool midThickness = false;
+    // Optional jointly verified replacements for holes crossing a bend.
+    std::vector<NominalCutCircle> nominalCircles{};
 };
 } // namespace bending::application

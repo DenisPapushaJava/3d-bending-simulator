@@ -100,6 +100,62 @@ TopoDS_Shape reverseProfile(double axialLength = 80, double height = 40, double 
         .Shape();
 }
 
+void crossBendCutouts(const std::filesystem::path &folder) {
+    const auto drillAt = [](const TopoDS_Shape &stock, double z) {
+        const auto drill =
+            BRepPrimAPI_MakeCylinder(gp_Ax2({-1., -5., z}, gp_Dir(0, 1, 0)), 3., 12.).Shape();
+        BRepAlgoAPI_Cut cut(stock, drill);
+        check(cut.IsDone(), "Could not drill the cross-bend openings");
+        return cut.Shape();
+    };
+
+    const auto document =
+        load(drillAt(drillAt(reverseProfile(), 20.), 55.), folder / "cross-bend-openings.step");
+    const auto original = std::string(document->sourceStep());
+    check(document->metadata().bendAnalysis.bends.size() == 1, "Fixture must hide one bend");
+    const application::FlatPatternRequest request{{core::SheetMaterial::MildSteel, .5, 1}, {}};
+    const cad::FlatPatternBuilder builder;
+    const auto exact = builder.build(document, request, {});
+    const auto *error = std::get_if<application::FlatPatternError>(&exact);
+    check(error && error->code == application::FlatPatternErrorCode::UnsupportedGeometry &&
+              error->crossBendCutouts == 2,
+          "Cross-bend openings must require explicit consent");
+
+    auto allowed = request;
+    allowed.allowCrossBendCutouts = true;
+    const auto result = builder.build(document, allowed, {});
+    if (const auto *failure = std::get_if<application::FlatPatternError>(&result))
+        throw std::runtime_error(failure->detail);
+    const auto &flat = *std::get<application::FlatPatternPtr>(result);
+    const auto &info = flat.info();
+    check(info.bends.size() == 2 && info.cutoutsIgnored && info.ignoredCrossBendCutouts == 2,
+          "The calculation did not recover the concealed bend");
+    check(!info.cutProfile, "Approximation must not yield a production cutting contour");
+    check(!cad::OcctFlatPatternAccess::restoredDrawingBend(flat),
+          "A preview-only repair must not add a measured bend to the drawing");
+    const auto clean = load(reverseProfile(), folder / "no-cross-bend-openings.step");
+    const auto reference = build(clean, request.settings);
+    check(std::abs(reference->info().bounds.maximum.x - info.bounds.maximum.x) < 1e-4 &&
+              std::abs(reference->info().bounds.maximum.y - info.bounds.maximum.y) < 1e-4 &&
+              displayVolume(flat) < displayVolume(*reference) - 1,
+          "The display must retain the openings and the reconstructed stock dimensions");
+    const auto cleanResult = builder.build(clean, allowed, {});
+    const auto *cleanFlat = std::get_if<application::FlatPatternPtr>(&cleanResult);
+    check(cleanFlat && (*cleanFlat)->info().ignoredCrossBendCutouts == 0 &&
+              (*cleanFlat)->info().cutProfile,
+          "Consent must preserve an ordinary exact flat when no cross-bend openings exist");
+    check(document->sourceStep() == original &&
+              document->metadata().bendAnalysis.bends.size() == 1 &&
+              std::holds_alternative<application::FlatPatternError>(
+                  builder.build(document, request, {})),
+          "Approximation must not change the source or a subsequent exact request");
+    const auto openEdge = load(drillAt(reverseProfile(), 1.), folder / "cross-bend-open-edge.step");
+    const auto openResult = builder.build(openEdge, allowed, {});
+    const auto *openError = std::get_if<application::FlatPatternError>(&openResult);
+    check(openError && openError->crossBendCutouts == 0,
+          "A cut reaching a free edge cannot be filled as a closed opening");
+}
+
 TopoDS_Shape segmentedWall(bool holes = true) {
     const auto moved = [](const TopoDS_Shape &s, double z) {
         gp_Trsf t;
@@ -913,6 +969,7 @@ int main(int argc, char **argv) {
         linearCutJoin();
         planarCutStock(folder);
         ignoredCutouts(folder);
+        crossBendCutouts(folder);
         densePerforation(folder);
         auto channel = load(fixtures::channel(), folder / "channel.step");
         auto p = build(channel);

@@ -5,6 +5,7 @@ target_sources(bending_cad PRIVATE Backgauge.cpp ModelMeasurements.cpp FlatCutPr
 target_sources(bending_cad PRIVATE RouteDraftCache.cpp RouteSheetFeatures.cpp)
 target_sources(bending_cad PRIVATE ObliqueBendEnd.cpp)
 target_sources(bending_cad PRIVATE FlatWallRegions.cpp)
+target_sources(bending_cad PRIVATE CrossBendCutouts.cpp CrossBendOpeningProfile.cpp)
 target_sources(bending_cad PRIVATE BendSectorOwnership.cpp)
 target_sources(bending_cad PRIVATE HornToolGeometry.cpp)
 target_sources(bending_cad PRIVATE JointBends.cpp)

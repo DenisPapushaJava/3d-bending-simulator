@@ -1212,7 +1212,10 @@ class DrawingDialog::Impl {
             if (drawing->flatPattern)
                 status->setText(
                     status->text() +
-                    (drawing->flatPattern->info.cutoutsIgnored
+                    (drawing->flatPattern->info.ignoredCrossBendCutouts
+                         ? QStringLiteral(
+                               " Развёртка включена. Контуры отверстий на гибах проверены.")
+                     : drawing->flatPattern->info.cutoutsIgnored
                          ? QStringLiteral(" Развёртка включена; влияние отверстий не учитывается.")
                          : QStringLiteral(" Теоретическая развёртка включена.")));
             else if (drawing->flatPatternError) {

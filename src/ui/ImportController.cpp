@@ -222,6 +222,8 @@ class ImportController::Impl {
     ProjectDxf dxf;
     std::optional<FlatPatternError> flatError;
     std::optional<FlatPatternRequest> flatRequest;
+    std::optional<FlatPatternError> crossBendCutError;
+    bool allowCrossBendCutouts = false;
     struct FlatJob {
         DocumentPtr document;
         FlatPatternRequest request;
@@ -231,13 +233,19 @@ class ImportController::Impl {
     };
     std::shared_ptr<FlatJob> activeFlat;
     [[nodiscard]] FlatPatternRequest currentFlatRequest() const {
-        return {session.unfoldSettings(), session.manualThicknessMm()};
+        return {session.unfoldSettings(), session.manualThicknessMm(), allowCrossBendCutouts};
+    }
+    static bool shareableWithDrawing(const FlatPatternPtr &pattern) {
+        return pattern && application::canUseFlatPatternOnDrawing(pattern->info());
     }
     static bool validFlat(const FlatPatternPtr &pattern, const FlatPatternRequest &request) {
         if (!pattern)
             return false;
         const auto &info = pattern->info();
-        return info.settings == request.settings && std::isfinite(info.thicknessMm) &&
+        const bool restoredCutoutsAllowed =
+            info.cutProfile ? !info.cutProfile->loops.empty() : request.allowCrossBendCutouts;
+        return (!info.ignoredCrossBendCutouts || restoredCutoutsAllowed) &&
+               info.settings == request.settings && std::isfinite(info.thicknessMm) &&
                info.thicknessMm > 0 && std::isfinite(info.bounds.maximum.x) &&
                info.bounds.maximum.x > 0 && std::isfinite(info.bounds.maximum.y) &&
                info.bounds.maximum.y > 0;
@@ -249,11 +257,24 @@ class ImportController::Impl {
             activeFlat.reset();
         }
     }
-    void invalidateFlat() {
+    void clearFlatPreview() {
         cancelFlatJob();
         flat.reset();
         flatError.reset();
         flatRequest.reset();
+    }
+    void invalidateFlat() {
+        clearFlatPreview();
+        crossBendCutError.reset();
+        allowCrossBendCutouts = false;
+        dxf = {};
+    }
+    void rememberCrossBendCutError(const FlatPatternError &error) {
+        if (error.code != FlatPatternErrorCode::UnsupportedGeometry || !error.crossBendCutouts)
+            return;
+        crossBendCutError = error;
+        if (!allowCrossBendCutouts)
+            flatError = error;
         dxf = {};
     }
     void invalidateDrawing() {
@@ -1328,8 +1349,10 @@ bool ImportController::prepareDrawing(
     request.unfoldSettings = state->session.unfoldSettings();
     const auto document = state->session.document();
     const bool tube = document->metadata().confirmedTubeProfile;
-    request.preparedFlatPattern = tube ? nullptr : state->flat;
-    request.preparedFlatError.reset();
+    request.preparedFlatPattern =
+        !tube && Impl::shareableWithDrawing(state->flat) ? state->flat : nullptr;
+    request.preparedFlatError =
+        !tube && !request.preparedFlatPattern ? state->crossBendCutError : std::nullopt;
     if (state->drawing && state->drawingRequest == request &&
         (!request.preparedFlatPattern ||
          state->drawing->preparedFlatPattern == request.preparedFlatPattern) &&
@@ -1344,20 +1367,24 @@ bool ImportController::prepareDrawing(
     const auto revision = state->session.revision();
     const auto editRevision = state->session.editRevision();
     auto flatJob = state->activeFlat;
+    const bool keepApproximatePreview = flatJob && flatJob->request.allowCrossBendCutouts;
     if (flatJob &&
-        ((tube && !flatJob->show) || flatJob->document != document ||
+        (keepApproximatePreview || (tube && !flatJob->show) || flatJob->document != document ||
          flatJob->revision != revision || flatJob->request != state->currentFlatRequest() ||
          flatJob->stop.stop_requested()))
         flatJob.reset();
-    state->beginForeground(nullptr, bool(flatJob));
+    state->beginForeground(nullptr, bool(flatJob) || keepApproximatePreview);
     const auto stop = state->stop.get_token();
     state->preparingDrawing = true;
     auto submit = [state, builder = std::move(builder), request = std::move(request), id, document,
                    revision, editRevision, stop, tube](const FlatPatternResult *prepared) mutable {
         if (prepared && !tube) {
-            if (const auto *flat = std::get_if<FlatPatternPtr>(prepared))
-                request.preparedFlatPattern = *flat;
-            else
+            if (const auto *flat = std::get_if<FlatPatternPtr>(prepared)) {
+                if (Impl::shareableWithDrawing(*flat)) {
+                    request.preparedFlatPattern = *flat;
+                    request.preparedFlatError.reset();
+                }
+            } else
                 request.preparedFlatError = std::get<FlatPatternError>(*prepared);
         }
         state->running = true;
@@ -1391,11 +1418,17 @@ bool ImportController::prepareDrawing(
                                 if (*drawing && application::drawingScale(**drawing)) {
                                     state->drawing = *drawing;
                                     const auto inputs = state->currentFlatRequest();
-                                    if (!state->flat &&
+                                    if (!state->flat && !inputs.allowCrossBendCutouts &&
+                                        Impl::shareableWithDrawing(
+                                            (*drawing)->preparedFlatPattern) &&
                                         Impl::validFlat((*drawing)->preparedFlatPattern, inputs)) {
                                         state->flat = (*drawing)->preparedFlatPattern;
                                         state->flatRequest = inputs;
                                         state->flatError.reset();
+                                        state->crossBendCutError.reset();
+                                    } else if (const auto &error = (*drawing)->flatPatternError;
+                                               !state->flat && error) {
+                                        state->rememberCrossBendCutError(*error);
                                     }
                                 } else
                                     state->drawingError =
@@ -1467,6 +1500,24 @@ bool ImportController::setUnfoldSettings(core::UnfoldSettings settings) {
     emit stateChanged();
     return changed;
 }
+std::size_t ImportController::crossBendCutouts() const {
+    const auto &error = impl_->crossBendCutError;
+    return error ? error->crossBendCutouts : 0;
+}
+bool ImportController::allowCrossBendCutouts() const {
+    return impl_->allowCrossBendCutouts;
+}
+bool ImportController::setAllowCrossBendCutouts(bool allow) {
+    auto &state = *impl_;
+    if (state.stopping || hasWork() || state.session.activeRequest() ||
+        !state.session.hasPartInputs() || allow == state.allowCrossBendCutouts ||
+        (allow && !state.crossBendCutError))
+        return false;
+    state.clearFlatPreview();
+    state.allowCrossBendCutouts = allow;
+    emit stateChanged();
+    return true;
+}
 void ImportController::Impl::startFlat(std::shared_ptr<const FlatPatternBuilder> builder,
                                        bool show) {
     cancelPrefetch();
@@ -1504,10 +1555,20 @@ void ImportController::Impl::startFlat(std::shared_ptr<const FlatPatternBuilder>
                     if (!token.stop_requested() && job->document == session.document() &&
                         job->revision == session.revision() &&
                         job->request == currentFlatRequest() && !session.activeRequest()) {
-                        if (const auto *pattern = std::get_if<FlatPatternPtr>(&result))
+                        if (const auto *pattern = std::get_if<FlatPatternPtr>(&result)) {
                             flat = *pattern;
-                        else if (job->show)
-                            flatError = std::get<FlatPatternError>(result);
+                            if (flat->info().cutProfile || !flat->info().ignoredCrossBendCutouts) {
+                                crossBendCutError.reset();
+                                allowCrossBendCutouts = false;
+                            }
+                            flatRequest = currentFlatRequest();
+                        } else {
+                            const auto &error = std::get<FlatPatternError>(result);
+                            if (job->show)
+                                flatError = error;
+                            if (!job->request.allowCrossBendCutouts)
+                                rememberCrossBendCutError(error);
+                        }
                         if (auto submit = std::exchange(drawingAfterFlat, {}))
                             submit(&result);
                     } else if (drawingAfterFlat) {
@@ -1549,9 +1610,9 @@ bool ImportController::prepareFlatPattern(std::shared_ptr<const FlatPatternBuild
 
 bool ImportController::prefetchFlatPattern(std::shared_ptr<const FlatPatternBuilder> builder) {
     auto *s = impl_.get();
-    if (s->stopping || hasWork() || !builder || !s->session.hasPartInputs() ||
-        s->session.activeRequest() || s->activeFlat || s->activePrefetch || s->pendingPrefetch ||
-        s->flatRequest == s->currentFlatRequest())
+    if (s->stopping || hasWork() || !builder || s->allowCrossBendCutouts ||
+        !s->session.hasPartInputs() || s->session.activeRequest() || s->activeFlat ||
+        s->activePrefetch || s->pendingPrefetch || s->flatRequest == s->currentFlatRequest())
         return false;
     const auto &metadata = s->session.document()->metadata();
     const auto &analysis = metadata.bendAnalysis;
@@ -1566,6 +1627,10 @@ application::FlatPatternPtr ImportController::flatPattern() const {
 }
 application::FlatPatternPtr ImportController::dxfFlatPattern() const {
     const auto &state = *impl_;
+    if (state.crossBendCutError)
+        return {};
+    if (state.flat && state.flat->info().ignoredCrossBendCutouts)
+        return state.flat->info().cutProfile ? state.flat : nullptr;
     if (state.dxf.flat)
         return state.dxf.flat;
     if (state.flat && state.flat->info().cutProfile)

@@ -14,6 +14,7 @@
 #include "bending/viewer/ViewerWidget.h"
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialog>
@@ -214,6 +215,116 @@ void sharedFlatWorkflow(const QString &sample) {
     wait([&] { return !c.hasWork(); });
     check(c.session().document() && !c.flatPattern() && !c.flatPatternError(),
           "Opening another document reused the old flat job");
+
+    struct CrossBendFixture final : application::FlatPatternBuilder {
+        bool certified = false;
+        std::size_t blindOpenings = 0;
+        std::atomic<bool> release = true;
+        application::FlatPatternResult build(application::DocumentPtr,
+                                             application::FlatPatternRequest request,
+                                             std::stop_token stop) const override {
+            while (!release && !stop.stop_requested())
+                QThread::msleep(1);
+            if (stop.stop_requested())
+                return application::FlatPatternError{application::FlatPatternErrorCode::Cancelled,
+                                                     "Cancelled"};
+            if (!certified && !request.allowCrossBendCutouts)
+                return application::FlatPatternError{
+                    application::FlatPatternErrorCode::UnsupportedGeometry, "Cross-bend openings",
+                    2};
+            auto snapshot = std::make_shared<LateBuilder::Snapshot>();
+            snapshot->data.settings = request.settings;
+            snapshot->data.thicknessMm = 6;
+            snapshot->data.bounds.maximum = {80, 40, 6};
+            snapshot->data.cutoutsIgnored = true;
+            snapshot->data.ignoredCrossBendCutouts = 2;
+            if (certified) {
+                auto profile = std::make_shared<application::FlatCutProfile>();
+                profile->blindOpenings = blindOpenings;
+                profile->loops.resize(3);
+                profile->loops[0].vertices = {
+                    {{0, 0, 0}}, {{80, 0, 0}}, {{80, 40, 0}}, {{0, 40, 0}}};
+                for (std::size_t hole = 1; hole < profile->loops.size(); ++hole) {
+                    profile->loops[hole].centre = {20.0 * hole, 20, 0};
+                    profile->loops[hole].radiusMm = 5;
+                }
+                snapshot->data.cutProfile = std::move(profile);
+            }
+            return application::FlatPatternPtr(std::move(snapshot));
+        }
+    };
+    const auto crossBend = std::make_shared<CrossBendFixture>();
+    check(c.setUnfoldSettings({core::SheetMaterial::MildSteel, .5, 1}) &&
+              !c.setAllowCrossBendCutouts(true) && c.prefetchFlatPattern(crossBend),
+          "Consent must follow the cross-bend diagnosis");
+    wait([&] { return c.crossBendCutouts() == 2; });
+    check(!c.flatPattern() && c.crossBendCutouts() == 2 && !c.allowCrossBendCutouts() &&
+              c.setAllowCrossBendCutouts(true) && c.prepareFlatPattern(crossBend),
+          "Explicit consent did not trigger the approximate preview");
+    wait([&] { return !c.hasWork(); });
+    check(c.flatPattern() && !c.dxfFlatPattern() && c.prepareDrawing(drawing, {}),
+          "Approximate preview must be available independently of export");
+    wait([&] { return !c.hasWork(); });
+    check(c.drawing() && !drawing->prepared && c.drawing()->flatPatternError &&
+              c.drawing()->flatPatternError->detail == "Cross-bend openings" && c.flatPattern() &&
+              c.setUnfoldSettings({core::SheetMaterial::MildSteel, .51, 1}) &&
+              !c.allowCrossBendCutouts() && c.crossBendCutouts() == 0 && !c.flatPattern(),
+          "PDF did not reuse the strict diagnosis, or changed inputs retained consent");
+
+    struct CrossBendDrawingFixture final : application::BendingDrawingBuilder {
+        mutable std::atomic<int> calls = 0;
+        application::DrawingResult build(application::DocumentPtr,
+                                         application::DrawingRequest request,
+                                         std::stop_token) const override {
+            ++calls;
+            auto snapshot = std::make_shared<application::BendingDrawing>();
+            for (auto &view : snapshot->views) {
+                view.maximum = {80, 40};
+                view.paths.push_back({{{0, 0}, {80, 40}}});
+            }
+            if (request.preparedFlatPattern) {
+                snapshot->flatPattern.emplace().info = request.preparedFlatPattern->info();
+                snapshot->preparedFlatPattern = std::move(request.preparedFlatPattern);
+            }
+            return application::BendingDrawingPtr(std::move(snapshot));
+        }
+    };
+    const auto crossDrawing = std::make_shared<CrossBendDrawingFixture>();
+    check(c.prepareDrawing(crossDrawing, {}), "Folded-only drawing did not start");
+    wait([&] { return !c.hasWork(); });
+    const auto foldedOnly = c.drawing();
+    check(foldedOnly && !foldedOnly->flatPattern && crossDrawing->calls == 1,
+          "Folded-only drawing was unavailable before verification");
+
+    crossBend->certified = true;
+    crossBend->release = false;
+    check(c.prefetchFlatPattern(crossBend) && c.prepareDrawing(crossDrawing, {}),
+          "Drawing could not attach to an automatic cross-bend calculation");
+    crossBend->release = true;
+    wait([&] { return !c.hasWork(); });
+    const auto verified = c.flatPattern();
+    check(verified && c.dxfFlatPattern() == verified &&
+              verified->info().cutProfile->loops.size() == 3 && !c.allowCrossBendCutouts() &&
+              !c.crossBendCutouts() && !c.setAllowCrossBendCutouts(true),
+          "A confirmed cross-bend contour failed to publish automatically");
+    const auto flatDrawing = c.drawing();
+    check(flatDrawing && flatDrawing->flatPattern && flatDrawing != foldedOnly &&
+              flatDrawing->preparedFlatPattern == verified && crossDrawing->calls == 2,
+          "Drawing did not replace the folded-only result with the verified flat snapshot");
+    check(c.prepareDrawing(crossDrawing, {}) && !c.hasWork() && c.drawing() == flatDrawing &&
+              crossDrawing->calls == 2,
+          "Drawing recalculated an already-shared verified flat snapshot");
+    check(c.setUnfoldSettings({core::SheetMaterial::MildSteel, .52, 1}) && !c.dxfFlatPattern(),
+          "Changing K left a verified DXF contour from the previous calculation");
+
+    crossBend->blindOpenings = 1;
+    check(c.prefetchFlatPattern(crossBend) && c.prepareDrawing(crossDrawing, {}),
+          "Drawing could not run alongside a contour with blind openings");
+    wait([&] { return !c.hasWork(); });
+    check(c.flatPattern() && c.dxfFlatPattern() == c.flatPattern() && c.drawing() &&
+              !c.drawing()->flatPattern && !c.drawing()->preparedFlatPattern &&
+              crossDrawing->calls == 3,
+          "Drawing shared a cut profile that omits a blind opening");
 }
 QByteArray readDxfTestFile(const QString &path) {
     QFile file(path);
@@ -988,6 +1099,90 @@ void checkDxfMeasurements() {
           "A vertical datum unnecessarily rotated the drawing");
 }
 
+void checkNominalDxfCircles(const std::shared_ptr<project::ProjectFiles> &files) {
+    application::FlatPatternInfo flat;
+    flat.bounds.maximum = {80, 40, 0};
+    flat.bends.push_back({0, {0, 24, 0}, {80, 24, 0}, {}, 1, 1, 2, .5, 5});
+    const auto rectangle = [](double x0, double y0, double x1, double y1) {
+        return application::FlatCutLoop{
+            {{{x0, y0, 0}, 0}, {{x1, y0, 0}, 0}, {{x1, y1, 0}, 0}, {{x0, y1, 0}, 0}}};
+    };
+    auto profile = std::make_shared<application::FlatCutProfile>();
+    profile->midThickness = true;
+    profile->loops = {rectangle(0, 0, 80, 40), rectangle(35, 18, 45, 22), {{}, {60, 10, 0}, 2}};
+    profile->nominalCircles = {{1, {40, 20, 0}, 5}};
+    flat.cutProfile = profile;
+    QTemporaryDir output;
+    check(output.isValid(), "Cannot create a DXF circle test folder");
+    const auto reconstructed = output.filePath("reconstructed.dxf");
+    const auto circles = output.filePath("circles.dxf");
+    ui::FlatDxfOptions options;
+    check(ui::writeFlatDxf(reconstructed, flat, options).isEmpty(),
+          "Default reconstructed DXF could not be written");
+    options.nominalCircleHoles = true;
+    check(ui::writeFlatDxf(circles, flat, options).isEmpty(),
+          "Optional nominal circle DXF could not be written");
+    const auto reconstructedBytes = readDxfTestFile(reconstructed);
+    const auto circleBytes = readDxfTestFile(circles);
+    const auto actualLoops = dxfGeometryEntities(reconstructedBytes, QStringLiteral("0"));
+    const auto circularLoops = dxfGeometryEntities(circleBytes, QStringLiteral("0"));
+    check(actualLoops.size() == 9 && circularLoops.size() == 6 &&
+              actualLoops.mid(0, 4) == circularLoops.mid(0, 4) &&
+              actualLoops.back() == circularLoops.back() &&
+              circularLoops[4].startsWith("CIRCLE\n") &&
+              unpaddedDxfTags(circleBytes).contains("\n10\n40\n20\n20\n30\n0\n40\n5\n") &&
+              profile->loops[1].radiusMm == 0,
+          "Nominal DXF must replace only the chosen hole with its actual centre and radius");
+    check(dxfGeometryEntities(reconstructedBytes, QStringLiteral("BEND")).size() == 1 &&
+              dxfGeometryEntities(circleBytes, QStringLiteral("BEND")).size() == 2,
+          "Bend lines were not trimmed against the chosen cutting geometry");
+
+    auto ordinary = std::make_shared<application::FlatCutProfile>(*profile);
+    ordinary->nominalCircles.clear();
+    flat.cutProfile = ordinary;
+    check(!ui::writeFlatDxf(circles, flat, options).isEmpty() &&
+              readDxfTestFile(circles) == circleBytes,
+          "An unavailable nominal export modified the previously saved file");
+
+    const auto sample = QString::fromUtf8(BENDING_EXAMPLE_DIR) + "/bend-90-6mm.step";
+    const auto document = application::resultDocument(files->load(native(sample), {}, {}));
+    check(bool(document), "Cannot open the nominal DXF project source");
+    auto snapshot = std::make_shared<LateBuilder::Snapshot>();
+    snapshot->data = flat;
+    snapshot->data.cutProfile = profile;
+    const auto bundle = output.filePath("nominal.bend");
+    const application::ProjectDxf cached{
+        snapshot, application::DxfExportReference{native(circles), true, "BEND", 1, 0, {}, true}};
+    check(!files->save(native(bundle), *document, {}, {}, {},
+                       {core::SheetMaterial::MildSteel, .5, 1}, {}, cached),
+          "Cannot save the nominal DXF project cache");
+    ui::ImportController controller(files, [](auto, auto) { return QString{}; });
+    controller.open(native(bundle));
+    wait([&] { return !controller.hasWork(); });
+    check(controller.dxfFlatPattern() && controller.dxfExport(),
+          "The nominal DXF project did not reopen with an export reference");
+    ui::FlatDxfDialog dialog(controller, nullptr, bundle, nullptr);
+    dialog.show();
+    auto *nominal = dialog.findChild<QCheckBox *>("flatDxfNominalCircleHoles");
+    auto *folder = dialog.findChild<QPushButton *>("flatDxfOpenFolder");
+    auto *status = dialog.findChild<QLabel *>("flatDxfStatus");
+    const auto *preview = dialog.findChild<ui::FlatDxfPreview *>("flatDxfPreview");
+    check(nominal && !nominal->isChecked() && preview && !preview->usesNominalCircleHoles() &&
+              folder && folder->isVisible() &&
+              folder->text() == QStringLiteral("Папка последнего DXF") && status &&
+              !status->text().contains(QStringLiteral("DXF сохранён")),
+          "Reopening the project must show the calculated contour and offer the last DXF folder");
+    nominal->setChecked(true);
+    check(preview->usesNominalCircleHoles() && folder->isVisible() &&
+              folder->text() == QStringLiteral("Открыть папку"),
+          "Selecting the saved contour did not restore the matching export action");
+    nominal->setChecked(false);
+    check(QFile::remove(circles), "Cannot remove the export to exercise the missing-file warning");
+    folder->click();
+    const auto *missing = dialog.findChild<QMessageBox *>("flatDxfMissingFile");
+    check(missing && missing->isVisible(), "The last DXF action did not report a missing file");
+}
+
 void checkPlanarDxf(ui::MainWindow &window) {
     window.setFlatPatternBuilder(std::make_shared<cad::FlatPatternBuilder>());
     window.openStep(QString::fromUtf8(BENDING_EXAMPLE_DIR) + "/plate-mm.step");
@@ -1009,9 +1204,11 @@ void checkPlanarDxf(ui::MainWindow &window) {
     auto *markCount = dialog->findChild<QSpinBox *>("flatDxfBendMarkCount");
     auto *diameter = dialog->findChild<QDoubleSpinBox *>("flatDxfBendNotchDiameter");
     auto *layer = dialog->findChild<QLineEdit *>("flatDxfBendLayer");
+    auto *nominalHoles = dialog->findChild<QCheckBox *>("flatDxfNominalCircleHoles");
     check(preview && !preview->drawingSize().isEmpty() && bendMode && !bendMode->isEnabled() &&
               bendMode->currentIndex() == 0 && markCount && !markCount->isVisible() && diameter &&
-              !diameter->isVisible() && layer && !layer->isEnabled() &&
+              !diameter->isVisible() && layer && !layer->isEnabled() && nominalHoles &&
+              !nominalHoles->isVisible() &&
               !dialog->findChild<QToolButton *>("flatDxfColor")->isEnabled() &&
               dialog->findChild<QPushButton *>("flatDxfMeasure")->isEnabled() &&
               dialog->findChild<QPushButton *>("flatDxfFit")->isEnabled() &&
@@ -1040,6 +1237,7 @@ int main(int argc, char **argv) {
         QTemporaryDir preferencesDir;
         check(preferencesDir.isValid(), "No temporary settings directory");
         ui::setPreferencesFile(preferencesDir.filePath("settings.ini"));
+        checkNominalDxfCircles(files);
         checkShortDxfMarks();
         const auto setSteelK = [](double factor) {
             auto settings = ui::preferences();
