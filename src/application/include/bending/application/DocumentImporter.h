@@ -45,7 +45,10 @@ struct OpenedProject {
     core::UnfoldSettings unfold{};
     std::optional<ProjectDrawingSettings> drawing = {};
     ProjectDxf dxf = {};
+    double sheetProfileOrientationRadians = 0.;
+    std::optional<core::PreferredDieGroove> preferredDieGroove = {};
 };
+[[nodiscard]] bool validSheetProfileOrientation(double radians) noexcept;
 [[nodiscard]] std::optional<std::string> projectSettingsError(const OpenedProject &project);
 using ImportResult = std::variant<DocumentPtr, OpenedProject, ImportError>;
 [[nodiscard]] inline DocumentPtr resultDocument(const ImportResult &result) {

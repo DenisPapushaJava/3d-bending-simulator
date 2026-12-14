@@ -1,6 +1,7 @@
 #include "bending/application/DocumentSession.h"
 
 #include <algorithm>
+#include <numbers>
 #include <set>
 #include <utility>
 
@@ -176,6 +177,10 @@ bool DocumentSession::setBendOrder(const std::vector<std::string> &ids) {
     modified_ = true;
     return true;
 }
+bool validSheetProfileOrientation(double radians) noexcept {
+    return radians >= -std::numbers::pi && radians <= std::numbers::pi;
+}
+
 std::optional<std::string> projectSettingsError(const OpenedProject &project) {
     if (!project.document || !validBendPreparations(project.bends) ||
         !core::validUnfoldSettings(project.unfold)) {
@@ -183,7 +188,20 @@ std::optional<std::string> projectSettingsError(const OpenedProject &project) {
     }
     if (project.drawing && !validProjectDrawingSettings(*project.drawing))
         return "Invalid saved drawing settings";
+    if (!validSheetProfileOrientation(project.sheetProfileOrientationRadians) ||
+        (project.sheetProfileOrientationRadians != 0. &&
+         !project.document->metadata().sheetProfile))
+        return "Invalid saved sheet profile orientation";
+    if (project.preferredDieGroove && (!project.document->metadata().sheetProfile ||
+                                       !core::validPreferredDieGroove(*project.preferredDieGroove)))
+        return "Invalid saved preferred die groove";
+    const auto &sheetProfile = project.document->metadata().sheetProfile;
+    if (sheetProfile && sheetProfile->radiusPolicy &&
+        !core::validSheetProfileRadiusPolicy(*sheetProfile->radiusPolicy, sheetProfile->bends))
+        return "Invalid saved sheet profile radius policy";
     if (project.manualThicknessMm) {
+        if (project.document->metadata().sheetProfile)
+            return "A drawn profile defines its own thickness";
         const auto validation =
             validateThickness(*project.manualThicknessMm, project.document->metadata().thickness);
         if (validation == ThicknessValidation::Invalid ||
@@ -213,7 +231,8 @@ bool DocumentSession::updateProgress(const ImportRequest &request, ImportPhase p
     return true;
 }
 
-bool DocumentSession::complete(const ImportRequest &request, ImportResult result) {
+bool DocumentSession::complete(const ImportRequest &request, ImportResult result,
+                               std::optional<SheetProfilePublication> profile) {
     if (!isCurrent(request)) {
         return false;
     }
@@ -226,6 +245,22 @@ bool DocumentSession::complete(const ImportRequest &request, ImportResult result
                 return true;
             }
         }
+        const auto &sheetProfile = document->metadata().sheetProfile;
+        if (profile &&
+            (project || !sheetProfile ||
+             (sheetProfile->radiusPolicy &&
+              !core::validSheetProfileRadiusPolicy(*sheetProfile->radiusPolicy,
+                                                 sheetProfile->bends)) ||
+             !core::validUnfoldSettings(profile->unfold) ||
+             !validSheetProfileOrientation(profile->sheetProfileOrientationRadians) ||
+             (profile->preferredDieGroove &&
+              !core::validPreferredDieGroove(*profile->preferredDieGroove)) ||
+             (!profile->unfold.manualK &&
+              profile->unfold.material == core::SheetMaterial::Unknown) ||
+             (profile->editExisting && (!document_ || !document_->metadata().sheetProfile)))) {
+            error_ = ImportError{ImportErrorCode::InvalidGeometry, "Invalid sheet profile", {}};
+            return true;
+        }
         auto bends = project ? project->bends : std::vector<BendPreparation>{};
         auto bindings = restoreBendPreparations(document->metadata().bendAnalysis, bends);
         document_ = std::move(document);
@@ -234,11 +269,29 @@ bool DocumentSession::complete(const ImportRequest &request, ImportResult result
         ++revision_;
         ++editRevision_;
         manualThickness_ = project ? project->manualThicknessMm : std::nullopt;
-        unfold_ = project ? project->unfold : core::UnfoldSettings{};
-        drawing_ = project ? project->drawing : std::nullopt;
+        sheetProfileOrientationRadians_ = profile   ? profile->sheetProfileOrientationRadians
+                                          : project ? project->sheetProfileOrientationRadians
+                                                    : 0.;
+        sheetProfileRadiusPolicy_ = sheetProfile ? sheetProfile->radiusPolicy : std::nullopt;
+        preferredDieGroove_ = profile   ? std::move(profile->preferredDieGroove)
+                              : project ? project->preferredDieGroove
+                                        : std::nullopt;
+        if (profile && profile->editExisting) {
+            applyUnfoldSettings(std::move(profile->unfold));
+            if (drawing_) {
+                drawing_->baseFace.reset();
+                drawing_->sectionEdits.clear();
+                drawing_->views.clear();
+            }
+        } else {
+            unfold_ = profile   ? std::move(profile->unfold)
+                      : project ? project->unfold
+                                : core::UnfoldSettings{};
+            drawing_ = project ? project->drawing : std::nullopt;
+            projectPath_ = project ? project->path : std::filesystem::path{};
+        }
         ++drawingRevision_;
-        projectPath_ = project ? project->path : std::filesystem::path{};
-        modified_ = false;
+        modified_ = profile.has_value();
         error_.reset();
     } else if (const auto *error = std::get_if<ImportError>(&result)) {
         if (error->code != ImportErrorCode::Cancelled) {
@@ -267,6 +320,9 @@ void DocumentSession::close() {
     bends_.clear();
     bendBindings_ = {};
     unfold_ = {};
+    sheetProfileOrientationRadians_ = 0.;
+    sheetProfileRadiusPolicy_.reset();
+    preferredDieGroove_.reset();
     drawing_.reset();
     ++drawingRevision_;
 }
@@ -402,7 +458,7 @@ bool DocumentSession::setBendToolAssignments(const std::vector<BendToolUpdate> &
 }
 
 ThicknessValidation DocumentSession::setManualThickness(double valueMm) {
-    if (!document_ || active_) {
+    if (!document_ || active_ || document_->metadata().sheetProfile) {
         return ThicknessValidation::Invalid;
     }
     const auto validation = validateThickness(valueMm, document_->metadata().thickness);
@@ -459,15 +515,49 @@ bool DocumentSession::setUnfoldSettings(core::UnfoldSettings settings) {
     return true;
 }
 
+bool DocumentSession::setSheetProfileOrientationRadians(double radians) {
+    if (!document_ || active_ || !document_->metadata().sheetProfile ||
+        !validSheetProfileOrientation(radians) || sheetProfileOrientationRadians_ == radians)
+        return false;
+    sheetProfileOrientationRadians_ = radians;
+    ++editRevision_;
+    modified_ = true;
+    return true;
+}
+
+bool DocumentSession::setSheetProfileRadiusPolicy(core::SheetProfileRadiusPolicy policy) {
+    if (!document_ || active_ || !document_->metadata().sheetProfile ||
+        !core::validSheetProfileRadiusPolicy(policy, document_->metadata().sheetProfile->bends) ||
+        sheetProfileRadiusPolicy_ == policy)
+        return false;
+    sheetProfileRadiusPolicy_ = std::move(policy);
+    // The resolved dimensions are identical, so existing CAD results remain current.
+    modified_ = true;
+    return true;
+}
+
+bool DocumentSession::setPreferredDieGroove(std::optional<core::PreferredDieGroove> preference) {
+    if (!document_ || active_ || !document_->metadata().sheetProfile ||
+        (preference && !core::validPreferredDieGroove(*preference)) ||
+        preferredDieGroove_ == preference)
+        return false;
+    preferredDieGroove_ = std::move(preference);
+    ++editRevision_;
+    modified_ = true;
+    return true;
+}
+
 bool DocumentSession::hasPartInputs() const {
     if (!document_ || !core::validUnfoldSettings(unfold_) ||
         (unfold_.material == core::SheetMaterial::Unknown && !unfold_.manualK))
         return false;
-    const auto thickness =
-        manualThickness_ ? manualThickness_ : suggestThickness(document_->metadata().thickness);
+    const auto &metadata = document_->metadata();
+    const auto thickness = metadata.sheetProfile ? std::optional{metadata.sheetProfile->thicknessMm}
+                           : manualThickness_    ? manualThickness_
+                                                 : suggestThickness(metadata.thickness);
     if (!thickness)
         return false;
-    const auto validation = validateThickness(*thickness, document_->metadata().thickness);
+    const auto validation = validateThickness(*thickness, metadata.thickness);
     return validation != ThicknessValidation::Invalid &&
            validation != ThicknessValidation::ConflictsWithGeometry;
 }
@@ -479,11 +569,15 @@ bool DocumentSession::setPartInputs(std::uint64_t revision, std::uint64_t editRe
         !core::validUnfoldSettings(settings) ||
         (settings.material == core::SheetMaterial::Unknown && !settings.manualK))
         return false;
-    const auto thickness =
-        manualThicknessMm ? manualThicknessMm : suggestThickness(document_->metadata().thickness);
+    const auto &metadata = document_->metadata();
+    if (metadata.sheetProfile && manualThicknessMm)
+        return false;
+    const auto thickness = metadata.sheetProfile ? std::optional{metadata.sheetProfile->thicknessMm}
+                           : manualThicknessMm   ? manualThicknessMm
+                                                 : suggestThickness(metadata.thickness);
     if (!thickness)
         return false;
-    const auto validation = validateThickness(*thickness, document_->metadata().thickness);
+    const auto validation = validateThickness(*thickness, metadata.thickness);
     if (validation == ThicknessValidation::Invalid ||
         validation == ThicknessValidation::ConflictsWithGeometry)
         return false;

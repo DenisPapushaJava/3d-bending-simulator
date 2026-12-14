@@ -1,6 +1,7 @@
 #include "ProjectFormatFixtures.h"
 #include "ToolFixtures.h"
 #include "bending/application/DocumentSession.h"
+#include "bending/cad/SheetProfileBuilder.h"
 #include "bending/project/ProjectFiles.h"
 #include "bending/project/ToolCatalog.h"
 
@@ -130,6 +131,183 @@ void testNominalDxfCache(const bending::project::ProjectFiles &files, const Docu
             "Ordinary cache kept an unavailable nominal export reference");
 }
 
+void testSheetProfileProject() {
+    using namespace bending;
+    project::ProjectFiles files;
+    QTemporaryDir directory;
+    require(directory.isValid(), "Cannot create a drawn profile test folder");
+    const auto path = directory.filePath(QStringLiteral("Профиль.bend"));
+    const auto name = nativePath(QStringLiteral("Мой уголок.step"));
+    const core::SheetProfile recipe{2, 300.5, {40, 30.25}, {{90, false, 2}}};
+    const core::UnfoldSettings unfold{core::SheetMaterial::MildSteel, 0.43};
+    auto generated = cad::SheetProfileBuilder{}.build(recipe, name, {}, {});
+    DocumentSession session;
+    session.complete(session.beginImport(name), std::move(generated));
+    require(session.document() && session.document()->metadata().sheetProfile == recipe &&
+                session.bends().size() == 1,
+            "Generated profile did not reach the document");
+    const auto assignment = tool_fixture::pair();
+    require(session.setBendToolAssignment(0, assignment), "Cannot assign drawn profile tool");
+    auto bends = session.bends();
+    bends.front().strokePartition = 1;
+    require(!files.save(nativePath(path), *session.document(), {}, bends, {}, unfold),
+            "Cannot save the drawn profile");
+    const auto bytes = read(path);
+    const auto manifest = project_fixture::compactRoot(bytes, 21);
+    const auto model = manifest.value("source").toMap();
+    require(manifest.value("version").toInteger() == 21 && model.value("profile").isMap() &&
+                model.value("data").isByteArray() &&
+                model.value("profileOrientationRadians").isUndefined() &&
+                manifest.value("preferredDieGroove").isUndefined(),
+            "The editable profile or its portable geometry snapshot was lost");
+    auto restored = files.load(nativePath(path), {}, {});
+    const auto &project = std::get<OpenedProject>(restored);
+    require(project.document->metadata().sheetProfile == recipe &&
+                project.document->metadata().sourcePath.filename() == name &&
+                project.document->sourceStep() == session.document()->sourceStep() &&
+                !project.manualThicknessMm && project.unfold == unfold &&
+                project.sheetProfileOrientationRadians == 0. && !project.preferredDieGroove &&
+                project.bends.size() == 1 && project.bends.front().strokePartition == 1 &&
+                project.bends.front().catalogTools == assignment,
+            "Profile sizes, material, or bend preparation changed on reopening");
+    require(files.save(nativePath(path), *project.document, 2.0, {}, {}, unfold).has_value() &&
+                read(path) == bytes,
+            "A drawn profile accepted a second thickness source");
+
+    const auto orientedPath = directory.filePath(QStringLiteral("Поворачиваемый профиль.bend"));
+    constexpr double angle = -std::numbers::pi / 4.;
+    const core::PreferredDieGroove preferred{"unavailable-catalog-die", 22.};
+    require(!files.save(nativePath(orientedPath), *project.document, {}, bends, {}, unfold, {}, {},
+                        angle, preferred),
+            "Cannot save the drawn profile settings");
+    auto orientedManifest = project_fixture::compactRoot(read(orientedPath), 21);
+    auto orientedModel = orientedManifest.value("source").toMap();
+    require(orientedModel.take(QStringLiteral("profileOrientationRadians")).toDouble() == angle &&
+                orientedModel == model,
+            "Changing the canvas orientation changed the embedded STEP or the recipe binding");
+    const auto orientedResult = files.load(nativePath(orientedPath), {}, {});
+    const auto &oriented = std::get<OpenedProject>(orientedResult);
+    require(oriented.sheetProfileOrientationRadians == angle &&
+                oriented.preferredDieGroove == preferred &&
+                oriented.document->metadata().sheetProfile == recipe &&
+                oriented.bends.front().catalogTools == assignment,
+            "Opening the drawn profile lost its settings or changed assigned tooling");
+
+    orientedModel.insert(QStringLiteral("profileOrientationRadians"), 4.);
+    orientedManifest.insert(QStringLiteral("source"), orientedModel);
+    orientedManifest.insert(QStringLiteral("preferredDieGroove"),
+                            QCborMap{{QStringLiteral("dieId"), QStringLiteral("unavailable")},
+                                     {QStringLiteral("openingMm"), -22.}});
+    write(orientedPath, project_fixture::compactBytes(orientedManifest));
+    const auto malformedResult = files.load(nativePath(orientedPath), {}, {});
+    const auto &malformed = std::get<OpenedProject>(malformedResult);
+    require(malformed.sheetProfileOrientationRadians == 0. && !malformed.preferredDieGroove &&
+                malformed.document->metadata().sheetProfile == recipe,
+            "Invalid optional sketch settings must fall back while keeping the profile");
+
+    const auto reject = [&](const QCborMap &invalid) {
+        write(path, project_fixture::compactBytes(invalid));
+        const auto result = files.load(nativePath(path), {}, {});
+        require(std::holds_alternative<ImportError>(result) &&
+                    std::get<ImportError>(result).code == ImportErrorCode::InvalidProject,
+                "Malformed or unbound sheet profile was accepted");
+    };
+    auto invalid = manifest;
+    auto source = manifest.value("source").toMap();
+    auto shape = source.value("profile").toMap();
+    shape.insert(QStringLiteral("flangeMm"), QCborArray{41, 30.25});
+    source.insert(QStringLiteral("profile"), shape);
+    invalid.insert(QStringLiteral("source"), source);
+    reject(invalid);
+    shape.insert(QStringLiteral("bends"), QCborArray{true});
+    source.insert(QStringLiteral("profile"), shape);
+    invalid.insert(QStringLiteral("source"), source);
+    reject(invalid);
+    source.remove(QStringLiteral("profile"));
+    invalid.insert(QStringLiteral("source"), source);
+    reject(invalid);
+
+    invalid = manifest;
+    invalid.insert(QStringLiteral("version"), 20);
+    reject(invalid);
+    invalid = manifest;
+    auto parameters = manifest.value("parameters").toMap();
+    parameters.insert(QStringLiteral("manualThicknessMm"), 2);
+    invalid.insert(QStringLiteral("parameters"), parameters);
+    reject(invalid);
+
+    auto changed = *project.document->metadata().sheetProfile;
+    changed.flangeMm.back() = 50;
+    generated = cad::SheetProfileBuilder{}.build(changed, name, {}, {});
+    const auto edited = resultDocument(generated);
+    require(edited && edited->sourceStep() != project.document->sourceStep() &&
+                !files.save(nativePath(path), *edited, {}, {}, {}, unfold),
+            "Editing the profile did not replace its saved geometry");
+    const auto editedProject = files.load(nativePath(path), {}, {});
+    require(std::get<OpenedProject>(editedProject).document->metadata().sheetProfile == changed,
+            "The updated profile could not be edited after reopening");
+}
+
+void testSheetProfileRadiusPolicy() {
+    using namespace bending;
+    project::ProjectFiles files;
+    QTemporaryDir directory;
+    require(directory.isValid(), "Cannot create a profile radius test folder");
+    const auto path = directory.filePath(QStringLiteral("Profile.bend"));
+    const core::SheetProfile recipe{2.,
+                                    300.,
+                                    {40., 65., 40.},
+                                    {{90., true, 2.}, {90., true, 2.}},
+                                    core::SheetProfileRadiusPolicy{2., true, {true, false}}};
+    const auto generated = cad::SheetProfileBuilder{}.build(recipe, "Profile.step", {}, {});
+    const auto document = resultDocument(generated);
+    require(document && !files.save(nativePath(path), *document, {}, {}, {}),
+            "Cannot save the profile with a radius policy");
+    const auto manifest = project_fixture::compactRoot(read(path), 21);
+    auto source = manifest.value("source").toMap();
+    const auto policy = source.take(QStringLiteral("profileRadiusPolicy")).toMap();
+    require(policy.value("followsCommon").toArray() == QCborArray{true, false},
+            "Equal radii lost their separate editing modes in the file");
+    const auto restored = files.load(nativePath(path), {}, {});
+    require(std::get<OpenedProject>(restored).document->metadata().sheetProfile == recipe,
+            "The radius policy did not survive reopening");
+
+    auto settingsOnly = recipe;
+    settingsOnly.radiusPolicy->followsDie = false;
+    settingsOnly.radiusPolicy->followsCommon[1] = true;
+    require(!files.save(nativePath(path), *document, {}, {}, {}, {}, {}, {}, 0., {},
+                        settingsOnly.radiusPolicy),
+            "Cannot save only the editing mode");
+    const auto updated = project_fixture::compactRoot(read(path), 21);
+    auto updatedSource = updated.value("source").toMap();
+    updatedSource.remove(QStringLiteral("profileRadiusPolicy"));
+    require(updatedSource == source, "Changing the editing mode changed the geometry snapshot");
+    const auto updatedProject = files.load(nativePath(path), {}, {});
+    require(std::get<OpenedProject>(updatedProject).document->metadata().sheetProfile ==
+                settingsOnly,
+            "Reopening ignored the updated editing mode");
+
+    auto legacyRecipe = recipe;
+    legacyRecipe.radiusPolicy.reset();
+    auto changed = manifest;
+    const auto checkFallback = [&] {
+        changed.insert(QStringLiteral("source"), source);
+        write(path, project_fixture::compactBytes(changed));
+        const auto opened = files.load(nativePath(path), {}, {});
+        require(std::get<OpenedProject>(opened).document->metadata().sheetProfile == legacyRecipe,
+                "Missing or malformed editing settings changed the saved profile");
+    };
+    checkFallback();
+    auto mismatch = policy;
+    mismatch.insert(QStringLiteral("commonRadiusMm"), 3.);
+    source.insert(QStringLiteral("profileRadiusPolicy"), mismatch);
+    checkFallback();
+    mismatch = policy;
+    mismatch.insert(QStringLiteral("followsCommon"), QCborArray{true});
+    source.insert(QStringLiteral("profileRadiusPolicy"), mismatch);
+    checkFallback();
+}
+
 void testProject() {
     bending::project::ProjectFiles files;
     QTemporaryDir temporary;
@@ -164,7 +342,8 @@ void testProject() {
     drawing.views = {{{DrawingViewKind::Section, 0, {{0, 2}}}, false, .5},
                      {{DrawingViewKind::Isometric, 0}, true, {}, 1},
                      {{DrawingViewKind::Flat, 0}, true, .25, 3}};
-    require(!files.save(nativePath(destination), *document, 2.0, {}, {}, {}, drawing),
+    require(!files.save(nativePath(destination), *document, 2.0, {}, {}, {}, drawing, {},
+                        std::numbers::pi / 4.),
             "Cannot save project");
     require(QFile::remove(source), "Cannot remove original source");
     const auto relocated = temporary.path() + QStringLiteral("/Перенос");
@@ -173,7 +352,8 @@ void testProject() {
     require(QFile::rename(destination, moved), "Cannot move project");
     const auto reopened = files.load(nativePath(moved), {}, {});
     const auto *project = std::get_if<OpenedProject>(&reopened);
-    require(project && project->manualThicknessMm == 2.0 && project->path == nativePath(moved),
+    require(project && project->manualThicknessMm == 2.0 && project->path == nativePath(moved) &&
+                project->sheetProfileOrientationRadians == 0.,
             "Portable project parameters/path lost");
     require(project->drawing == drawing, "Portable drawing settings changed");
     require(std::abs(project->document->metadata().volumeMm3 - 12000.0) < 1.0e-5,
@@ -183,6 +363,8 @@ void testProject() {
             "Save re-read modified source or lost original units");
     const auto originalProject = read(moved);
     const auto compact = project_fixture::compactRoot(originalProject);
+    require(compact.value("source").toMap().value("profileOrientationRadians").isUndefined(),
+            "An ordinary STEP project cannot carry a drawn profile orientation");
     require(compact.value("source").toMap().value("data").toByteArray() == originalBytes,
             "STEP is not stored as the original bytes");
     auto badDrawing = drawing;
@@ -905,6 +1087,8 @@ int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     try {
         testProject();
+        testSheetProfileProject();
+        testSheetProfileRadiusPolicy();
         testBendProject();
         testCatalogProject();
         testPrivatePreparation();

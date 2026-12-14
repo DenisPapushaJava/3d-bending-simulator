@@ -20,9 +20,11 @@ void require(bool value, const char *message) {
 }
 class TestDocument final : public Document {
   public:
-    explicit TestDocument(BendAnalysis analysis = {}, ThicknessAnalysis thickness = {}) {
+    explicit TestDocument(BendAnalysis analysis = {}, ThicknessAnalysis thickness = {},
+                          std::optional<bending::core::SheetProfile> profile = {}) {
         metadata_.bendAnalysis = std::move(analysis);
         metadata_.thickness = std::move(thickness);
+        metadata_.sheetProfile = std::move(profile);
     }
     const DocumentMetadata &metadata() const noexcept override {
         return metadata_;
@@ -293,6 +295,68 @@ void testPartInputs() {
             "Expert mode or manual thickness was lost");
     require(!s.complete(pending, DocumentPtr(doc)), "Old request replaced edited part");
 }
+void testDrawnProfileSettings() {
+    using namespace bending;
+    DocumentSession session;
+    const auto step = std::make_shared<TestDocument>();
+    session.complete(session.beginImport("part.step"), DocumentPtr(step));
+    const core::PreferredDieGroove v22{"test-profile", 22.};
+    const core::PreferredDieGroove v16{"test-profile", 16.};
+    const core::SheetProfileRadiusPolicy linked{2., true, {true}};
+    const core::SheetProfileRadiusPolicy own{2., true, {false}};
+    require(!session.setSheetProfileOrientationRadians(.5) && !session.setPreferredDieGroove(v22) &&
+                !session.setSheetProfileRadiusPolicy(linked),
+            "An imported STEP accepted a drawn profile's settings");
+
+    const auto sketch = std::make_shared<TestDocument>(
+        BendAnalysis{}, ThicknessAnalysis{}, core::SheetProfile{2., 300., {30., 30.}, {{}}, linked});
+    const core::UnfoldSettings steel{core::SheetMaterial::MildSteel, .5};
+    session.complete(session.beginImport("sketch.step"), DocumentPtr(sketch),
+                     SheetProfilePublication{steel, false, .6, v22});
+    require(session.document() == sketch && session.sheetProfileOrientationRadians() == .6 &&
+                session.preferredDieGroove() == v22 && session.sheetProfileRadiusPolicy() == linked,
+            "The drawn profile's settings were not published with its document");
+    const auto revision = session.revision();
+    const auto edit = session.editRevision();
+    require(
+        !session.setSheetProfileOrientationRadians(.6) &&
+            !session.setSheetProfileOrientationRadians(std::numeric_limits<double>::quiet_NaN()) &&
+            !session.setPreferredDieGroove(v22) &&
+            !session.setPreferredDieGroove(core::PreferredDieGroove{"test-profile", 0.}) &&
+            session.editRevision() == edit,
+        "Unchanged or invalid sketch settings advanced the edit revision");
+    require(session.setSheetProfileOrientationRadians(-.6) && session.revision() == revision &&
+                session.editRevision() == edit + 1 && session.modified() &&
+                !session.markSaved(edit, "stale.bend"),
+            "A view edit changed the source revision or accepted an obsolete save");
+    require(session.setPreferredDieGroove(v16) && session.preferredDieGroove() == v16 &&
+                session.revision() == revision && session.editRevision() == edit + 2,
+            "Changing a tooling preference did not preserve the source revision");
+    require(session.markSaved(edit + 2, "edited.bend") &&
+                !session.setSheetProfileRadiusPolicy({3., true, {true}}) && !session.modified(),
+            "Linking a radius inconsistent with the built geometry changed the saved state");
+    require(session.setSheetProfileRadiusPolicy(own) && session.sheetProfileRadiusPolicy() == own &&
+                session.modified() && session.document() == sketch &&
+                session.revision() == revision && session.editRevision() == edit + 2,
+            "An explicit equal radius must mark the project dirty and keep checked geometry current");
+
+    const auto pending = session.beginImport("failed.step");
+    require(!session.setPreferredDieGroove(v22), "A pending import accepted a tooling edit");
+    session.complete(pending, DocumentPtr(sketch), SheetProfilePublication{steel, true, 4., v22});
+    require(session.error() && session.document() == sketch && session.revision() == revision &&
+                session.sheetProfileOrientationRadians() == -.6 &&
+                session.preferredDieGroove() == v16 && session.sheetProfileRadiusPolicy() == own,
+            "An invalid publication changed the drawn profile's settings");
+    session.complete(session.beginImport("opened.bend"),
+                     OpenedProject{sketch, {}, "opened.bend", {}, steel, {}, {}, .8, v22});
+    require(!session.modified() && session.sheetProfileOrientationRadians() == .8 &&
+                session.preferredDieGroove() == v22 && session.sheetProfileRadiusPolicy() == linked,
+            "Opening a project did not restore its saved sketch settings");
+    session.complete(session.beginImport("part.step"), DocumentPtr(step));
+    require(session.sheetProfileOrientationRadians() == 0. && !session.preferredDieGroove() &&
+                !session.sheetProfileRadiusPolicy(),
+            "An imported STEP kept the previous drawn profile settings");
+}
 void testBendPreparation() {
     require(BendRouteToolLengthIssue{80, 835, 100}.coversBend() &&
                 !BendRouteToolLengthIssue{100, 80, 835}.coversBend() &&
@@ -530,6 +594,7 @@ int main() {
         testSession();
         testProjectState();
         testPartInputs();
+        testDrawnProfileSettings();
         testBendPreparation();
         testEndSupportReports();
         require(withinEndSupportLimit({50, .46, 49.54}, 3) &&

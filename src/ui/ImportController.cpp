@@ -16,6 +16,12 @@ using namespace application;
 
 class ImportController::Impl {
   public:
+    struct ProfileJob {
+        std::shared_ptr<const SheetProfileBuilder> builder;
+        core::SheetProfile profile;
+        SheetProfilePublication publication;
+    };
+
     Impl(ImportController *controller, std::shared_ptr<const DocumentImporter> service,
          Presenter display)
         : owner(controller), importer(std::move(service)), presenter(std::move(display)) {
@@ -35,28 +41,40 @@ class ImportController::Impl {
         }
         const auto request = *pending;
         pending.reset();
+        auto profile = std::exchange(pendingProfile, {});
         beginForeground();
         const auto token = stop.get_token();
         running = true;
         // Only this task executes in the worker. Session and presentation stay in the GUI thread.
         QMetaObject::invokeMethod(
             worker,
-            [this, request, token, service = importer] {
+            [this, request, token, service = importer, profile = std::move(profile)] {
                 ImportResult result =
                     ImportError{ImportErrorCode::Cancelled, "Import cancelled", {}};
                 if (!token.stop_requested()) {
                     try {
-                        result = service->load(
-                            request.source, token, [this, request](ImportPhase phase) {
-                                QMetaObject::invokeMethod(
-                                    owner,
-                                    [this, request, phase] {
-                                        if (!stopping && session.updateProgress(request, phase)) {
-                                            emit owner->stateChanged();
-                                        }
-                                    },
-                                    Qt::QueuedConnection);
-                            });
+                        const auto progress = [this, request](ImportPhase phase) {
+                            QMetaObject::invokeMethod(
+                                owner,
+                                [this, request, phase] {
+                                    if (!stopping && session.updateProgress(request, phase)) {
+                                        emit owner->stateChanged();
+                                    }
+                                },
+                                Qt::QueuedConnection);
+                        };
+                        result = profile ? profile->builder->build(profile->profile, request.source,
+                                                                   token, progress)
+                                         : service->load(request.source, token, progress);
+                        if (profile) {
+                            const auto document = resultDocument(result);
+                            if (document &&
+                                (document->metadata().sheetProfile != profile->profile ||
+                                 !std::holds_alternative<DocumentPtr>(result)))
+                                result = ImportError{ImportErrorCode::InvalidGeometry,
+                                                     "The built profile differs from the sketch",
+                                                     {}};
+                        }
                     } catch (const std::exception &error) {
                         result = ImportError{ImportErrorCode::UnexpectedFailure, error.what(), {}};
                     } catch (...) {
@@ -66,8 +84,12 @@ class ImportController::Impl {
                 }
                 QMetaObject::invokeMethod(
                     owner,
-                    [this, request, result = std::move(result)]() mutable {
+                    [this, request, result = std::move(result),
+                     publication =
+                         profile ? std::optional{profile->publication} : std::nullopt]() mutable {
                         running = false;
+                        if (profileRequestId == request.id)
+                            profileRequestId.reset();
                         if (stopping) {
                             return;
                         }
@@ -95,9 +117,17 @@ class ImportController::Impl {
                             const auto revision = session.revision();
                             auto *project = std::get_if<OpenedProject>(&result);
                             auto restoredDxf = project ? std::move(project->dxf) : ProjectDxf{};
-                            session.complete(request, std::move(result));
-                            if (session.revision() != revision)
+                            session.complete(request, std::move(result), publication);
+                            if (session.revision() != revision) {
+                                if (publication) {
+                                    discardRouteCache();
+                                    invalidateRoute();
+                                    invalidateFlat();
+                                    invalidatePreview();
+                                    invalidateDrawing();
+                                }
                                 dxf = std::move(restoredDxf);
+                            }
                         }
                         dispatch();
                         emit owner->stateChanged();
@@ -115,6 +145,8 @@ class ImportController::Impl {
     QObject *worker = nullptr;
     std::stop_source stop; // Foreground cancellation; read-ahead has its own source.
     std::optional<ImportRequest> pending;
+    std::optional<ProfileJob> pendingProfile;
+    std::optional<std::uint64_t> profileRequestId;
     bool running = false; // Foreground queued/running; speculative work has its own slot.
     bool stopping = false;
     bool saving = false;
@@ -511,12 +543,71 @@ void ImportController::open(std::filesystem::path path) {
     impl_->invalidateDrawing();
     ++impl_->saveId;
     impl_->writeError.clear();
+    impl_->profileRequestId.reset();
+    impl_->pendingProfile.reset();
     impl_->pending = impl_->session.beginImport(std::move(path));
     impl_->dispatch();
     emit stateChanged();
 }
 
+bool ImportController::prepareSheetProfile(std::shared_ptr<const SheetProfileBuilder> builder,
+                                           std::filesystem::path name, core::SheetProfile profile,
+                                           SheetProfilePublication publication) {
+    auto &state = *impl_;
+    const auto &current = state.session.document();
+    if (!builder || state.stopping || hasWork() || state.session.activeRequest() || name.empty() ||
+        (profile.radiusPolicy &&
+         !core::validSheetProfileRadiusPolicy(*profile.radiusPolicy, profile.bends)) ||
+        !core::validUnfoldSettings(publication.unfold) ||
+        !validSheetProfileOrientation(publication.sheetProfileOrientationRadians) ||
+        (publication.preferredDieGroove &&
+         !core::validPreferredDieGroove(*publication.preferredDieGroove)) ||
+        (!publication.unfold.manualK &&
+         publication.unfold.material == core::SheetMaterial::Unknown) ||
+        (publication.editExisting && (!current || !current->metadata().sheetProfile)))
+        return false;
+    state.pending = state.session.beginImport(std::move(name));
+    state.profileRequestId = state.pending->id;
+    state.pendingProfile =
+        Impl::ProfileJob{std::move(builder), std::move(profile), std::move(publication)};
+    state.dispatch();
+    emit stateChanged();
+    return true;
+}
+
+bool ImportController::setSheetProfileOrientationRadians(double radians) {
+    if (impl_->stopping || !impl_->session.setSheetProfileOrientationRadians(radians))
+        return false;
+    emit stateChanged();
+    return true;
+}
+
+bool ImportController::setSheetProfileRadiusPolicy(core::SheetProfileRadiusPolicy policy) {
+    if (impl_->stopping || hasWork() ||
+        !impl_->session.setSheetProfileRadiusPolicy(std::move(policy)))
+        return false;
+    emit stateChanged();
+    return true;
+}
+
+bool ImportController::setPreferredDieGroove(std::optional<core::PreferredDieGroove> preference) {
+    if (impl_->stopping || hasWork() ||
+        !impl_->session.setPreferredDieGroove(std::move(preference)))
+        return false;
+    emit stateChanged();
+    return true;
+}
+
 void ImportController::cancel() {
+    if (impl_->profileRequestId) {
+        impl_->stop.request_stop();
+        impl_->profileRequestId.reset();
+        impl_->pendingProfile.reset();
+        impl_->pending.reset();
+        impl_->session.cancel();
+        emit stateChanged();
+        return;
+    }
     if (impl_->routeTask == Impl::RouteTask::CheckPlacement) {
         impl_->stop.request_stop();
         return;
@@ -534,6 +625,8 @@ void ImportController::cancelDocumentWork() {
     ++impl_->saveId;
     impl_->writeError.clear();
     impl_->pending.reset();
+    impl_->pendingProfile.reset();
+    impl_->profileRequestId.reset();
     impl_->session.cancel();
     emit stateChanged();
 }
@@ -555,6 +648,8 @@ void ImportController::shutdown() {
     impl_->cancelFlatJob();
     impl_->stop.request_stop();
     impl_->pending.reset();
+    impl_->pendingProfile.reset();
+    impl_->profileRequestId.reset();
     impl_->session.cancel();
     // No terminate(): a non-interruptible OCCT call must finish before its dependencies die.
     impl_->thread.quit();
@@ -809,6 +904,9 @@ void ImportController::saveProject(std::filesystem::path path,
     const auto bends = state->session.bends();
     const auto drawing = state->session.drawingSettings();
     const ProjectDxf dxf{dxfFlatPattern(), state->dxf.exported};
+    const auto sheetProfileOrientationRadians = state->session.sheetProfileOrientationRadians();
+    const auto sheetProfileRadiusPolicy = state->session.sheetProfileRadiusPolicy();
+    const auto preferredDieGroove = state->session.preferredDieGroove();
     const auto drawingRevision = state->session.drawingRevision();
     const auto revision = state->session.editRevision();
     const auto id = ++state->saveId;
@@ -819,11 +917,14 @@ void ImportController::saveProject(std::filesystem::path path,
     state->writeError.clear();
     QMetaObject::invokeMethod(
         state->worker,
-        [state, document, manual, unfold, bends, drawing, dxf, drawingRevision, revision, id, stop,
+        [state, document, manual, unfold, bends, drawing, dxf, sheetProfileOrientationRadians,
+         preferredDieGroove, sheetProfileRadiusPolicy, drawingRevision, revision, id, stop,
          path = std::move(path), writer = std::move(writer)] {
             std::optional<std::string> error;
             try {
-                error = writer->save(path, *document, manual, bends, stop, unfold, drawing, dxf);
+                error = writer->save(path, *document, manual, bends, stop, unfold, drawing, dxf,
+                                     sheetProfileOrientationRadians, preferredDieGroove,
+                                     sheetProfileRadiusPolicy);
             } catch (const std::exception &failure) {
                 error = failure.what();
             } catch (...) {
@@ -831,7 +932,7 @@ void ImportController::saveProject(std::filesystem::path path,
             }
             QMetaObject::invokeMethod(
                 state->owner,
-                [state, revision, drawingRevision, id, path, error] {
+                [state, revision, drawingRevision, sheetProfileRadiusPolicy, id, path, error] {
                     state->running = false;
                     state->saving = false;
                     if (state->stopping) {
@@ -840,7 +941,9 @@ void ImportController::saveProject(std::filesystem::path path,
                     if (id == state->saveId) {
                         if (error) {
                             state->writeError = QString::fromStdString(*error);
-                        } else if (state->session.drawingRevision() == drawingRevision) {
+                        } else if (state->session.drawingRevision() == drawingRevision &&
+                                   state->session.sheetProfileRadiusPolicy() ==
+                                       sheetProfileRadiusPolicy) {
                             state->session.markSaved(revision, path);
                         }
                     }

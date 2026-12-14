@@ -82,8 +82,9 @@ class ToolSelectionWidget final : public QWidget {
                              bool allBends = false, double lengthToleranceMm = 1.e-5,
                              std::optional<double> compactSectionMinimumMm = {},
                              std::optional<double> compactPunchMaximumMm = {});
-    [[nodiscard]] std::vector<core::ToolAssignment> checkedCandidates() const;
-    void suggestForNewPart();
+    [[nodiscard]] std::vector<core::ToolAssignment>
+    checkedCandidates(const std::optional<core::PreferredDieGroove> &preferred = {}) const;
+    void suggestForNewPart(const std::optional<core::PreferredDieGroove> &preferred = {});
     void setCheckedSearchState(bool busy, const QString &status = {}, bool resumable = false);
     void setToolProfileImport(ImportController &,
                               std::shared_ptr<const application::ToolProfileImporter>,

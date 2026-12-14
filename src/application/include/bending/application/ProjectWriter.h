@@ -17,7 +17,10 @@ class ProjectWriter {
     save(const std::filesystem::path &path, const Document &document,
          std::optional<double> manualThicknessMm, const std::vector<BendPreparation> &bends,
          std::stop_token stop, core::UnfoldSettings unfold = {},
-         const std::optional<ProjectDrawingSettings> &drawing = {},
-         const ProjectDxf &dxf = {}) const = 0;
+         const std::optional<ProjectDrawingSettings> &drawing = {}, const ProjectDxf &dxf = {},
+         double sheetProfileOrientationRadians = 0.,
+         const std::optional<core::PreferredDieGroove> &preferredDieGroove = {},
+         const std::optional<core::SheetProfileRadiusPolicy> &sheetProfileRadiusPolicy = {})
+        const = 0;
 };
 } // namespace bending::application

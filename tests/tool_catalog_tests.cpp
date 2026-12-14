@@ -17,6 +17,25 @@ int main() {
     using namespace bending::core;
     try {
         const auto drawn = tool_fixture::pair();
+        auto preferredDie = drawn.die;
+        preferredDie.grooveSettings.clear();
+        preferredDie.openingsMm = {16., 22., 35.};
+        const PreferredDieGroove preferred{preferredDie.id, 22.};
+        require(validPreferredDieGroove(preferred) &&
+                    preferredDieGrooveIndex(preferredDie, preferred) == 1,
+                "Saved die preference did not resolve its opening");
+        preferredDie.openingsMm = {35., 16., 22.000001};
+        require(preferredDieGrooveIndex(preferredDie, preferred) == 2,
+                "Reordering catalog grooves changed the saved opening");
+        preferredDie.openingsMm = {35., 16., 22.000001, 22.000002};
+        require(!preferredDieGrooveIndex(preferredDie, preferred),
+                "Ambiguous die opening resolved to a groove");
+        preferredDie.openingsMm = {35., 16., 22.};
+        preferredDie.teaching = true;
+        require(!preferredDieGrooveIndex(preferredDie, preferred) &&
+                    !validPreferredDieGroove(
+                        {preferred.dieId, std::numeric_limits<double>::quiet_NaN()}),
+                "Teaching die or invalid saved opening accepted as a preference");
         auto horn = drawn;
         horn.punch.segments = std::vector<ToolSegment>{
             {100, 1, SegmentShape::LeftHorn, HornRelief{27, 27, 9}, "left"},

@@ -21,11 +21,103 @@ namespace {
 using namespace application;
 constexpr qint64 maximumProjectBytes = 92 * 1024 * 1024;
 constexpr int compactProjectVersion = 20;
+constexpr int sheetProfileProjectVersion = 21;
 const QByteArray projectSignature("BENDSIM\0", 8);
 QCborMap dxfInputs(const QCborMap &manifest) {
+    const auto source = manifest.value(QStringLiteral("source")).toMap();
+    const auto profileHash = source.value(QStringLiteral("profileSha256"));
     return {{QStringLiteral("source"),
-             manifest.value(QStringLiteral("source")).toMap().value(QStringLiteral("sha256"))},
+             profileHash.isUndefined() ? source.value(QStringLiteral("sha256")) : profileHash},
             {QStringLiteral("parameters"), manifest.value(QStringLiteral("parameters"))}};
+}
+QJsonObject sheetProfileJson(const core::SheetProfile &profile) {
+    QJsonArray flanges;
+    for (const double length : profile.flangeMm)
+        flanges.append(length);
+    QJsonArray bends;
+    for (const auto &bend : profile.bends) {
+        bends.append(QJsonObject{{QStringLiteral("angleDeg"), bend.angleDeg},
+                                 {QStringLiteral("turnLeft"), bend.turnLeft},
+                                 {QStringLiteral("insideRadiusMm"), bend.insideRadiusMm}});
+    }
+    return {{QStringLiteral("thicknessMm"), profile.thicknessMm},
+            {QStringLiteral("lengthMm"), profile.lengthMm},
+            {QStringLiteral("flangeMm"), flanges},
+            {QStringLiteral("bends"), bends}};
+}
+QByteArray sheetProfileHash(const core::SheetProfile &profile, const QByteArray &stepHash) {
+    constexpr QCborValue::EncodingOptions encoding{QCborValue::SortKeysInMaps,
+                                                   QCborValue::UseIntegers};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(stepHash);
+    hash.addData(QCborValue::fromJsonValue(sheetProfileJson(profile)).toCbor(encoding));
+    return hash.result().toHex();
+}
+QJsonObject sheetProfileRadiusPolicyJson(const core::SheetProfileRadiusPolicy &policy) {
+    QJsonArray followsCommon;
+    for (const bool follows : policy.followsCommon)
+        followsCommon.append(follows);
+    return {{QStringLiteral("commonRadiusMm"), policy.commonRadiusMm},
+            {QStringLiteral("followsDie"), policy.followsDie},
+            {QStringLiteral("followsCommon"), followsCommon}};
+}
+std::optional<core::SheetProfileRadiusPolicy>
+readSheetProfileRadiusPolicy(const QJsonValue &value,
+                             const std::vector<core::SheetProfileBend> &bends) {
+    const auto object = value.toObject();
+    const auto common = object.value(QStringLiteral("commonRadiusMm"));
+    const auto automatic = object.value(QStringLiteral("followsDie"));
+    const auto links = object.value(QStringLiteral("followsCommon"));
+    if (!common.isDouble() || !automatic.isBool() || !links.isArray())
+        return {};
+    const auto flags = links.toArray();
+    if (flags.size() != static_cast<qsizetype>(bends.size()))
+        return {};
+    core::SheetProfileRadiusPolicy policy{common.toDouble(), automatic.toBool(), {}};
+    policy.followsCommon.reserve(bends.size());
+    for (const auto &flag : flags) {
+        if (!flag.isBool())
+            return {};
+        policy.followsCommon.push_back(flag.toBool());
+    }
+    if (!core::validSheetProfileRadiusPolicy(policy, bends))
+        return {};
+    return policy;
+}
+std::optional<core::SheetProfile> readSheetProfile(const QJsonValue &value) {
+    if (!value.isObject())
+        return {};
+    const auto object = value.toObject();
+    const auto thickness = object.value(QStringLiteral("thicknessMm"));
+    const auto length = object.value(QStringLiteral("lengthMm"));
+    const auto flanges = object.value(QStringLiteral("flangeMm"));
+    const auto bends = object.value(QStringLiteral("bends"));
+    if (object.size() != 4 || !thickness.isDouble() || !length.isDouble() || !flanges.isArray() ||
+        !bends.isArray())
+        return {};
+    const auto bendValues = bends.toArray();
+    const auto flangeValues = flanges.toArray();
+    if (bendValues.size() > static_cast<qsizetype>(core::maximumSheetProfileBends) ||
+        flangeValues.size() != bendValues.size() + 1)
+        return {};
+    core::SheetProfile profile{thickness.toDouble(), length.toDouble(), {}, {}};
+    for (const auto &flange : flangeValues) {
+        if (!flange.isDouble())
+            return {};
+        profile.flangeMm.push_back(flange.toDouble());
+    }
+    for (const auto &value : bendValues) {
+        const auto bend = value.toObject();
+        const auto angle = bend.value(QStringLiteral("angleDeg"));
+        const auto left = bend.value(QStringLiteral("turnLeft"));
+        const auto radius = bend.value(QStringLiteral("insideRadiusMm"));
+        if (bend.size() != 3 || !angle.isDouble() || !left.isBool() || !radius.isDouble())
+            return {};
+        profile.bends.push_back({angle.toDouble(), left.toBool(), radius.toDouble()});
+    }
+    if (!std::holds_alternative<core::SheetProfileGeometry>(core::buildSheetProfile(profile)))
+        return {};
+    return profile;
 }
 QString qtPath(const std::filesystem::path &path) {
 #ifdef _WIN32
@@ -212,7 +304,7 @@ bool readBends(const QJsonValue &value, std::vector<BendPreparation> &bends, int
         const auto partition = object.value(QStringLiteral("strokePartition"));
         if (!partition.isUndefined()) {
             const int number = partition.toInt(-1);
-            if (version != compactProjectVersion || number < 1 || number > 512)
+            if (version < compactProjectVersion || number < 1 || number > 512)
                 return false;
             bend.strokePartition = static_cast<unsigned>(number);
         }
@@ -267,7 +359,7 @@ bool readBends(const QJsonValue &value, std::vector<BendPreparation> &bends, int
             return false;
         }
         const auto assignment = object.value(QStringLiteral("catalogTools"));
-        if (version == compactProjectVersion) {
+        if (version >= compactProjectVersion) {
             if (!assignment.isNull()) {
                 const int index = assignment.toInt(-1);
                 if (index < 0 || static_cast<std::size_t>(index) >= assignments.size())
@@ -388,10 +480,10 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
     if (root.value(QStringLiteral("format")).toString() != QStringLiteral("3d-bending-simulator"))
         return invalid("Unknown project format");
     const int version = root.value(QStringLiteral("version")).toInt();
-    if (version < 1 || version > compactProjectVersion ||
-        compact != (version == compactProjectVersion))
+    if (version < 1 || version > sheetProfileProjectVersion ||
+        compact != (version >= compactProjectVersion))
         return ImportError{ImportErrorCode::UnsupportedProjectVersion,
-                           "Supported project versions are 1 through 20",
+                           "Supported project versions are 1 through 21",
                            {}};
     if (root.value(QStringLiteral("units")).toString() != QStringLiteral("mm") ||
         !root.value(QStringLiteral("source")).isObject() ||
@@ -416,11 +508,35 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
             return invalid("Invalid embedded STEP encoding");
         sourceBytes = decoded.decoded;
     }
+    const auto stepHash = source.value(QStringLiteral("sha256")).toString().toLatin1();
     if (sourceBytes.isEmpty() ||
         static_cast<std::size_t>(sourceBytes.size()) > cad::StepImporter::maximumSourceBytes ||
-        QCryptographicHash::hash(sourceBytes, QCryptographicHash::Sha256).toHex() !=
-            source.value(QStringLiteral("sha256")).toString().toLatin1())
+        QCryptographicHash::hash(sourceBytes, QCryptographicHash::Sha256).toHex() != stepHash)
         return invalid("Embedded STEP data is invalid or its SHA-256 does not match");
+    const auto recipe = source.value(QStringLiteral("profile"));
+    const auto profileHash = source.value(QStringLiteral("profileSha256"));
+    const auto radiusPolicy = source.value(QStringLiteral("profileRadiusPolicy"));
+    std::optional<core::SheetProfile> profile;
+    double sheetProfileOrientationRadians = 0.;
+    std::optional<core::PreferredDieGroove> preferredDieGroove;
+    if (version == sheetProfileProjectVersion) {
+        profile = readSheetProfile(recipe);
+        if (!profile || !profileHash.isString() ||
+            sheetProfileHash(*profile, stepHash) != profileHash.toString().toLatin1())
+            return invalid("Invalid sheet profile or its binding to the embedded STEP");
+        profile->radiusPolicy = readSheetProfileRadiusPolicy(radiusPolicy, profile->bends);
+        const auto angle = source.value(QStringLiteral("profileOrientationRadians")).toDouble();
+        if (validSheetProfileOrientation(angle))
+            sheetProfileOrientationRadians = angle;
+        const auto preference = root.value(QStringLiteral("preferredDieGroove")).toObject();
+        core::PreferredDieGroove groove{
+            preference.value(QStringLiteral("dieId")).toString().toStdString(),
+            preference.value(QStringLiteral("openingMm")).toDouble()};
+        if (core::validPreferredDieGroove(groove))
+            preferredDieGroove = std::move(groove);
+    } else if (!recipe.isUndefined() || !profileHash.isUndefined() || !radiusPolicy.isUndefined()) {
+        return invalid("This project version cannot contain an editable sheet profile");
+    }
     const auto thicknessValue = root.value(QStringLiteral("parameters"))
                                     .toObject()
                                     .value(QStringLiteral("manualThicknessMm"));
@@ -431,6 +547,8 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
     if (thicknessValue.isDouble()) {
         manual = thicknessValue.toDouble();
     }
+    if (manual && profile)
+        return invalid("A drawn profile defines its own thickness");
     if (manual && rejected(*manual, {})) {
         return invalid("Thickness is outside the supported range");
     }
@@ -490,8 +608,9 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
         return invalid("Version 1 cannot contain bend preparations");
     }
     const auto absolute = std::filesystem::absolute(path).lexically_normal();
-    auto loaded = importer_.readBytes(sourceBytes.toStdString(),
-                                      absolute.parent_path() / nativePath(name), stop, progress);
+    auto loaded =
+        importer_.readBytes(sourceBytes.toStdString(), absolute.parent_path() / nativePath(name),
+                            stop, progress, std::move(profile));
     if (auto *error = std::get_if<cad::StepImportError>(&loaded)) {
         return std::move(*error);
     }
@@ -501,25 +620,43 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
     }
     auto dxf =
         stop.stop_requested() ? ProjectDxf{} : readProjectDxf(cachedDxf, cachedDxfInputs, absolute);
-    return OpenedProject{std::move(document), manual,        absolute, std::move(bends), unfold,
-                         std::move(drawing),  std::move(dxf)};
+    return OpenedProject{std::move(document),
+                         manual,
+                         absolute,
+                         std::move(bends),
+                         unfold,
+                         std::move(drawing),
+                         std::move(dxf),
+                         sheetProfileOrientationRadians,
+                         std::move(preferredDieGroove)};
 }
 
-std::optional<std::string> ProjectFiles::save(const std::filesystem::path &path,
-                                              const Document &document,
-                                              std::optional<double> manualThicknessMm,
-                                              const std::vector<BendPreparation> &bends,
-                                              std::stop_token stop, core::UnfoldSettings unfold,
-                                              const std::optional<ProjectDrawingSettings> &drawing,
-                                              const ProjectDxf &dxf) const {
+std::optional<std::string> ProjectFiles::save(
+    const std::filesystem::path &path, const Document &document,
+    std::optional<double> manualThicknessMm, const std::vector<BendPreparation> &bends,
+    std::stop_token stop, core::UnfoldSettings unfold,
+    const std::optional<ProjectDrawingSettings> &drawing, const ProjectDxf &dxf,
+    double sheetProfileOrientationRadians,
+    const std::optional<core::PreferredDieGroove> &preferredDieGroove,
+    const std::optional<core::SheetProfileRadiusPolicy> &sheetProfileRadiusPolicy) const {
     if (qtPath(path.extension()).compare(QStringLiteral(".bend"), Qt::CaseInsensitive) != 0) {
         return "Project filename must end with .bend";
     }
+    const auto &profile = document.metadata().sheetProfile;
+    const auto &radiusPolicy =
+        profile && !sheetProfileRadiusPolicy ? profile->radiusPolicy : sheetProfileRadiusPolicy;
+    if (profile && (manualThicknessMm || !std::holds_alternative<core::SheetProfileGeometry>(
+                                             core::buildSheetProfile(*profile))))
+        return "Invalid drawn profile or its thickness";
     if (manualThicknessMm && rejected(*manualThicknessMm, document.metadata().thickness)) {
         return "Thickness conflicts with geometry";
     }
     if (!validBendPreparations(bends) || !core::validUnfoldSettings(unfold) ||
-        (drawing && !validProjectDrawingSettings(*drawing))) {
+        (drawing && !validProjectDrawingSettings(*drawing)) ||
+        (profile && !validSheetProfileOrientation(sheetProfileOrientationRadians)) ||
+        (radiusPolicy &&
+         (!profile || !core::validSheetProfileRadiusPolicy(*radiusPolicy, profile->bends))) ||
+        (preferredDieGroove && (!profile || !core::validPreferredDieGroove(*preferredDieGroove)))) {
         return "Invalid project settings";
     }
     const auto source = document.sourceStep();
@@ -545,15 +682,26 @@ std::optional<std::string> ProjectFiles::save(const std::filesystem::path &path,
                           QString::fromStdString(unfold.customMaterialName));
     QJsonArray assignments;
     const auto prepared = bendsJson(bends, assignments);
+    const auto stepHash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    QJsonObject modelDescription{
+        {QStringLiteral("name"), qtPath(document.metadata().sourcePath.filename())},
+        {QStringLiteral("sha256"), QString::fromLatin1(stepHash)}};
+    if (profile) {
+        modelDescription.insert(QStringLiteral("profile"), sheetProfileJson(*profile));
+        modelDescription.insert(QStringLiteral("profileSha256"),
+                                QString::fromLatin1(sheetProfileHash(*profile, stepHash)));
+        if (radiusPolicy)
+            modelDescription.insert(QStringLiteral("profileRadiusPolicy"),
+                                    sheetProfileRadiusPolicyJson(*radiusPolicy));
+        if (sheetProfileOrientationRadians != 0.)
+            modelDescription.insert(QStringLiteral("profileOrientationRadians"),
+                                    sheetProfileOrientationRadians);
+    }
     const QJsonObject root{
         {QStringLiteral("format"), QStringLiteral("3d-bending-simulator")},
-        {QStringLiteral("version"), compactProjectVersion},
+        {QStringLiteral("version"), profile ? sheetProfileProjectVersion : compactProjectVersion},
         {QStringLiteral("units"), QStringLiteral("mm")},
-        {QStringLiteral("source"),
-         QJsonObject{{QStringLiteral("name"), qtPath(document.metadata().sourcePath.filename())},
-                     {QStringLiteral("sha256"),
-                      QString::fromLatin1(
-                          QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())}}},
+        {QStringLiteral("source"), modelDescription},
         {QStringLiteral("parameters"),
          QJsonObject{{QStringLiteral("unfold"), unfoldJson},
                      {QStringLiteral("manualThicknessMm"), manualThicknessMm
@@ -563,6 +711,12 @@ std::optional<std::string> ProjectFiles::save(const std::filesystem::path &path,
         {QStringLiteral("toolAssignments"), assignments},
         {QStringLiteral("drawing"), drawingSettingsJson(drawing)}};
     auto manifest = QCborMap::fromJsonObject(root);
+    if (preferredDieGroove) {
+        manifest.insert(
+            QStringLiteral("preferredDieGroove"),
+            QCborMap{{QStringLiteral("dieId"), QString::fromStdString(preferredDieGroove->dieId)},
+                     {QStringLiteral("openingMm"), preferredDieGroove->openingMm}});
+    }
     const auto cache = writeProjectDxf(dxf, dxfInputs(manifest), path);
     if (!cache.isEmpty())
         manifest.insert(QStringLiteral("dxf"), cache);

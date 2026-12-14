@@ -1,12 +1,14 @@
 #pragma once
 
 #include "bending/application/Thickness.h"
+#include "bending/core/SheetProfile.h"
 #include "bending/core/ToolSelection.h"
 
 #include <array>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -98,6 +100,7 @@ struct DocumentMetadata {
     // Prepared source-only hints; bend IDs belong to this import's bendAnalysis.
     std::vector<core::ToolFlangeHint> toolShapeHints{};
     bool confirmedTubeProfile = false; // Source geometry passed the tube drawing recognizer.
+    std::optional<core::SheetProfile> sheetProfile{}; // Validated recipe for a drawn STEP snapshot.
 };
 
 // Immutable snapshot shared by the session and its presenter after worker preparation ends.

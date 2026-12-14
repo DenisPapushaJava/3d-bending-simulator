@@ -5,6 +5,7 @@
 #include "bending/application/DocumentSession.h"
 #include "bending/application/FlatPattern.h"
 #include "bending/application/ProjectWriter.h"
+#include "bending/application/SheetProfileBuilder.h"
 #include "bending/application/SingleBendPreview.h"
 
 #include <QObject>
@@ -24,6 +25,12 @@ class ImportController final : public QObject {
                      Presenter presenter, QObject *parent = nullptr);
     ~ImportController() override;
     void open(std::filesystem::path path);
+    bool prepareSheetProfile(std::shared_ptr<const application::SheetProfileBuilder>,
+                             std::filesystem::path name, core::SheetProfile,
+                             application::SheetProfilePublication);
+    bool setSheetProfileOrientationRadians(double radians);
+    bool setSheetProfileRadiusPolicy(core::SheetProfileRadiusPolicy);
+    bool setPreferredDieGroove(std::optional<core::PreferredDieGroove>);
     // Cancelling a placement check preserves the last verified route.
     void cancel();
     void closeDocument();

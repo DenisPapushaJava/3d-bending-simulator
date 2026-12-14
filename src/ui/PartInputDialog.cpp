@@ -74,7 +74,9 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
       revision_(controller.session().revision()),
       editRevision_(controller.session().editRevision()),
       manual_(controller.session().manualThicknessMm()),
-      automatic_(application::suggestThickness(document_->metadata().thickness)),
+      automatic_(document_->metadata().sheetProfile
+                     ? std::optional{document_->metadata().sheetProfile->thicknessMm}
+                     : application::suggestThickness(document_->metadata().thickness)),
       settings_(controller.session().unfoldSettings()) {
     setObjectName(QStringLiteral("partInputDialog"));
     setWindowTitle(QStringLiteral("Исходные данные детали"));
@@ -83,11 +85,15 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     setMinimumWidth(460);
     auto *layout = new QVBoxLayout(this);
     layout->setSpacing(12);
-    auto *name = new QLabel(fileName(document_->metadata().sourcePath), this);
+    const bool drawnPart = document_->metadata().sheetProfile.has_value();
+    const auto &source = document_->metadata().sourcePath;
+    auto *name = new QLabel(fileName(drawnPart ? source.stem() : source), this);
     name->setTextFormat(Qt::PlainText);
     name->setWordWrap(true);
     layout->addWidget(name);
-    auto *intro = new QLabel(QStringLiteral("Выберите материал и проверьте толщину."), this);
+    auto *intro = new QLabel(drawnPart ? QStringLiteral("Толщина задаётся в редакторе профиля.")
+                                       : QStringLiteral("Выберите материал и проверьте толщину."),
+                             this);
     intro->setWordWrap(true);
     layout->addWidget(intro);
     auto *form = new QFormLayout;
@@ -134,6 +140,9 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     thickness_->setSuffix(QStringLiteral(" мм"));
     thickness_->setSpecialValueText(QStringLiteral("Не определена"));
     thickness_->setValue(manual_.value_or(automatic_.value_or(0.)));
+    thickness_->setReadOnly(drawnPart);
+    if (drawnPart)
+        thickness_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     form->addRow(QStringLiteral("Толщина"), thickness_);
     layout->addLayout(form);
     origin_ = new QLabel(this);
@@ -143,7 +152,7 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     auto *automatic = new QPushButton(QStringLiteral("Вернуть измеренную толщину"), this);
     automaticButton_ = automatic;
     automatic->setObjectName(QStringLiteral("partAutomaticThickness"));
-    automatic->setVisible(automatic_.has_value());
+    automatic->setVisible(!drawnPart && automatic_.has_value());
     layout->addWidget(automatic);
     const auto &bends = document_->metadata().bendAnalysis.bends;
     QString summary = QStringLiteral("Распознано зон сгибов: %1").arg(bends.size());
@@ -292,7 +301,9 @@ void PartInputDialog::refreshDraft() {
     const auto validation =
         thickness ? validateThickness(*thickness, analysis) : ThicknessValidation::Invalid;
     QString origin;
-    if (manual_) {
+    if (document_->metadata().sheetProfile) {
+        origin = QStringLiteral("Из эскиза");
+    } else if (manual_) {
         origin = QStringLiteral("Задана вручную");
         if (automatic_ && analysis.status != ThicknessStatus::Detected &&
             std::abs(*manual_ - *automatic_) > analysis.toleranceMm)

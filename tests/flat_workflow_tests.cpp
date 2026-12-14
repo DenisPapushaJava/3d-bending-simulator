@@ -3,11 +3,14 @@
 #include "FlatDxfGeometry.h"
 #include "FlatDxfPreview.h"
 #include "ProjectFormatFixtures.h"
+#include "SheetProfileDialog.h"
 #include "bending/cad/BendingDrawingBuilder.h"
 #include "bending/cad/FlatPatternBuilder.h"
+#include "bending/cad/SheetProfileBuilder.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/cad/occt/DocumentAccess.h"
 #include "bending/project/ProjectFiles.h"
+#include "bending/project/ToolCatalog.h"
 #include "bending/ui/ImportController.h"
 #include "bending/ui/MainWindow.h"
 #include "bending/ui/Preferences.h"
@@ -24,6 +27,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QGraphicsPathItem>
 #include <QGraphicsScene>
 #include <QJsonArray>
@@ -38,20 +42,26 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBrowser>
 #include <QTextDocumentFragment>
 #include <QThread>
+#include <QToolBar>
 #include <QToolButton>
 #include <QUrl>
+#include <QWheelEvent>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <iostream>
+#include <mutex>
+#include <numbers>
 #include <stdexcept>
 using namespace bending;
 void check(bool ok, const char *why) {
@@ -139,6 +149,39 @@ class SharedDrawingBuilder final : public application::BendingDrawingBuilder {
         prepared = request.preparedFlatPattern;
         return cad::BendingDrawingBuilder{}.build(std::move(document), std::move(request), stop);
     }
+};
+
+class ProfileToolRouteProbe final : public application::SingleBendPreviewBuilder {
+  public:
+    application::BendPreviewResult build(application::DocumentPtr document, std::size_t bendIndex,
+                                         core::BendTarget target, bool fixedSecond,
+                                         std::stop_token stop) const override {
+        return preview_.build(std::move(document), bendIndex, target, fixedSecond, stop);
+    }
+
+    application::BendRouteResult buildRoute(application::DocumentPtr,
+                                            application::BendRouteRequest request,
+                                            std::stop_token) const override {
+        const std::lock_guard lock(mutex_);
+        candidates_.clear();
+        for (const auto &variant : request.toolVariants) {
+            const auto &assignment = variant.assignment;
+            candidates_.emplace_back(assignment.die.openingsMm.at(assignment.groove),
+                                     variant.preferredFirst);
+        }
+        return application::BendRouteError{application::BendRouteErrorCode::NoRoute,
+                                           "Test captured the request before CAD checks"};
+    }
+
+    [[nodiscard]] std::vector<std::pair<double, bool>> candidates() const {
+        const std::lock_guard lock(mutex_);
+        return candidates_;
+    }
+
+  private:
+    cad::SingleBendPreviewBuilder preview_;
+    mutable std::mutex mutex_;
+    mutable std::vector<std::pair<double, bool>> candidates_;
 };
 void sharedFlatWorkflow(const QString &sample) {
     ui::ImportController c(std::make_shared<cad::StepImporter>(),
@@ -1227,6 +1270,1129 @@ void checkPlanarDxf(ui::MainWindow &window) {
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
+void clickSketch(QWidget *canvas, double x, double y, Qt::KeyboardModifiers modifiers = {},
+                 Qt::MouseButton button = Qt::LeftButton) {
+    const QPointF point(canvas->width() / 2. + x, canvas->height() / 2. + y);
+    const QPointF global = canvas->mapToGlobal(point.toPoint());
+    QMouseEvent down(QEvent::MouseButtonPress, point, global, button, button, modifiers);
+    QMouseEvent up(QEvent::MouseButtonRelease, point, global, button, Qt::NoButton, modifiers);
+    QApplication::sendEvent(canvas, &down);
+    QApplication::sendEvent(canvas, &up);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+}
+
+void pressSketchKey(QWidget *widget, int key, Qt::KeyboardModifiers modifiers = {}) {
+    QPointer<QWidget> receiver(widget);
+    QKeyEvent down(QEvent::KeyPress, key, modifiers);
+    QApplication::sendEvent(widget, &down);
+    if (receiver) {
+        QKeyEvent up(QEvent::KeyRelease, key, modifiers);
+        QApplication::sendEvent(receiver, &up);
+    }
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+}
+
+void checkSketchExtensionPreview() {
+    ui::SheetProfileDialog editor(std::nullopt, {}, QStringLiteral("Эскиз"));
+    editor.show();
+    QApplication::processEvents();
+    auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
+    auto *thickness = editor.findChild<QDoubleSpinBox *>("sheetProfileThickness");
+    auto *radius = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
+    check(canvas && thickness && radius, "Cannot access the sketch preview fixture");
+    auto palette = canvas->palette();
+    palette.setColor(QPalette::Base, Qt::white);
+    palette.setColor(QPalette::Highlight, QColor(0, 40, 100));
+    canvas->setPalette(palette);
+    thickness->setValue(8.);
+    radius->setValue(6.);
+    clickSketch(canvas, -80., 25.);
+    const QPointF start(canvas->width() / 2. - 80., canvas->height() / 2. + 25.);
+    const auto background = canvas->grab().toImage();
+    const auto sample = [](const QImage &image, QPointF point) {
+        return image.pixelColor((point * image.devicePixelRatio()).toPoint());
+    };
+    const auto showExtension = [&](QPointF delta, Qt::KeyboardModifiers modifiers = {}) {
+        const auto tip = start + delta;
+        QMouseEvent move(QEvent::MouseMove, tip, canvas->mapToGlobal(tip.toPoint()), Qt::NoButton,
+                         Qt::NoButton, modifiers);
+        QApplication::sendEvent(canvas, &move);
+        return canvas->grab().toImage();
+    };
+    const auto guideContrast = [&](const QImage &image, QPointF delta) {
+        const auto axis = delta / std::hypot(delta.x(), delta.y());
+        const QPointF normal(-axis.y(), axis.x());
+        int contrast = 0;
+        for (int along = 6; along <= 21; ++along)
+            for (int offset = -1; offset <= 1; ++offset) {
+                const auto point = start + delta + along * axis + offset * normal;
+                contrast = std::max(contrast, sample(background, point).lightness() -
+                                                  sample(image, point).lightness());
+            }
+        return contrast;
+    };
+    const QPointF horizontal(120., 0.), vertical(0., -90.), diagonal(75., 75.), free(120., 45.);
+    const auto ghost = showExtension(horizontal);
+    const auto autoContrast = guideContrast(ghost, horizontal);
+    check(autoContrast > 0 && guideContrast(showExtension(vertical), vertical) > 0 &&
+              guideContrast(showExtension(diagonal), diagonal) > 0,
+          "A polar direction has no guide beyond the new flange");
+    check(guideContrast(showExtension(horizontal, Qt::ShiftModifier), horizontal) > autoContrast &&
+              guideContrast(showExtension(free), free) == 0,
+          "The polar guide did not distinguish forced alignment and free drawing");
+
+    editor.activateWindow();
+    wait([&] { return editor.isActiveWindow(); });
+    thickness->setFocus();
+    const auto *focus = QApplication::focusWidget();
+    check(focus && (focus == thickness || thickness->isAncestorOf(focus)),
+          "Cannot focus the thickness field during sketching");
+    const auto freeGhost = showExtension(free);
+    const auto sendShift = [](QEvent::Type type) {
+        QKeyEvent event(type, Qt::Key_Shift,
+                        type == QEvent::KeyPress ? Qt::ShiftModifier : Qt::NoModifier);
+        QApplication::sendEvent(QApplication::focusWidget(), &event);
+    };
+    const QPointF snappedFree(std::hypot(free.x(), free.y()), 0.);
+    sendShift(QEvent::KeyPress);
+    check(guideContrast(canvas->grab().toImage(), snappedFree) > autoContrast,
+          "Pressing Shift with focus in the panel did not update a stationary sketch preview");
+    sendShift(QEvent::KeyRelease);
+    check(canvas->grab().toImage() == freeGhost,
+          "Releasing Shift with focus in the panel did not restore the free preview");
+    check(editor.profile().flangeMm.empty(), "Moving the cursor committed a flange");
+
+    sendShift(QEvent::KeyPress);
+    clickSketch(canvas, -80. + free.x(), 25. + free.y(), Qt::ShiftModifier);
+    sendShift(QEvent::KeyRelease);
+    check(editor.profile().flangeMm.size() == 1 && std::abs(editor.orientationRadians()) < 1.e-9,
+          "The committed flange did not follow the Shift preview");
+    const auto sectionHeight = [&](const QImage &image) {
+        const auto middle = start + horizontal / 2.;
+        const auto painted = [&](int offset) {
+            const auto point = middle + QPointF(0., offset);
+            return sample(image, point) != sample(background, point);
+        };
+        if (!painted(0))
+            return 0;
+        int top = 0, bottom = 0;
+        while (top > -35 && painted(top - 1))
+            --top;
+        while (bottom < 35 && painted(bottom + 1))
+            ++bottom;
+        return bottom - top + 1;
+    };
+    const auto ghostHeight = sectionHeight(ghost);
+    const auto flangeHeight = sectionHeight(canvas->grab().toImage());
+    check(ghostHeight >= 8 && std::abs(ghostHeight - flangeHeight) <= 3,
+          "The drawing preview does not match the real flange thickness");
+
+    const auto scale = snappedFree.x() / editor.profile().flangeMm.front();
+    auto *first = editor.findChild<QDoubleSpinBox *>("sheetProfileFlange1");
+    check(first, "Cannot set the first flange length for the short-flange fixture");
+    first->setValue(40.);
+    clickSketch(canvas, -80. + 40. * scale, 25. - 19. * scale, Qt::ShiftModifier);
+    auto *second = editor.findChild<QDoubleSpinBox *>("sheetProfileFlange2");
+    check(second, "Cannot add the first bend for the short-flange fixture");
+    const auto previousLength = second->value();
+    check(previousLength != 20., "The short-flange fixture must contain an accepted length edit");
+    second->setValue(20.);
+    const auto original = editor.profile();
+    const auto section = core::buildSheetProfile(original);
+    const auto *geometry = std::get_if<core::SheetProfileGeometry>(&section);
+    check(geometry && original.flangeMm == std::vector<double>{40., 20.} &&
+              original.bends == std::vector<core::SheetProfileBend>{{90., true, 6.}},
+          "The short-flange fixture must start valid");
+    const auto end = geometry->dimensionPoints.back();
+    const QPointF shortBendTip(-80. + (end.x + 36.) * scale, 25. - end.y * scale);
+    clickSketch(canvas, shortBendTip.x(), shortBendTip.y(), Qt::ShiftModifier);
+    check(editor.profile() == original,
+          "A bend that cannot fit on the remaining straight flange changed the sketch");
+    auto *add = editor.findChild<QPushButton *>("sheetProfileAddFlange");
+    auto *undo = editor.findChild<QToolButton *>("sheetProfileUndo");
+    auto *redo = editor.findChild<QToolButton *>("sheetProfileRedo");
+    check(add && add->isEnabled() && undo && redo, "Cannot exercise the table's add command");
+    add->click();
+    auto *pendingLength = editor.findChild<QDoubleSpinBox *>("sheetProfilePendingLength");
+    auto *applyEdit = editor.findChild<QPushButton *>("sheetProfileApplyEdit");
+    check(pendingLength && pendingLength->isVisible() && applyEdit && !applyEdit->isEnabled() &&
+              editor.profile() == original,
+          "The numerical editor accepted a bend on an overly short flange");
+    pressSketchKey(pendingLength, Qt::Key_Escape);
+    undo->click();
+    check(editor.profile().flangeMm == std::vector<double>{40., previousLength},
+          "A rejected extension created an undo step");
+    redo->click();
+    check(editor.profile() == original, "Redo did not restore the accepted flange edit");
+
+    class PaintCounter final : public QObject {
+      public:
+        int paints = 0;
+        bool eventFilter(QObject *, QEvent *event) override {
+            if (event->type() == QEvent::Paint)
+                ++paints;
+            return false;
+        }
+    } eventCounter;
+    canvas->installEventFilter(&eventCounter);
+    const auto middleMouse = [&](QEvent::Type type, QPointF point, Qt::MouseButton button,
+                                 Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, canvas->mapToGlobal(point.toPoint()), button, buttons,
+                          Qt::NoModifier);
+        QApplication::sendEvent(canvas, &event);
+    };
+    const auto from = QPointF(canvas->rect().center()) + QPointF(36., -52.);
+    const auto to = from + QPointF(12., -8.);
+    middleMouse(QEvent::MouseButtonPress, from, Qt::MiddleButton, Qt::MiddleButton);
+    middleMouse(QEvent::MouseMove, to, Qt::NoButton, Qt::MiddleButton);
+    wait([&] { return eventCounter.paints > 0; });
+    const auto duringPan = eventCounter.paints;
+    middleMouse(QEvent::MouseButtonRelease, to, Qt::MiddleButton, Qt::NoButton);
+    QApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+    QApplication::processEvents();
+    check(eventCounter.paints > duringPan,
+          "Releasing the middle button did not repaint the preview");
+}
+
+void checkSketchExtensionTransactions() {
+    auto starter = project::readStarterToolCatalog();
+    check(std::holds_alternative<core::ToolCatalog>(starter), "Cannot read starter tools");
+    {
+        core::UnfoldSettings steel;
+        steel.material = core::SheetMaterial::MildSteel;
+        ui::SheetProfileDialog editor(std::nullopt, steel, QStringLiteral("Автоматический радиус"));
+        editor.setToolCatalog(std::get<core::ToolCatalog>(std::move(starter)));
+        editor.show();
+        auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
+        auto *thickness = editor.findChild<QDoubleSpinBox *>("sheetProfileThickness");
+        auto *radius = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
+        check(canvas && thickness && radius, "Cannot access the automatic radius fixture");
+        thickness->setValue(2.);
+        QApplication::processEvents();
+        check(std::abs(radius->value() - 2.56) < 1.e-6,
+              "The initial automatic radius did not come from V16");
+        const QPointF start(-105., 37.);
+        clickSketch(canvas, start.x(), start.y());
+        clickSketch(canvas, start.x() + 120., start.y());
+        auto *first = editor.findChild<QDoubleSpinBox *>("sheetProfileFlange1");
+        check(first, "Cannot set the short first flange");
+        const auto scale = 120. / first->value();
+        first->setValue(7.3);
+        constexpr auto turn = 118. * std::numbers::pi / 180.;
+        const auto end = start + QPointF(7.3 * scale, 0.);
+        const auto tip = end + 40. * scale * QPointF(std::cos(turn), -std::sin(turn));
+        clickSketch(canvas, tip.x(), tip.y());
+        const auto profile = editor.profile();
+        check(profile.flangeMm.size() == 2 && profile.bends.size() == 1 &&
+                  std::abs(profile.bends.front().angleDeg - 62.) < .1 &&
+                  std::abs(profile.bends.front().insideRadiusMm - 1.92) < 1.e-6 &&
+                  std::abs(radius->value() - 1.92) < 1.e-6,
+              "The bend was not accepted using the automatic radius for its own angle");
+    }
+
+    const core::SheetProfile profile{2., 300., {60., 40., 45.}, {{90., true, 2.}, {90., true, 2.}}};
+    ui::SheetProfileDialog editor(profile, {}, QStringLiteral("Профиль с пересечением"));
+    editor.show();
+    QApplication::processEvents();
+    const auto original = editor.profile();
+    auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
+    auto *undo = editor.findChild<QToolButton *>("sheetProfileUndo");
+    auto *add = editor.findChild<QPushButton *>("sheetProfileAddFlange");
+    auto *error = editor.findChild<QLabel *>("sheetProfileError");
+    check(canvas && undo && add && error, "Cannot access the crossing fixture");
+    const QPointF centre(canvas->width() / 2., canvas->height() / 2.);
+    QWheelEvent zoom(centre, canvas->mapToGlobal(centre.toPoint()), {}, {0, -360}, Qt::NoButton,
+                     Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(canvas, &zoom);
+    const auto scale = std::min((canvas->width() - 142.) / 60., (canvas->height() - 140.) / 40.) *
+                       std::pow(1.2, -3.);
+    const auto click = [&](double x, double y) {
+        clickSketch(canvas, (x - 30.) * scale, (19. - y) * scale);
+    };
+    click(15., 38.);
+    click(15., -16.);
+    const auto intersection = QStringLiteral("Контур пересекается");
+    check(editor.profile() == original && !undo->isEnabled() &&
+              error->text().startsWith(intersection),
+          "A crossing bend from the canvas changed the accepted sketch or did not report an error");
+    add->click();
+    auto *pendingLength = editor.findChild<QDoubleSpinBox *>("sheetProfilePendingLength");
+    const auto *pendingAngle = editor.findChild<QDoubleSpinBox *>("sheetProfilePendingAngle");
+    const auto *applyEdit = editor.findChild<QPushButton *>("sheetProfileApplyEdit");
+    check(pendingLength && pendingLength->isVisible() && pendingLength->value() == 40. &&
+              pendingAngle && pendingAngle->value() == 90. && applyEdit &&
+              !applyEdit->isEnabled() && editor.profile() == original,
+          "The default numerical extension should stay editable after a crossing");
+    auto *pendingText = pendingLength->findChild<QLineEdit *>();
+    pendingText->setText(QStringLiteral("25"));
+    check(applyEdit->isEnabled(), "A valid numerical draft did not enable Add");
+    pendingText->clear();
+    check(!applyEdit->isEnabled(), "An incomplete length left the previously checked draft ready");
+    pendingText->setText(QStringLiteral("25"));
+    pressSketchKey(pendingLength, Qt::Key_Return);
+    const auto added = editor.profile();
+    check(added.flangeMm == std::vector<double>{60., 40., 45., 25.} && added.bends.size() == 3 &&
+              added.bends.back().angleDeg == 90. && undo->isEnabled(),
+          "Enter did not accept the shorter numerical extension");
+    undo->click();
+    check(editor.profile() == original && !undo->isEnabled(),
+          "A corrected numerical extension should require one undo step");
+}
+
+void checkSketchDimensionTransactions() {
+    const core::SheetProfile profile{2., 300., {40., 6.}, {{90., true, 2.}}};
+    const core::UnfoldSettings steel{core::SheetMaterial::MildSteel, .4};
+    ui::SheetProfileDialog editor(profile, steel, QStringLiteral("Короткая полка"));
+    editor.show();
+    QApplication::processEvents();
+    const auto original = editor.profile();
+    const auto *create = editor.findChild<QPushButton *>("sheetProfileCreate");
+    auto *undo = editor.findChild<QToolButton *>("sheetProfileUndo");
+    auto *flange = editor.findChild<QDoubleSpinBox *>("sheetProfileFlange2");
+    auto *angle = editor.findChild<QDoubleSpinBox *>("sheetProfileAngle1");
+    check(create && create->isEnabled() && undo && !undo->isEnabled() && flange && angle,
+          "Cannot access the dimension edit fixture");
+    flange->setValue(3.);
+    auto *applyEdit = editor.findChild<QPushButton *>("sheetProfileApplyEdit");
+    auto *cancelEdit = editor.findChild<QPushButton *>("sheetProfileCancelEdit");
+    check(editor.profile() == original && flange->value() == 3. && !create->isEnabled() &&
+              applyEdit && applyEdit->isVisible() && !applyEdit->isEnabled() && cancelEdit &&
+              cancelEdit->isEnabled(),
+          "A short flange should remain editable without replacing the accepted profile");
+    angle->setValue(120.);
+    check(editor.profile() == original && !create->isEnabled() && applyEdit->isEnabled(),
+          "Fixing the angle did not make the staged dimensions ready to apply");
+    applyEdit->click();
+    const auto updated = editor.profile();
+    check(updated.flangeMm == std::vector<double>{40., 3.} &&
+              updated.bends.front().angleDeg == 120. && create->isEnabled() && undo->isEnabled(),
+          "Applying the staged edit did not commit length and angle together");
+    undo->click();
+    check(editor.profile() == original && !undo->isEnabled(),
+          "Undo did not restore both dimensions in one step");
+
+    flange = editor.findChild<QDoubleSpinBox *>("sheetProfileFlange2");
+    flange->setValue(3.);
+    auto *angleText = angle->findChild<QLineEdit *>();
+    angleText->setText(QStringLiteral("75"));
+    pressSketchKey(angle, Qt::Key_Escape);
+    flange = editor.findChild<QDoubleSpinBox *>("sheetProfileFlange2");
+    check(editor.isVisible(), "Esc closed the editor with a staged edit");
+    check(editor.profile() == original, "Esc changed the accepted sketch");
+    check(flange->value() == 6., "Esc did not restore the accepted flange length");
+    check(angleText->text() == QStringLiteral("90"),
+          "Esc kept unconfirmed text in the angle field");
+    check(create->isEnabled() && !undo->isEnabled(),
+          "Esc left the actions in the staged-edit state");
+}
+
+void checkSketchRadiusModes() {
+    const core::SheetProfile initial{2.,
+                                     300.,
+                                     {60., 40., 45.},
+                                     {{90., true, 2.}, {90., true, 2.}},
+                                     core::SheetProfileRadiusPolicy{2., false, {true, true}}};
+    ui::SheetProfileDialog editor(initial, {}, QStringLiteral("Радиусы гибов"));
+    editor.show();
+    QApplication::processEvents();
+    auto *common = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
+    auto *mode = editor.findChild<QToolButton *>("sheetProfileRadiusMode1");
+    check(common && common->value() == 2. && mode, "Cannot access the bend radius modes");
+    mode->click();
+    common->setValue(3.);
+    const auto fixed = editor.profile();
+    check(fixed.radiusPolicy && fixed.radiusPolicy->commonRadiusMm == 3. &&
+              fixed.radiusPolicy->followsCommon == std::vector<bool>{false, true} &&
+              fixed.bends[0].insideRadiusMm == 2. && fixed.bends[1].insideRadiusMm == 3.,
+          "A fixed radius equal to the old common value was overwritten");
+    mode = editor.findChild<QToolButton *>("sheetProfileRadiusMode1");
+    check(mode, "Cannot restore the shared bend radius");
+    mode->click();
+    const auto linked = editor.profile();
+    check(linked.radiusPolicy &&
+              linked.radiusPolicy->followsCommon == std::vector<bool>{true, true} &&
+              linked.bends[0].insideRadiusMm == 3. && linked.bends[1].insideRadiusMm == 3.,
+          "Linking the local radius did not apply the current common value");
+}
+
+void checkSketchRemovalKeepsAutomaticRadius() {
+    auto starter = project::readStarterToolCatalog();
+    check(std::holds_alternative<core::ToolCatalog>(starter), "Cannot read starter dies");
+    const core::SheetProfile initial{2.,
+                                     300.,
+                                     {70., 60., 55.},
+                                     {{90., true, 1.92}, {62., false, 1.92}},
+                                     core::SheetProfileRadiusPolicy{1.92, true, {true, true}}};
+    const core::UnfoldSettings steel{core::SheetMaterial::MildSteel, .4};
+    ui::SheetProfileDialog editor(initial, steel, QStringLiteral("Полка с острым гибом"));
+    editor.setToolCatalog(std::get<core::ToolCatalog>(std::move(starter)));
+    editor.show();
+    const auto *die = editor.findChild<QComboBox *>("sheetProfileDieChoice");
+    auto *remove = editor.findChild<QPushButton *>("sheetProfileRemoveFlange");
+    auto *undo = editor.findChild<QToolButton *>("sheetProfileUndo");
+    auto *redo = editor.findChild<QToolButton *>("sheetProfileRedo");
+    check(die && remove && undo && redo && die->currentIndex() == 0 &&
+              die->currentText().contains(QRegularExpression(QStringLiteral("V\\s*12\\b"))),
+          "The automatic radius fixture did not start on V12");
+    const auto initialV = die->currentText();
+    remove->click();
+    const auto reduced = editor.profile();
+    check(reduced.flangeMm.size() == 2 && reduced.bends.front().insideRadiusMm == 1.92 &&
+              die->currentText() == initialV,
+          "Removing an acute bend changed the retained radius or its automatic die");
+    undo->click();
+    redo->click();
+    check(editor.profile() == reduced && die->currentText() == initialV,
+          "Redo changed the retained radius or its automatic die");
+}
+
+void checkSketchDirectionCamera() {
+    const core::SheetProfile angle{4., 300., {140., 70.}, {{90., true, 6.}}};
+    ui::SheetProfileDialog editor(angle, {}, QStringLiteral("Уголок"));
+    editor.show();
+    QApplication::processEvents();
+    auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
+    auto *fit = editor.findChild<QToolButton *>("sheetProfileFit");
+    auto *undo = editor.findChild<QToolButton *>("sheetProfileUndo");
+    auto *redo = editor.findChild<QToolButton *>("sheetProfileRedo");
+    check(canvas && fit && undo && redo, "Cannot access the direction camera fixture");
+
+    const auto mouse = [canvas](QEvent::Type type, QPoint point, Qt::MouseButton button,
+                                Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, canvas->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &event);
+    };
+    const auto hits = [&](QPoint point) {
+        mouse(QEvent::MouseMove, point, Qt::NoButton, Qt::NoButton);
+        return canvas->cursor().shape() == Qt::PointingHandCursor;
+    };
+    const auto freeEnd = [&](int left, int right) {
+        for (int x = left; x < right; x += 6)
+            for (int y = 48; y < canvas->height() - 6; y += 6) {
+                const QPoint sample(x, y);
+                if (!hits(sample))
+                    continue;
+                const auto edge = [&](QPoint step) {
+                    auto point = sample;
+                    while (canvas->rect().contains(point + step) && hits(point + step))
+                        point += step;
+                    return point;
+                };
+                return QPoint((edge({-1, 0}).x() + edge({1, 0}).x()) / 2,
+                              (edge({0, -1}).y() + edge({0, 1}).y()) / 2);
+            }
+        throw std::runtime_error("The free end is outside the viewport");
+    };
+    const auto firstEnd = [&] { return freeEnd(6, canvas->width() / 3); };
+    const auto lastEnd = [&] { return freeEnd(canvas->width() / 2, canvas->width() - 6); };
+    const auto flangeImage = [canvas](QPoint end) {
+        return canvas->grab(QRect(end + QPoint(12, -9), QSize(24, 19))).toImage();
+    };
+    const auto flip = [&] {
+        auto *direction = editor.findChild<QToolButton *>("sheetProfileDirection1");
+        check(direction, "Cannot find the direction button");
+        direction->click();
+    };
+    const auto checkStationary = [&](auto edit, const char *why) {
+        const auto end = firstEnd();
+        const auto image = flangeImage(end);
+        edit();
+        check(firstEnd() == end && flangeImage(end) == image, why);
+    };
+
+    const auto fittedEnd = firstEnd();
+    checkStationary(flip, "Reversing the bend shifted or rescaled the first flange");
+    fit->click();
+    check(firstEnd() != fittedEnd, "Fit did not frame the reversed profile");
+    checkStationary([&] { undo->click(); }, "Undo moved the camera after Fit");
+    fit->click();
+    check(firstEnd() == fittedEnd, "Fit did not restore the original framing");
+    checkStationary([&] { redo->click(); }, "Redo moved the camera after Fit");
+
+    const auto pivot = firstEnd();
+    const auto beforeZoom = flangeImage(pivot);
+    QWheelEvent zoom(pivot, canvas->mapToGlobal(pivot), {}, {0, 120}, Qt::NoButton, Qt::NoModifier,
+                     Qt::NoScrollPhase, false);
+    QApplication::sendEvent(canvas, &zoom);
+    check(flangeImage(firstEnd()) != beforeZoom, "Wheel zoom did not change the flange scale");
+    const auto beforeDrag = firstEnd();
+    const auto origin = canvas->rect().center();
+    const auto destination = origin + QPoint(18, -14);
+    mouse(QEvent::MouseButtonPress, origin, Qt::MiddleButton, Qt::MiddleButton);
+    mouse(QEvent::MouseMove, destination, Qt::NoButton, Qt::MiddleButton);
+    mouse(QEvent::MouseButtonRelease, destination, Qt::MiddleButton, Qt::NoButton);
+    check((firstEnd() - beforeDrag - destination + origin).manhattanLength() <= 2,
+          "Middle-button drag did not pan");
+    checkStationary(flip, "Reversing the bend discarded the manual zoom or pan");
+
+    fit->click();
+    auto *remove = editor.findChild<QPushButton *>("sheetProfileRemoveFlange");
+    check(remove && remove->isEnabled(), "Cannot remove an extreme flange");
+    const auto retainedEnd = lastEnd();
+    const auto removedEnd = firstEnd();
+    const auto beforeRemove = editor.profile();
+    const auto orientation = (beforeRemove.bends.front().turnLeft ? .5 : -.5) * std::numbers::pi;
+    mouse(QEvent::MouseButtonPress, removedEnd, Qt::LeftButton, Qt::LeftButton);
+    mouse(QEvent::MouseButtonRelease, removedEnd, Qt::LeftButton, Qt::NoButton);
+    remove->click();
+    check(editor.profile().flangeMm == std::vector<double>{70.} && editor.profile().bends.empty() &&
+              std::abs(editor.orientationRadians() - orientation) < 1.e-9 &&
+              (lastEnd() - retainedEnd).manhattanLength() <= 2,
+          "Deleting the first extreme flange changed the retained flange placement");
+    undo->click();
+    check(editor.profile() == beforeRemove && (lastEnd() - retainedEnd).manhattanLength() <= 2,
+          "Undo did not restore the deleted flange in place");
+
+    auto *add = editor.findChild<QPushButton *>("sheetProfileAddFlange");
+    check(add && add->isEnabled(), "Cannot start numerical extension at the selected first end");
+    add->click();
+    auto *pendingLength = editor.findChild<QDoubleSpinBox *>("sheetProfilePendingLength");
+    check(pendingLength && pendingLength->isVisible(), "No numerical draft at the first end");
+    pendingLength->setValue(25.);
+    pressSketchKey(pendingLength, Qt::Key_Return);
+    check(editor.profile().flangeMm == std::vector<double>{25., 140., 70.},
+          "Numerical extension did not use the selected first end");
+}
+
+void checkDrawnProfile(ui::MainWindow &window, const std::shared_ptr<project::ProjectFiles> &files,
+                       const ProfileToolRouteProbe &routeProbe) {
+    auto &controller = window.importController();
+    const auto flatBuilder = std::make_shared<cad::FlatPatternBuilder>();
+    window.setSheetProfileBuilder(std::make_shared<cad::SheetProfileBuilder>());
+    window.setFlatPatternBuilder(flatBuilder);
+    auto *stepExport = window.findChild<QAction *>("exportStepModelAction");
+    auto *stepExportButton = window.findChild<QToolButton *>("exportStepModelButton");
+    auto *toolbar = window.findChild<QToolBar *>("workflowToolbar");
+    check(stepExport && stepExportButton && toolbar && toolbar->isAncestorOf(stepExportButton) &&
+              window.toolBarArea(toolbar) == Qt::TopToolBarArea &&
+              stepExportButton->defaultAction() == stepExport && !stepExport->isEnabled() &&
+              !stepExportButton->isVisible(),
+          "STEP export must share the top-bar action and be unavailable before building a model");
+    const auto exportSurfaces = stepExport->associatedObjects();
+    check(std::any_of(exportSurfaces.cbegin(), exportSurfaces.cend(),
+                      [](QObject *surface) {
+                          const auto *menu = qobject_cast<QMenu *>(surface);
+                          return menu && menu->title() == QStringLiteral("Файл");
+                      }),
+          "STEP export is missing from the File menu");
+    auto *entry = window.findChild<QPushButton *>("sheetProfileAction");
+    check(entry && entry->isVisible(), "The empty part stage has no profile entry point");
+    entry->click();
+    auto *dialog = window.findChild<QDialog *>("sheetProfileDialog");
+    check(dialog && dialog->isVisible(), "Cannot open the profile editor");
+    auto *canvas = dialog->findChild<QWidget *>("sheetProfileCanvas");
+    auto *thickness = dialog->findChild<QDoubleSpinBox *>("sheetProfileThickness");
+    auto *create = dialog->findChild<QPushButton *>("sheetProfileCreate");
+    auto *undo = dialog->findChild<QToolButton *>("sheetProfileUndo");
+    const auto *redo = dialog->findChild<QToolButton *>("sheetProfileRedo");
+    check(canvas && thickness && thickness->value() == 0. && create && !create->isEnabled() &&
+              !dialog->findChild<QToolButton *>("sheetProfileSketch") &&
+              !dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1"),
+          "A new sketch must start blank and request thickness without a drawing toggle");
+    check(undo && redo && !undo->icon().isNull() && !redo->icon().isNull() && !undo->isEnabled() &&
+              !redo->isEnabled(),
+          "A new sketch must show both history controls disabled");
+    const auto click = [canvas](double x, double y) {
+        clickSketch(canvas, x, y, Qt::ShiftModifier);
+    };
+    click(-60, 40);
+    click(20, 40);
+    check(!dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1"),
+          "Drawing canvas accepted a segment before thickness");
+    auto *name = dialog->findChild<QLineEdit *>("sheetProfileName");
+    name->setText(QStringLiteral("Пробный уголок"));
+    dialog->findChild<QComboBox *>("sheetProfileMaterial")->setCurrentIndex(1);
+    dialog->findChild<QLineEdit *>("sheetProfileK")->setText(QStringLiteral("0,5"));
+    auto *depth = dialog->findChild<QDoubleSpinBox *>("sheetProfileLength");
+    depth->setValue(300);
+    auto *thicknessText = thickness->findChild<QLineEdit *>();
+    check(thicknessText && thicknessText->text().isEmpty() &&
+              thicknessText->placeholderText() == QStringLiteral("Толщина"),
+          "Unset thickness must be an empty field with a placeholder");
+    dialog->activateWindow();
+    wait([&] { return dialog->isActiveWindow(); });
+    name->setFocus();
+    thickness->setFocus(Qt::MouseFocusReason);
+    thicknessText->deselect();
+    const auto type = [thicknessText](int key, const QString &text = {}) {
+        QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier, text);
+        QApplication::sendEvent(thicknessText, &press);
+    };
+    type(Qt::Key_1, QStringLiteral("1"));
+    type(Qt::Key_Comma, QStringLiteral(","));
+    type(Qt::Key_5, QStringLiteral("5"));
+    type(Qt::Key_Return);
+    check(thickness->value() == 1.5 && !controller.hasWork(),
+          "Thickness was not accepted after returning to the field without a selection");
+    thickness->setFocus(Qt::MouseFocusReason);
+    thicknessText->selectAll();
+    type(Qt::Key_Backspace);
+    name->setFocus();
+    check(thickness->value() == 0. && thicknessText->text().isEmpty(),
+          "Clearing thickness did not restore the blank state when leaving the field");
+    thickness->setFocus(Qt::MouseFocusReason);
+    type(Qt::Key_2, QStringLiteral("2"));
+    type(Qt::Key_Period, QStringLiteral("."));
+    type(Qt::Key_0, QStringLiteral("0"));
+    depth->setFocus();
+    check(thickness->value() == 2.,
+          "Thickness with a decimal point was not accepted when leaving the field");
+    QApplication::processEvents();
+    click(-60, 40);
+    click(20, 40);
+    click(20, -45);
+    auto *flange1 = dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1");
+    auto *flange2 = dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange2");
+    check(flange1 && flange2 && !dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange3"),
+          "Three clicks failed to sketch a free angle");
+    auto *angle = dialog->findChild<QDoubleSpinBox *>("sheetProfileAngle1");
+    check(angle && std::abs(angle->value() - 90.) < 1.e-6,
+          "A right-angle sketch did not preserve the snapped angle");
+    const auto editOnSketch = [&](double x, double y, const QString &value, int key) {
+        canvas->grab();
+        click(x, y);
+        auto *editor = canvas->findChild<QDoubleSpinBox *>("sheetProfileCanvasValue");
+        check(editor && editor->isVisible(), "No inline editor on the selected dimension");
+        editor->findChild<QLineEdit *>()->setText(value);
+        QKeyEvent finish(QEvent::KeyPress, key, Qt::NoModifier);
+        QApplication::sendEvent(editor, &finish);
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        check(!canvas->findChild<QDoubleSpinBox *>("sheetProfileCanvasValue") &&
+                  !controller.hasWork(),
+              "Inline dimension entry started a build or stayed open");
+    };
+    editOnSketch(-12, 8, QStringLiteral("100"), Qt::Key_Return);
+    check(std::abs(angle->value() - 100.) < 1.e-6, "Inline angle was not applied to the sketch");
+    angle->setValue(90);
+    const auto lengthLabelY = 56. + QFontMetrics(canvas->font()).height() / 2.;
+    const auto initialLength = flange1->value();
+    editOnSketch(-20, lengthLabelY, QStringLiteral("35"), Qt::Key_Escape);
+    check(flange1->value() == initialLength, "Esc did not leave the original flange length");
+    click(90, -45);
+    check(dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange3"),
+          "Esc from a dimension field also stopped drawing");
+    undo->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(!dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange3"),
+          "Undo did not remove the last drawn flange");
+    flange1 = dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1");
+    flange2 = dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange2");
+    check(flange1 && flange2, "Undo lost the existing profile dimensions");
+    editOnSketch(-20, lengthLabelY, QStringLiteral("40"), Qt::Key_Return);
+    check(std::abs(flange1->value() - 40.) < 1.e-6, "Inline outside dimension was not applied");
+    auto *dieChoice = dialog->findChild<QComboBox *>("sheetProfileDieChoice");
+    const auto *suggestion = dialog->findChild<QLabel *>("sheetProfileToolSuggestion");
+    auto *applyRadius = dialog->findChild<QPushButton *>("sheetProfileApplyEstimatedRadius");
+    auto *radius = dialog->findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
+    auto *bendRadius = dialog->findChild<QDoubleSpinBox *>("sheetProfileRadius1");
+    const auto radiusMatches = [&](double mm) {
+        return std::abs(radius->value() - mm) < 1.e-6 && std::abs(bendRadius->value() - mm) < 1.e-6;
+    };
+    check(dieChoice && radius && suggestion && suggestion->isVisible() &&
+              dieChoice->currentIndex() == 0 &&
+              dieChoice->currentText().contains(QRegularExpression(QStringLiteral("V\\s*16"))) &&
+              applyRadius && bendRadius && radiusMatches(2.56),
+          "The sketch did not apply the automatic V16 radius");
+    const auto v22 = QRegularExpression(QStringLiteral("V\\s*22\\b"));
+    int wider = 0;
+    for (int i = 1; i < dieChoice->count(); ++i) {
+        const auto text = dieChoice->itemText(i);
+        if (text.contains(QStringLiteral("2067-1")) && v22.match(text).hasMatch()) {
+            wider = i;
+            break;
+        }
+    }
+    check(wider > 0, "The sketch did not offer V22 from the multi-groove workshop die");
+    const auto automaticEstimate = suggestion->text();
+    dieChoice->setCurrentIndex(wider);
+    check(suggestion->isVisible() && suggestion->text() != automaticEstimate &&
+              radiusMatches(3.52) && !controller.hasWork(),
+          "The V22 estimate did not update the sketch immediately");
+    depth->setValue(320);
+    check(dieChoice->currentIndex() > 0 && v22.match(dieChoice->currentText()).hasMatch(),
+          "Changing the depth incorrectly lost a still eligible explicit groove");
+    radius->setValue(2.9);
+    dieChoice->setCurrentIndex(0);
+    check(radiusMatches(2.9) && applyRadius->isEnabled(),
+          "Switching the groove incorrectly overwrote the custom radius");
+    dieChoice->setCurrentIndex(wider);
+    applyRadius->click();
+    check(radiusMatches(3.52), "Returning to automatic radius did not apply the V22 estimate");
+    thickness->setValue(6);
+    check(dieChoice->currentIndex() == 0 && !v22.match(dieChoice->currentText()).hasMatch() &&
+              radiusMatches(8.),
+          "An ineligible groove was retained or the new automatic radius was not applied");
+    thickness->setValue(11);
+    check(!dieChoice->isEnabled() && radiusMatches(8.),
+          "Losing the estimate discarded the last usable radius");
+    thickness->setValue(2);
+    depth->setValue(300);
+    check(radiusMatches(2.56),
+          "Returning to automatic selection did not restore the recommended estimate");
+    radius->setValue(2);
+    dieChoice->setCurrentIndex(wider);
+    flange2->setValue(30);
+    depth->setFocus();
+    QKeyEvent confirmNumber(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(depth, &confirmNumber);
+    check(dialog->isVisible() && !controller.session().document(),
+          "Enter in a dimension opened or built the document");
+    check(create && create->isEnabled(), "Valid profile cannot be created");
+    create->click();
+    wait([&] { return !controller.hasWork(); });
+    if (const auto &error = controller.session().error())
+        throw std::runtime_error(error->detail);
+    auto document = controller.session().document();
+    const auto &session = controller.session();
+    const auto preferredDie = session.preferredDieGroove();
+    check(document && document->metadata().sheetProfile && session.modified() &&
+              session.hasPartInputs() && !session.manualThicknessMm() &&
+              document->metadata().bendAnalysis.bends.size() == 1 && preferredDie &&
+              std::abs(preferredDie->openingMm - 22.) < 1.e-6,
+          "The sketch did not publish a complete unsaved part");
+    check(stepExport->isEnabled(), "STEP export did not become available on the unsaved model");
+    wait([&] { return stepExportButton->isVisible(); });
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(!window.findChild<QDialog *>("partInputDialog"),
+          "The generated part requested input a second time");
+    check(controller.prepareFlatPattern(flatBuilder), "Drawn part cannot prepare its flat pattern");
+    wait([&] { return !controller.hasWork(); });
+    const auto firstFlat = controller.dxfFlatPattern();
+    check(firstFlat && firstFlat->info().bends.size() == 1 &&
+              std::abs(
+                  std::min(firstFlat->info().bounds.maximum.x, firstFlat->info().bounds.maximum.y) -
+                  66.712389) < 1.e-4,
+          "Drawn angle flat pattern differs from the outside dimensions");
+    check(controller.prepareDrawing(std::make_shared<cad::BendingDrawingBuilder>(), {}),
+          "Drawn part cannot prepare a drawing");
+    wait([&] { return !controller.hasWork(); });
+    const auto drawing = controller.drawing();
+    check(drawing && drawing->flatPattern && drawing->bends.size() == 1,
+          "Drawn part did not reach the existing drawing pipeline");
+    QTemporaryDir output;
+    check(output.isValid(), "Cannot create a folder for the drawn profile project");
+    check(ui::writeFlatDxf(output.filePath("angle.dxf"), firstFlat->info(), {}).isEmpty(),
+          "Drawn part did not reach the existing DXF writer");
+    const auto path = native(output.filePath("profile.bend"));
+    controller.saveProject(path, files);
+    wait([&] { return !controller.hasWork(); });
+    check(!session.modified() && session.projectPath() == path, "Drawn part could not be saved");
+    controller.closeDocument();
+    controller.open(path);
+    wait([&] { return !controller.hasWork(); });
+    document = session.document();
+    check(document && document->metadata().sheetProfile &&
+              document->metadata().sheetProfile->flangeMm == std::vector<double>{40., 30.} &&
+              session.preferredDieGroove() == preferredDie,
+          "Reopened project lost the editable outside dimensions or selected groove");
+
+    const auto stepPicker = [&] {
+        auto *picker = window.findChild<QFileDialog *>("stepModelFileDialog");
+        check(picker && picker->isVisible() && picker->parentWidget() == &window &&
+                  picker->windowModality() == Qt::WindowModal &&
+                  picker->defaultSuffix() == "step" &&
+                  picker->nameFilters().join(" ").contains("*.stp") &&
+                  !picker->testOption(QFileDialog::DontUseNativeDialog),
+              "STEP export did not open its native save dialog");
+        return picker;
+    };
+    check(stepExport->isEnabled(), "Reopening a drawn project did not restore STEP export");
+    wait([&] { return stepExportButton->isVisible(); });
+    stepExport->trigger();
+    auto *picker = stepPicker();
+    wait([&] {
+        return QFileInfo(picker->selectedFiles().value(0)).fileName() ==
+               QStringLiteral("Пробный уголок.step");
+    });
+    const auto selectStepPath = [](QFileDialog *dialog, const QString &destination) {
+        dialog->selectFile(destination);
+        wait([&] { return dialog->selectedFiles().value(0) == destination; });
+    };
+    const auto stepFolder = output.filePath(QStringLiteral("Экспорт STEP"));
+    check(QDir().mkpath(stepFolder), "Cannot create a STEP output folder");
+    const auto stepPath = QDir(stepFolder).filePath(QStringLiteral("Уголок.step"));
+    const auto exportRevision = session.revision();
+    selectStepPath(picker, stepPath);
+    QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
+    QFile exported(stepPath);
+    check(exported.open(QIODevice::ReadOnly) &&
+              exported.readAll().toStdString() == document->sourceStep() &&
+              session.document() == document && session.revision() == exportRevision &&
+              !session.modified() && session.projectPath() == path,
+          "STEP export changed the project or did not save its exact published geometry");
+    exported.close();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    stepExportButton->click();
+    picker = stepPicker();
+    wait([&] { return picker->directory() == QDir(stepFolder); });
+    picker->reject();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    window.findChild<QToolButton *>("processStage1")->click();
+    wait([&] { return !controller.hasWork(); });
+    const auto *recommendation = window.findChild<QLabel *>("toolRecommendation");
+    check(recommendation && v22.match(recommendation->text()).hasMatch(),
+          "The tool stage did not initially propose the selected V22");
+    const auto search = [&] {
+        auto *recommend = window.findChild<QPushButton *>("recommendTools");
+        check(recommend && recommend->isEnabled(), "Cannot start catalog search for a sketch");
+        recommend->click();
+        wait([&] { return !controller.hasWork(); });
+        auto *progress = window.findChild<QDialog *>("checkedToolProgress");
+        check(progress && progress->isVisible(), "The tool search did not start");
+        progress->reject();
+        return routeProbe.candidates();
+    };
+    const auto preferredCandidates = search();
+    check(preferredCandidates.size() > 2 && preferredCandidates.front().second &&
+              std::abs(preferredCandidates.front().first - 22.) < 1.e-6 &&
+              !preferredCandidates[2].second,
+          "The preserved V22 did not reach the first CAD candidate alongside alternatives");
+    check(controller.setPreferredDieGroove(core::PreferredDieGroove{preferredDie->dieId, 99.}),
+          "Cannot exercise an unavailable preferred groove");
+    const auto fallbackCandidates = search();
+    check(!fallbackCandidates.empty() &&
+              std::none_of(fallbackCandidates.begin(), fallbackCandidates.end(),
+                           [](auto candidate) { return candidate.second; }),
+          "A missing groove blocked or incorrectly took priority in catalog search");
+    controller.closeDocument();
+    controller.open(path);
+    wait([&] { return !controller.hasWork(); });
+    document = session.document();
+    check(document && session.bend(0) && !session.bend(0)->catalogTools,
+          "The project already has a tool assignment");
+    window.findChild<QToolButton *>("processStage2")->click();
+    wait([&] { return !controller.hasWork(); });
+    const auto chosen = session.bend(0)->catalogTools;
+    check(chosen && core::preferredDieGrooveIndex(chosen->die, *preferredDie) == chosen->groove,
+          "Entering simulation directly did not use the saved preferred groove");
+    window.findChild<QToolButton *>("processStage0")->click();
+
+    auto invalidProfile = *document->metadata().sheetProfile;
+    invalidProfile.flangeMm.front() = 1.;
+    const auto revision = session.revision();
+    const auto savedContour = controller.dxfFlatPattern();
+    check(savedContour &&
+              controller.prepareSheetProfile(std::make_shared<cad::SheetProfileBuilder>(),
+                                             document->metadata().sourcePath, invalidProfile,
+                                             {session.unfoldSettings(), true}),
+          "Could not exercise rejection of a too-short flange");
+    check(!stepExport->isEnabled() && !stepExportButton->isEnabled(),
+          "STEP export remained enabled while rebuilding the model");
+    wait([&] { return !controller.hasWork(); });
+    check(session.error() && session.document() == document && session.revision() == revision &&
+              controller.dxfFlatPattern() == savedContour,
+          "Rejected sketch changed the previous document or its DXF contour");
+    check(entry->isVisible() && entry->text().contains(QStringLiteral("Редактировать")),
+          "Reopened profile has no editor action");
+    entry->click();
+    auto *editor = window.findChild<QDialog *>("sheetProfileDialog");
+    check(editor && editor->isVisible(), "Cannot edit a reopened profile");
+    auto *reopenedDie = editor->findChild<QComboBox *>("sheetProfileDieChoice");
+    auto *reopenedRadius = editor->findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
+    check(reopenedDie && reopenedDie->currentIndex() > 0 &&
+              v22.match(reopenedDie->currentText()).hasMatch() && reopenedRadius &&
+              reopenedRadius->value() == 2.,
+          "Opening the editor lost the saved groove or overwrote the radius");
+    reopenedDie->setCurrentIndex(0);
+    check(reopenedRadius->value() == 2., "Changing the groove overwrote a saved radius");
+    editor->findChild<QPushButton *>("sheetProfileCreate")->click();
+    check(!controller.hasWork() && session.document() == document &&
+              !session.preferredDieGroove() && controller.dxfFlatPattern() == savedContour &&
+              session.bend(0)->catalogTools == chosen,
+          "Changing only the preference rebuilt the profile, flat pattern or assignment");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    entry->click();
+    editor = window.findChild<QDialog *>("sheetProfileDialog");
+    check(editor && editor->isVisible(), "Cannot reopen the editor after clearing the preference");
+    editor->findChild<QComboBox *>("sheetProfileDieChoice")->setCurrentIndex(wider);
+    editor->findChild<QDoubleSpinBox *>("sheetProfileLength")->setValue(500);
+    editor->findChild<QPushButton *>("sheetProfileCreate")->click();
+    wait([&] { return !controller.hasWork(); });
+    if (const auto &error = session.error())
+        throw std::runtime_error(error->detail);
+    check(session.document() != document && session.document()->metadata().sheetProfile &&
+              session.document()->metadata().sheetProfile->lengthMm == 500 &&
+              session.document()->metadata().sheetProfile->bends.front().insideRadiusMm == 2. &&
+              session.preferredDieGroove() == preferredDie && session.modified() &&
+              session.projectPath() == path && controller.dxfFlatPattern() != savedContour,
+          "Applying the profile changed its identity or kept an obsolete result");
+
+    stepExport->trigger();
+    const auto editedStepPath = output.filePath("edited.stp");
+    picker = stepPicker();
+    selectStepPath(picker, editedStepPath);
+    QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
+    QFile editedStep(editedStepPath);
+    check(editedStep.open(QIODevice::ReadOnly) &&
+              editedStep.readAll().toStdString() == session.document()->sourceStep() &&
+              session.document()->sourceStep() != document->sourceStep(),
+          "STEP export did not use the updated profile snapshot");
+    editedStep.close();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    stepExport->trigger();
+    const QPointer<QFileDialog> obsolete = stepPicker();
+    const auto staleStepPath = output.filePath("stale.step");
+    selectStepPath(obsolete, staleStepPath);
+    controller.open(native(stepPath));
+    wait([&] { return !controller.hasWork(); });
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    const auto imported = session.document();
+    check(imported && !imported->metadata().sheetProfile &&
+              imported->metadata().bendAnalysis.bends.size() == 1,
+          "The exported body did not reopen as an ordinary 2 mm STEP model with one bend");
+    const auto importedThickness = application::suggestThickness(imported->metadata().thickness);
+    const auto &importedBend = imported->metadata().bendAnalysis.bends.front();
+    const auto &originalBend = document->metadata().bendAnalysis.bends.front();
+    check(importedThickness && std::abs(*importedThickness - 2.) < 1.e-6 &&
+              std::abs(importedBend.lengthMm - originalBend.lengthMm) < 1.e-6 &&
+              std::abs(importedBend.angleRadians - originalBend.angleRadians) < 1.e-6 &&
+              std::abs(importedBend.innerRadiusMm - originalBend.innerRadiusMm) < 1.e-6 &&
+              std::abs(imported->metadata().volumeMm3 - document->metadata().volumeMm3) < 1.e-5,
+          "Importing the exported STEP changed the model dimensions");
+    check((!obsolete || !obsolete->isVisible()) && !QFile::exists(staleStepPath),
+          "Replacing a drawn model left a stale STEP save dialog or file");
+    check(!stepExport->isEnabled(), "STEP export remained enabled for an ordinary import");
+    wait([&] { return !stepExportButton->isVisible(); });
+    controller.closeDocument();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    window.setSheetProfileBuilder({});
+}
+
+void checkTwoEndedProfileSketch(ui::MainWindow &window,
+                                const std::shared_ptr<project::ProjectFiles> &files) {
+    window.setSheetProfileBuilder(std::make_shared<cad::SheetProfileBuilder>());
+    auto *entry = window.findChild<QPushButton *>("sheetProfileAction");
+    const auto openSketch = [&] {
+        entry->click();
+        auto *dialog = window.findChild<QDialog *>("sheetProfileDialog");
+        check(dialog && dialog->isVisible(), "Cannot open the profile sketch");
+        dialog->findChild<QDoubleSpinBox *>("sheetProfileThickness")->setValue(2.);
+        dialog->findChild<QComboBox *>("sheetProfileMaterial")->setCurrentIndex(1);
+        dialog->findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius")->setValue(2.);
+        QApplication::processEvents();
+        return dialog;
+    };
+    auto *dialog = openSketch();
+    check(!dialog->findChild<QToolButton *>("sheetProfileNumbers") &&
+              !dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1"),
+          "The empty sketch still has a separate numeric mode or starts with a flange");
+    auto *add = dialog->findChild<QPushButton *>("sheetProfileAddFlange");
+    check(add && add->isEnabled(), "Cannot start a sketch from the dimensions table");
+    add->click();
+    auto *pendingLength = dialog->findChild<QDoubleSpinBox *>("sheetProfilePendingLength");
+    check(pendingLength && pendingLength->isVisible() &&
+              !dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1"),
+          "Adding a flange from the table should open a draft row first");
+    pendingLength->findChild<QLineEdit *>()->setText(QStringLiteral("60,25"));
+    pressSketchKey(pendingLength, Qt::Key_Return);
+    const auto *first = dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1");
+    check(first && first->value() == 60.25 &&
+              !dialog->findChild<QDoubleSpinBox *>("sheetProfileAngle1"),
+          "Enter did not set the exact first flange length");
+    dialog->reject();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    dialog = openSketch();
+    auto *canvas = dialog->findChild<QWidget *>("sheetProfileCanvas");
+    auto *undo = dialog->findChild<QToolButton *>("sheetProfileUndo");
+    auto *redo = dialog->findChild<QToolButton *>("sheetProfileRedo");
+    check(canvas && undo && redo, "Cannot draw a profile or access undo and redo");
+    const auto click = [canvas](double x, double y, Qt::KeyboardModifiers modifiers = {}) {
+        clickSketch(canvas, x, y, modifiers);
+    };
+    const auto value = [&](const char *name) {
+        const auto *field = dialog->findChild<QDoubleSpinBox *>(name);
+        check(field, "The expected sketch dimension is missing");
+        return field->value();
+    };
+
+    click(-60., 30.);
+    pressSketchKey(canvas, Qt::Key_Escape);
+    check(dialog->isVisible() && !dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange1"),
+          "Esc from the first point closed the sketch or committed a flange");
+    click(-56., 30.);
+    click(50., 34.);
+    const double middleLength = value("sheetProfileFlange1");
+    pressSketchKey(canvas, Qt::Key_Escape);
+    check(dialog->isVisible(), "Esc closed the sketch instead of ending the extension");
+    click(-60., 30.);
+    check(!dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange2"),
+          "Picking the beginning of the chain added a flange");
+    click(-58., -55.);
+    check(value("sheetProfileFlange2") == middleLength && value("sheetProfileAngle1") == 90.,
+          "Soft horizontal or vertical alignment failed when extending from the beginning");
+    const double firstLength = value("sheetProfileFlange1");
+    const auto *profileEditor = qobject_cast<ui::SheetProfileDialog *>(dialog);
+    check(profileEditor, "Cannot read the sketch placement");
+    const double editedOrientation = profileEditor->orientationRadians();
+    undo->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(!dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange2") &&
+              std::abs(profileEditor->orientationRadians()) < 1.e-8 && redo->isEnabled(),
+          "Undo did not restore the original placement after prepending a flange");
+    redo->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(value("sheetProfileFlange1") == firstLength &&
+              profileEditor->orientationRadians() == editedOrientation && !redo->isEnabled(),
+          "Redo did not recover the prepended flange and its placement");
+
+    const auto beforeFinish = profileEditor->profile();
+    const QPointF blank(canvas->width() / 2. + 125., canvas->height() / 2. + 70.);
+    QMouseEvent moveBeforeFinish(QEvent::MouseMove, blank, canvas->mapToGlobal(blank.toPoint()),
+                                 Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(canvas, &moveBeforeFinish);
+    check(canvas->cursor().shape() == Qt::CrossCursor, "Cannot exercise the drawing cursor");
+    clickSketch(canvas, 125., 70., {}, Qt::RightButton);
+    check(dialog->isVisible() && profileEditor->profile() == beforeFinish &&
+              canvas->cursor().shape() == Qt::ArrowCursor,
+          "Right-click closed the sketch, changed existing flanges or kept the drawing cursor");
+    click(125., 70.);
+    check(profileEditor->profile() == beforeFinish,
+          "Clicking the empty canvas extended the sketch after right-click");
+    click(50., 30.);
+    check(!dialog->findChild<QWidget *>("sheetProfileNumericInput") &&
+              !dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange3"),
+          "Picking a free end added a flange or opened a form");
+    click(110., -25.);
+    auto *angle = dialog->findChild<QDoubleSpinBox *>("sheetProfileAngle2");
+    auto *number = dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange3");
+    check(angle && number, "The next click did not extend the selected end");
+    check(std::abs(angle->value() - 135.) < 1.e-6,
+          "Soft diagonal alignment did not snap to 45 degrees");
+    angle->setValue(142.37);
+    number->setValue(34.25);
+    check(value("sheetProfileFlange1") == firstLength &&
+              value("sheetProfileFlange2") == middleLength &&
+              value("sheetProfileFlange3") == 34.25 && value("sheetProfileAngle2") == 142.37,
+          "The opposite end did not accept exact dimensions or changed an existing flange");
+
+    const double scale = 110. / middleLength;
+    const double heading = 37.63 * std::numbers::pi / 180.;
+    click(50. + 34.25 * scale * std::cos(heading), 30. - 34.25 * scale * std::sin(heading) - 60.,
+          Qt::ShiftModifier);
+    check(std::abs(value("sheetProfileAngle3") - 127.63) < 1.e-6,
+          "Shift missed the absolute vertical after a flange with a fractional angle");
+    dialog->activateWindow();
+    wait([&] { return dialog->isActiveWindow(); });
+    const auto historyKey = [&](int key, Qt::KeyboardModifiers modifiers = Qt::ControlModifier) {
+        canvas->setFocus();
+        check(canvas->hasFocus(), "Cannot focus the active sketch for keyboard history");
+        pressSketchKey(canvas, key, modifiers);
+    };
+    const auto lastLength = value("sheetProfileFlange4");
+    historyKey(Qt::Key_Z);
+    check(!dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange4") &&
+              value("sheetProfileFlange3") == 34.25 && redo->isEnabled(),
+          "Undo did not remove exactly one accepted flange");
+    historyKey(Qt::Key_Y);
+    check(value("sheetProfileFlange4") == lastLength && !redo->isEnabled(),
+          "Ctrl+Y did not restore the accepted flange");
+    historyKey(Qt::Key_Z);
+    historyKey(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+    check(value("sheetProfileFlange4") == lastLength && !redo->isEnabled(),
+          "Ctrl+Shift+Z did not restore the accepted flange");
+    historyKey(Qt::Key_Z);
+    dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange3")->setValue(35.);
+    check(!redo->isEnabled(), "Editing after undo did not discard the old redo history");
+    undo->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(!dialog->findChild<QDoubleSpinBox *>("sheetProfileFlange4") &&
+              value("sheetProfileFlange3") == 34.25 && redo->isEnabled(),
+          "Undo did not restore the previous exact dimension");
+
+    auto *dimensions = dialog->findChild<QTableWidget *>("sheetProfileDimensions");
+    auto *direction = dialog->findChild<QToolButton *>("sheetProfileDirection1");
+    check(dimensions && dimensions->horizontalHeaderItem(2) &&
+              dimensions->horizontalHeaderItem(2)->text() == QStringLiteral("Направление") &&
+              direction && !direction->isCheckable() && !direction->icon().isNull() &&
+              !direction->accessibleName().isEmpty() && !direction->toolTip().isEmpty(),
+          "A profile bend needs a labelled direction button with a current-direction icon");
+    dimensions->setCurrentCell(1, 0);
+    const auto originalProfile = profileEditor->profile();
+    auto reversedProfile = originalProfile;
+    reversedProfile.bends.front().turnLeft = !reversedProfile.bends.front().turnLeft;
+    const auto originalIcon = direction->icon().cacheKey();
+    direction->click();
+    direction = dialog->findChild<QToolButton *>("sheetProfileDirection1");
+    check(direction && !direction->icon().isNull() &&
+              direction->icon().cacheKey() != originalIcon && dimensions->currentRow() == 0 &&
+              profileEditor->profile() == reversedProfile,
+          "One click must reverse only the selected bend and update its icon");
+    historyKey(Qt::Key_Z);
+    check(profileEditor->profile() == originalProfile, "Undo did not restore the bend direction");
+    historyKey(Qt::Key_Y);
+    check(profileEditor->profile() == reversedProfile, "Redo did not reapply the bend direction");
+    historyKey(Qt::Key_Z);
+
+    auto *create = dialog->findChild<QPushButton *>("sheetProfileCreate");
+    check(create && create->isEnabled(), "The sketch edited from both ends is invalid");
+    create->click();
+    auto &controller = window.importController();
+    wait([&] { return !controller.hasWork(); });
+    if (const auto &error = controller.session().error())
+        throw std::runtime_error(error->detail);
+    const auto document = controller.session().document();
+    check(document && document->metadata().sheetProfile &&
+              document->metadata().sheetProfile->flangeMm ==
+                  std::vector<double>{firstLength, middleLength, 34.25} &&
+              document->metadata().bendAnalysis.bends.size() == 2,
+          "CAD did not publish the exact profile extended from both ends");
+    const double orientation = controller.session().sheetProfileOrientationRadians();
+    check(std::abs(orientation + std::numbers::pi / 2.) < 1.e-8,
+          "The new first flange did not keep its original screen direction");
+
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    entry->click();
+    auto *policyEditor = window.findChild<ui::SheetProfileDialog *>("sheetProfileDialog");
+    check(policyEditor && policyEditor->isVisible(),
+          "Cannot edit the radius of the published profile");
+    auto *mode = policyEditor->findChild<QToolButton *>("sheetProfileRadiusMode1");
+    check(mode, "Cannot access the published profile's radius mode");
+    mode->click();
+    const auto recipe = policyEditor->profile();
+    check(recipe.radiusPolicy && !recipe.radiusPolicy->followsCommon.front() &&
+              recipe.bends == document->metadata().sheetProfile->bends,
+          "Switching to a fixed radius changed the accepted geometry");
+    const auto revision = controller.session().revision();
+    const auto editRevision = controller.session().editRevision();
+    policyEditor->findChild<QPushButton *>("sheetProfileCreate")->click();
+    check(!controller.hasWork() && controller.session().document() == document &&
+              controller.session().revision() == revision &&
+              controller.session().editRevision() == editRevision &&
+              controller.session().sheetProfileRadiusPolicy() == recipe.radiusPolicy,
+          "A radius mode change rebuilt the model or did not reach the document session");
+
+    QTemporaryDir output;
+    check(output.isValid(), "Cannot create a folder for the oriented sketch project");
+    const auto path = native(output.filePath("oriented-profile.bend"));
+    controller.saveProject(path, files);
+    wait([&] { return !controller.hasWork(); });
+    check(!controller.session().modified() && controller.session().projectPath() == path,
+          "Cannot save the oriented sketch project");
+    controller.closeDocument();
+    controller.open(path);
+    wait([&] { return !controller.hasWork(); });
+    const auto reopened = controller.session().document();
+    check(reopened && reopened->metadata().sheetProfile == recipe &&
+              controller.session().sheetProfileOrientationRadians() == orientation,
+          "Reopening the project changed the sketch or its radius settings");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    entry->click();
+    auto *reopenedEditor = window.findChild<ui::SheetProfileDialog *>("sheetProfileDialog");
+    check(reopenedEditor && reopenedEditor->orientationRadians() == orientation,
+          "The editor did not restore the direction of the reopened sketch");
+    auto *reopenedCanvas = reopenedEditor->findChild<QWidget *>("sheetProfileCanvas");
+    check(reopenedCanvas, "Cannot access the reopened sketch canvas");
+    clickSketch(reopenedCanvas, -120., -70.);
+    check(reopenedEditor->profile() == recipe,
+          "An empty canvas click extended a reopened profile before a free end was picked");
+    reopenedEditor->reject();
+    controller.closeDocument();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+}
+
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     try {
@@ -1237,8 +2403,27 @@ int main(int argc, char **argv) {
         QTemporaryDir preferencesDir;
         check(preferencesDir.isValid(), "No temporary settings directory");
         ui::setPreferencesFile(preferencesDir.filePath("settings.ini"));
+        checkSketchExtensionPreview();
+        checkSketchExtensionTransactions();
+        checkSketchDimensionTransactions();
+        checkSketchRadiusModes();
+        checkSketchRemovalKeepsAutomaticRadius();
+        checkSketchDirectionCamera();
         checkNominalDxfCircles(files);
         checkShortDxfMarks();
+        {
+            auto starter = project::readStarterToolCatalog();
+            check(std::holds_alternative<core::ToolCatalog>(starter), "Cannot read starter tools");
+            const auto routeProbe = std::make_shared<ProfileToolRouteProbe>();
+            ui::MainWindow profileWindow({"test", "test"}, files, files, routeProbe,
+                                         std::get<core::ToolCatalog>(std::move(starter)));
+            profileWindow.resize(1280, 850);
+            profileWindow.show();
+            checkDrawnProfile(profileWindow, files, *routeProbe);
+            checkTwoEndedProfileSketch(profileWindow, files);
+        }
+        if (app.arguments().contains(QStringLiteral("--profile-only")))
+            return 0;
         const auto setSteelK = [](double factor) {
             auto settings = ui::preferences();
             settings->setValue("materials/presets", QVariantList{QVariantMap{{"k", factor}}});

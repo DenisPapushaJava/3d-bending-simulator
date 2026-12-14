@@ -48,12 +48,15 @@ class Writer final : public application::ProjectWriter {
          std::optional<double> thickness, const std::vector<application::BendPreparation> &bends,
          std::stop_token stop, core::UnfoldSettings unfold,
          const std::optional<application::ProjectDrawingSettings> &drawing,
-         const application::ProjectDxf &dxf) const override {
+         const application::ProjectDxf &dxf, double sheetProfileOrientationRadians,
+         const std::optional<core::PreferredDieGroove> &preferredDieGroove,
+         const std::optional<core::SheetProfileRadiusPolicy> &sheetProfileRadiusPolicy) const override {
         while (hold && !stop.stop_requested())
             QThread::msleep(1);
         if (fail)
             return "Controlled save failure";
-        return files.save(path, document, thickness, bends, stop, unfold, drawing, dxf);
+        return files.save(path, document, thickness, bends, stop, unfold, drawing, dxf,
+                          sheetProfileOrientationRadians, preferredDieGroove, sheetProfileRadiusPolicy);
     }
 };
 int main(int argc, char **argv) {

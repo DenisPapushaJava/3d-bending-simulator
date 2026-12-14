@@ -20,7 +20,8 @@ inline void closeExportFileDialogs(QWidget *owner, const QString &name) {
 
 inline void chooseExportFile(QWidget *owner, const QString &name, const QString &title,
                              const QString &suggestedPath, const QString &filter,
-                             const QString &suffix, std::function<void(const QString &)> save) {
+                             const QString &suffix, std::function<void(const QString &)> save,
+                             bool keepExplicitSuffix = false) {
     const auto dialogs = owner->findChildren<QDialog *>(name, Qt::FindDirectChildrenOnly);
     for (auto *dialog : dialogs) {
         if (dialog->isVisible()) {
@@ -45,12 +46,13 @@ inline void chooseExportFile(QWidget *owner, const QString &name, const QString 
     picker->selectFile(suggested.fileName());
     QObject::connect(
         picker, &QFileDialog::fileSelected, owner,
-        [owner, name, suffix, save = std::move(save)](const QString &path) {
+        [owner, name, suffix, save = std::move(save), keepExplicitSuffix](const QString &path) {
             if (path.isEmpty())
                 return;
             const auto extension = QLatin1Char('.') + suffix;
-            const auto destination =
-                path.endsWith(extension, Qt::CaseInsensitive) ? path : path + extension;
+            const bool hasSuffix = path.endsWith(extension, Qt::CaseInsensitive) ||
+                                   (keepExplicitSuffix && !QFileInfo(path).suffix().isEmpty());
+            const auto destination = hasSuffix ? path : path + extension;
             // The file picker confirms the selected path. Only an appended
             // extension can change the destination after that confirmation.
             if (destination == path || !QFileInfo::exists(destination)) {

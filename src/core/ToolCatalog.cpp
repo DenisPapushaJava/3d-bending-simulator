@@ -102,6 +102,24 @@ std::optional<DieGroove> dieGroove(const ToolPreset &t, std::size_t g) {
         return {};
     return t.grooveSettings.empty() ? DieGroove{t.angleRadians, 0} : t.grooveSettings[g];
 }
+bool validPreferredDieGroove(const PreferredDieGroove &preference) {
+    return text(preference.dieId, 128) && size(preference.openingMm, 1, 1000);
+}
+std::optional<std::size_t> preferredDieGrooveIndex(const ToolPreset &die,
+                                                   const PreferredDieGroove &preference) {
+    if (die.id != preference.dieId || die.kind != ToolKind::Die || die.teaching ||
+        !die.parametersConfirmed || !validPreferredDieGroove(preference) || !validToolPreset(die))
+        return {};
+    std::optional<std::size_t> match;
+    for (std::size_t i = 0; i < die.openingsMm.size(); ++i) {
+        if (std::abs(die.openingsMm[i] - preference.openingMm) > 1e-5)
+            continue;
+        if (match)
+            return {};
+        match = i;
+    }
+    return match;
+}
 ToolDrawing rotateToolDrawing(const ToolDrawing &drawing, double radians) {
     auto result = drawing;
     const double c = std::cos(radians), s = std::sin(radians);

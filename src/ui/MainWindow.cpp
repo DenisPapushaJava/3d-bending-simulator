@@ -8,6 +8,8 @@
 #include "MeasurementText.h"
 #include "PartInputDialog.h"
 #include "ProcessNavigationBar.h"
+#include "SheetProfileDialog.h"
+#include "StepModelExport.h"
 #include "StrokeSegmentsDialog.h"
 #include "ToolSearchDialog.h"
 #include "ToolSelectionWidget.h"
@@ -32,6 +34,7 @@
 #include <QDockWidget>
 #include <QDoubleSpinBox>
 #include <QDropEvent>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -86,6 +89,11 @@ namespace bending::ui {
 namespace {
 using namespace application;
 constexpr int strokeEditorRole = Qt::UserRole + 1;
+const auto stepModelFileDialogName = QStringLiteral("stepModelFileDialog");
+
+bool canExportStepModel(const DocumentPtr &document) {
+    return document && document->metadata().sheetProfile && !document->sourceStep().empty();
+}
 
 class BendListDelegate final : public QStyledItemDelegate {
   public:
@@ -307,6 +315,10 @@ QString displayPath(const std::filesystem::path &path) {
     return text(path.native());
 #endif
 }
+QString partDisplayName(const DocumentMetadata &metadata) {
+    return displayPath(metadata.sheetProfile ? metadata.sourcePath.stem()
+                                             : metadata.sourcePath.filename());
+}
 std::filesystem::path nativePath(const QString &path) {
 #ifdef _WIN32
     return std::filesystem::path(path.toStdWString());
@@ -485,8 +497,10 @@ class MainWindow::Impl {
             project->clear();
             if (document) {
                 const auto &metadata = document->metadata();
-                project->addItem(displayPath(metadata.sourcePath.filename()));
-                project->setToolTip(displayPath(metadata.sourcePath).toHtmlEscaped());
+                project->addItem(partDisplayName(metadata));
+                project->setToolTip(metadata.sheetProfile
+                                        ? QStringLiteral("Нарисованный профиль")
+                                        : displayPath(metadata.sourcePath).toHtmlEscaped());
                 project->addItem(
                     QStringLiteral("Одно объёмное тело · %1 граней").arg(metadata.faceCount));
 
@@ -497,10 +511,11 @@ class MainWindow::Impl {
                 const auto &bounds = metadata.bounds;
                 properties->setText(
                     QStringLiteral(
-                        "Файл: %1\n\nГабариты: %2 × %3 × %4 мм\nОбъём: %5 мм³\nГраней: "
-                        "%6\n\nЕдиницы файла: %7\nВ программе: мм\nДопуск BRep (макс.): %8 "
-                        "мм\n\nИсходная CAD-геометрия.")
-                        .arg(displayPath(metadata.sourcePath.filename()),
+                        "%1\n\nГабариты: %2 × %3 × %4 мм\nОбъём: %5 мм³\nГраней: "
+                        "%6\n\nЕдиницы источника: %7\nВ программе: мм\nДопуск BRep (макс.): %8 мм")
+                        .arg((metadata.sheetProfile ? QStringLiteral("Профиль: %1")
+                                                    : QStringLiteral("Файл: %1"))
+                                 .arg(partDisplayName(metadata)),
                              number(bounds.maximum.x - bounds.minimum.x),
                              number(bounds.maximum.y - bounds.minimum.y),
                              number(bounds.maximum.z - bounds.minimum.z),
@@ -508,20 +523,20 @@ class MainWindow::Impl {
                         .arg(metadata.faceCount)
                         .arg(units.join(QStringLiteral(", ")),
                              compactValue(metadata.maximumToleranceMm)));
-                window->setWindowTitle(displayPath(metadata.sourcePath.filename()) +
-                                       QStringLiteral(" — ") + title);
+                window->setWindowTitle(partDisplayName(metadata) + QStringLiteral(" — ") + title);
             } else {
                 project->addItem(QStringLiteral("Деталь не загружена"));
                 project->setToolTip({});
                 properties->setText(
-                    QStringLiteral("Перетащите STEP/STP или проект .bend в окно, либо выберите "
-                                   "Файл → Открыть…\n\nПоддерживается одно "
+                    QStringLiteral("Откройте STEP или проект .bend либо нарисуйте профиль.\n\n"
+                                   "Поддерживается одно "
                                    "корректное объёмное тело.\nЕдиницы будут приведены к мм."));
                 window->setWindowTitle(title);
             }
         }
         const bool newGeometry = shownBendRevision != session.revision();
         if (newGeometry) {
+            closeExportFileDialogs(window, stepModelFileDialogName);
             wantFlat = false;
             displayedFlat.reset();
             shownBendRevision = session.revision();
@@ -545,18 +560,28 @@ class MainWindow::Impl {
         }
         promptPartInputs(newGeometry);
         const bool editable = document && !controller->hasWork();
-        thicknessInput->setEnabled(editable);
-        applyThickness->setEnabled(editable && thicknessInput->value() > 0.0);
-        automaticThickness->setEnabled(editable && session.manualThicknessMm().has_value());
+        const bool drawnPart = document && document->metadata().sheetProfile.has_value();
+        thicknessInput->setEnabled(editable && !drawnPart);
+        applyThickness->setVisible(!drawnPart);
+        applyThickness->setEnabled(editable && !drawnPart && thicknessInput->value() > 0.0);
+        automaticThickness->setVisible(!drawnPart);
+        automaticThickness->setEnabled(editable && !drawnPart &&
+                                       session.manualThicknessMm().has_value());
         pairs->setEnabled(editable && pairs->count() > 0);
         showPair->setEnabled(editable && viewer->isReady() && pairs->count() > 0);
         showCutouts->setEnabled(editable && viewer->isReady());
         saveAction->setEnabled(editable && writer != nullptr);
         saveAsAction->setEnabled(editable && writer != nullptr);
+        const bool stepExportAvailable = canExportStepModel(document);
+        exportStepModelAction->setEnabled(editable && stepExportAvailable);
+        exportStepModelToolbarAction->setVisible(stepExportAvailable);
         if (document) {
             const auto &analysis = document->metadata().thickness;
             QString description;
-            if (session.manualThicknessMm()) {
+            if (drawnPart) {
+                description = QStringLiteral("Толщина: %1 мм · из эскиза")
+                                  .arg(number(document->metadata().sheetProfile->thicknessMm));
+            } else if (session.manualThicknessMm()) {
                 description = QStringLiteral("Толщина: %1 мм · задана вручную")
                                   .arg(number(*session.manualThicknessMm()));
             } else if (analysis.status == ThicknessStatus::Detected && analysis.thicknessMm) {
@@ -579,7 +604,7 @@ class MainWindow::Impl {
             }
             thickness->setText(description);
             const auto name = session.projectPath().empty()
-                                  ? displayPath(document->metadata().sourcePath.filename())
+                                  ? partDisplayName(document->metadata())
                                   : displayPath(session.projectPath().filename());
             window->setWindowTitle((session.modified() ? QStringLiteral("* ") : QString{}) + name +
                                    QStringLiteral(" — ") + title);
@@ -625,9 +650,11 @@ class MainWindow::Impl {
         } else if (controller->isSaving()) {
             window->statusBar()->showMessage(QStringLiteral("Сохранение проекта…"));
         } else if (session.activeRequest()) {
-            window->statusBar()->showMessage(QStringLiteral("%1 · %2").arg(
-                phaseName(session.phase()),
-                displayPath(session.activeRequest()->source.filename())));
+            window->statusBar()->showMessage(
+                profileBuilding ? QStringLiteral("Строим 3D-модель профиля…")
+                                : QStringLiteral("%1 · %2").arg(
+                                      phaseName(session.phase()),
+                                      displayPath(session.activeRequest()->source.filename())));
         } else if (session.error()) {
             window->statusBar()->showMessage(errorText(session.error()->code));
         } else if (controller->hasWork()) {
@@ -640,8 +667,8 @@ class MainWindow::Impl {
             window->statusBar()->showMessage(QStringLiteral("Просмотр операции"));
         } else {
             window->statusBar()->showMessage(
-                document ? QStringLiteral("Деталь загружена")
-                         : QStringLiteral("Откройте STEP для начала работы · Ctrl+O"));
+                document ? QStringLiteral("Деталь готова")
+                         : QStringLiteral("Откройте деталь или нарисуйте профиль"));
         }
         const bool hasFailure = session.error().has_value() || !controller->saveError().isEmpty();
         error->setVisible(hasFailure);
@@ -793,6 +820,8 @@ class MainWindow::Impl {
             request.maximumTimeMs = 120000;
         }
         const bool perBend = withTools && (!checkedTooling || !toolContextId.empty());
+        if (!checkedTooling && withTools && toolContextId.empty() && session.preferredDieGroove())
+            suggestInitialTools();
         if (!checkedTooling && withTools && !commitStageTools()) {
             propertyTabs->setCurrentIndex(3);
             return;
@@ -943,9 +972,19 @@ class MainWindow::Impl {
             const auto selected = toolSelection->assignment();
             if (selected && toolSelection->parameters())
                 variants.push_back({*selected, target, members});
-        } else
-            for (auto &a : toolSelection->checkedCandidates())
-                variants.push_back({std::move(a), target, members});
+        } else {
+            const auto preferred = perBend ? std::nullopt : session.preferredDieGroove();
+            auto candidates = toolSelection->checkedCandidates(preferred);
+            // The candidate list puts both orientations of the best preferred pair first.
+            const bool startsWithPreferred =
+                preferred && !candidates.empty() &&
+                core::preferredDieGrooveIndex(candidates.front().die, *preferred) ==
+                    candidates.front().groove;
+            for (auto &assignment : candidates) {
+                const bool preferredFirst = startsWithPreferred && variants.size() < 2;
+                variants.push_back({std::move(assignment), target, members, preferredFirst});
+            }
+        }
         checkedSectionsOnly = sectionsOnly;
         if (variants.empty()) {
             toolSelection->setCheckedSearchState(
@@ -954,19 +993,21 @@ class MainWindow::Impl {
         }
         prepareRoute(true, true, true, std::move(variants));
     }
-    void suggestInitialTools() {
+    void suggestInitialTools(bool preferenceChanged = false) {
         const auto &session = controller->session();
         if (!session.document() || controller->hasWork() ||
-            initialToolSuggestion == session.revision())
+            (!preferenceChanged && initialToolSuggestion == session.revision()))
             return;
         initialToolSuggestion = session.revision();
         const auto order = session.orderedBends();
-        if (toolDraftChanged || std::any_of(order.begin(), order.end(), [&](auto index) {
-                return session.bend(index)->tools.has_value();
-            }))
+        if ((toolDraftChanged && (!preferenceChanged || !toolDraftSuggested)) ||
+            std::any_of(order.begin(), order.end(),
+                        [&](auto index) { return session.bend(index)->tools.has_value(); }))
             return;
         refresh();
-        toolSelection->suggestForNewPart();
+        toolSelection->suggestForNewPart(toolContextId.empty() ? session.preferredDieGroove()
+                                                               : std::nullopt);
+        toolDraftSuggested = true;
     }
 
     void checkTools() {
@@ -1112,6 +1153,8 @@ class MainWindow::Impl {
             refreshPreview();
             return;
         }
+        if (toolContextId.empty() && controller->session().preferredDieGroove())
+            suggestInitialTools();
         const bool committed = commitStageTools();
         if (committed && applySelection) {
             if (const auto previous = scenePreview(); previous && !previous->toolSetup()) {
@@ -1184,6 +1227,101 @@ class MainWindow::Impl {
             });
         dialog->show();
     }
+    void showSheetProfile(bool editExisting) {
+        if (profileDialog) {
+            if (profileDialog->isVisible()) {
+                profileDialog->raise();
+                profileDialog->activateWindow();
+            }
+            return;
+        }
+        const auto &session = controller->session();
+        const auto &document = session.document();
+        if (!profileBuilder || controller->hasWork() || session.activeRequest() ||
+            (editExisting && (!document || !document->metadata().sheetProfile)))
+            return;
+        const auto source =
+            editExisting ? document->metadata().sourcePath : std::filesystem::path{};
+        auto editableProfile = editExisting ? document->metadata().sheetProfile : std::nullopt;
+        if (editableProfile)
+            editableProfile->radiusPolicy = session.sheetProfileRadiusPolicy();
+        auto *dialog = new SheetProfileDialog(
+            std::move(editableProfile),
+            editExisting ? session.unfoldSettings() : core::UnfoldSettings{},
+            editExisting ? displayPath(source.stem()) : QStringLiteral("Профиль"), window,
+            editExisting ? session.sheetProfileOrientationRadians() : 0.,
+            editExisting ? session.preferredDieGroove() : std::nullopt);
+        dialog->setToolCatalog(toolSelection->workshopCatalog());
+        dialog->setAttribute(Qt::WA_DeleteOnClose, false);
+        profileDialog = dialog;
+        const auto revision = session.revision();
+        QObject::connect(
+            dialog, &QDialog::finished, window,
+            [this, dialog, editExisting, revision, source](int result) {
+                if (result != QDialog::Accepted || controller->session().revision() != revision) {
+                    dialog->deleteLater();
+                    return;
+                }
+                const auto name = dialog->profileName().trimmed();
+                if (!editExisting && !canDiscard()) {
+                    dialog->open();
+                    return;
+                }
+                if (controller->hasWork()) {
+                    dialog->setBuildError(QStringLiteral("Дождитесь завершения операции."));
+                    dialog->open();
+                    return;
+                }
+                const auto filename = nativePath(name + QStringLiteral(".step"));
+                auto profile = dialog->profile();
+                const auto settings = dialog->unfoldSettings();
+                const auto orientation = dialog->orientationRadians();
+                auto preferred = dialog->preferredDieGroove();
+                const auto &current = controller->session().document();
+                const auto *existing = editExisting ? &*current->metadata().sheetProfile : nullptr;
+                if (existing && filename == source.filename() &&
+                    existing->thicknessMm == profile.thicknessMm &&
+                    existing->lengthMm == profile.lengthMm &&
+                    existing->flangeMm == profile.flangeMm && existing->bends == profile.bends) {
+                    if (profile.radiusPolicy)
+                        controller->setSheetProfileRadiusPolicy(std::move(*profile.radiusPolicy));
+                    controller->setSheetProfileOrientationRadians(orientation);
+                    if (settings != controller->session().unfoldSettings())
+                        controller->setUnfoldSettings(settings);
+                    if (controller->setPreferredDieGroove(std::move(preferred)) &&
+                        toolContextId.empty())
+                        suggestInitialTools(true);
+                    dialog->deleteLater();
+                    return;
+                }
+                stopPlayback();
+                profileBuilding = true;
+                const auto logicalPath = editExisting ? source.parent_path() / filename : filename;
+                if (!controller->prepareSheetProfile(
+                        profileBuilder, logicalPath, std::move(profile),
+                        {settings, editExisting, orientation, std::move(preferred)})) {
+                    profileBuilding = false;
+                    dialog->setBuildError(QStringLiteral("Дождитесь завершения операции."));
+                    dialog->open();
+                }
+            });
+        QObject::connect(controller, &ImportController::stateChanged, dialog,
+                         [this, dialog, revision] {
+                             if (!profileBuilding || controller->hasWork() ||
+                                 controller->session().activeRequest())
+                                 return;
+                             profileBuilding = false;
+                             if (controller->session().revision() != revision) {
+                                 dialog->deleteLater();
+                                 return;
+                             }
+                             const auto &failure = controller->session().error();
+                             dialog->setBuildError(failure ? errorText(failure->code) : QString{});
+                             dialog->setToolTip(failure ? text(failure->detail) : QString{});
+                             dialog->open();
+                         });
+        dialog->open();
+    }
     void promptPartInputs(bool newGeometry) {
         // A new request invalidates queued prompts, including a request later cancelled/failed.
         if (controller->session().activeRequest())
@@ -1193,7 +1331,8 @@ class MainWindow::Impl {
         const auto &session = controller->session();
         if (isPlanarCutCandidate(session.document()->metadata().bendAnalysis))
             return;
-        if (!session.projectPath().empty() && session.hasPartInputs())
+        if ((!session.projectPath().empty() || session.document()->metadata().sheetProfile) &&
+            session.hasPartInputs())
             return;
         const auto serial = ++inputPromptSerial;
         const auto revision = session.revision();
@@ -1395,7 +1534,7 @@ class MainWindow::Impl {
         const auto tools = toolSelection->parameters();
         const bool chosen =
             tools && (toolSelection->usesCatalog() || toolDraftChanged || (entry && entry->tools));
-        partName->setText(document ? displayPath(document->metadata().sourcePath.filename())
+        partName->setText(document ? partDisplayName(document->metadata())
                                    : QStringLiteral("Перетащите STEP/STP или .bend в окно"));
         partToolSummary->setText(
             chosen ? QStringLiteral("Инструмент: %1").arg(toolSelection->summary()) : QString{});
@@ -1416,6 +1555,13 @@ class MainWindow::Impl {
         partPrimary->setEnabled(!controller->hasWork());
         partPrimary->setText(document ? QStringLiteral("К инструменту →")
                                       : QStringLiteral("Открыть деталь…"));
+        const bool drawnPart = document && document->metadata().sheetProfile.has_value();
+        const bool canDraw = profileBuilder && !controller->hasWork();
+        profileAction->setEnabled(canDraw);
+        profileButton->setVisible(profileBuilder && (!document || drawnPart));
+        profileButton->setEnabled(canDraw);
+        profileButton->setText(drawnPart ? QStringLiteral("Редактировать профиль…")
+                                         : QStringLiteral("Нарисовать профиль…"));
         const auto bendCount = document ? document->metadata().bendAnalysis.bends.size() : 0;
         processNavigation->setStageStatus(0, partStageStatus(session, bendRows.size()));
         if (document && bendCount > 1 && !toolContextId.empty()) {
@@ -3614,15 +3760,38 @@ class MainWindow::Impl {
         if (!controller->session().modified()) {
             return true;
         }
+        const auto &document = controller->session().document();
+        const bool canSaveProfile =
+            document && document->metadata().sheetProfile && writer && !controller->hasWork();
+        auto buttons = QMessageBox::Discard | QMessageBox::Cancel;
+        if (canSaveProfile)
+            buttons |= QMessageBox::Save;
         QMessageBox dialog(
             QMessageBox::Warning, QStringLiteral("Несохранённые изменения"),
-            QStringLiteral("В проекте есть несохранённые параметры. Продолжить без сохранения?"),
-            QMessageBox::Discard | QMessageBox::Cancel, window);
+            canSaveProfile
+                ? QStringLiteral("Сохранить текущий профиль?")
+                : QStringLiteral(
+                      "В проекте есть несохранённые параметры. Продолжить без сохранения?"),
+            buttons, window);
+        if (canSaveProfile)
+            dialog.button(QMessageBox::Save)->setText(QStringLiteral("Сохранить"));
         dialog.button(QMessageBox::Discard)->setText(QStringLiteral("Не сохранять"));
         dialog.button(QMessageBox::Cancel)->setText(QStringLiteral("Отмена"));
         dialog.setDefaultButton(QMessageBox::Cancel);
         dialog.setEscapeButton(QMessageBox::Cancel);
-        return dialog.exec() == QMessageBox::Discard;
+        const auto choice = dialog.exec();
+        if (choice != QMessageBox::Save)
+            return choice == QMessageBox::Discard;
+        save(false);
+        if (controller->isSaving()) {
+            QEventLoop saving;
+            QObject::connect(controller, &ImportController::stateChanged, &saving, [this, &saving] {
+                if (!controller->isSaving())
+                    saving.quit();
+            });
+            saving.exec(QEventLoop::ExcludeUserInputEvents);
+        }
+        return !controller->session().modified();
     }
     void advanceUpdate() {
         if (!updatePending || !updateInstaller)
@@ -3668,7 +3837,8 @@ class MainWindow::Impl {
             updateDiscard = true;
         }
         QString reopen = displayPath(controller->session().projectPath());
-        if (reopen.isEmpty() && controller->session().document())
+        if (reopen.isEmpty() && controller->session().document() &&
+            !controller->session().document()->metadata().sheetProfile)
             reopen = displayPath(controller->session().document()->metadata().sourcePath);
         auto settings = preferences();
         settings->sync();
@@ -3710,7 +3880,10 @@ class MainWindow::Impl {
             dialog.setDefaultSuffix(QStringLiteral("bend"));
             if (!suggestedPath.empty()) {
                 const QFileInfo suggested(displayPath(suggestedPath));
-                dialog.setDirectory(suggested.absolutePath());
+                dialog.setDirectory(session.projectPath().empty() && session.document() &&
+                                            session.document()->metadata().sheetProfile
+                                        ? QDir::homePath()
+                                        : suggested.absolutePath());
                 dialog.selectFile(suggested.fileName());
             }
             if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) {
@@ -3724,6 +3897,41 @@ class MainWindow::Impl {
             }
         }
         controller->saveProject(nativePath(path), writer);
+    }
+    void exportStepModel() {
+        const auto &session = controller->session();
+        const auto document = session.document();
+        if (!canExportStepModel(document) || controller->hasWork())
+            return;
+        const auto revision = session.revision();
+        const auto suggested = suggestedStepModelPath(displayPath(document->metadata().sourcePath),
+                                                      displayPath(session.projectPath()));
+        chooseExportFile(
+            window, stepModelFileDialogName, QStringLiteral("Экспорт модели в STEP"), suggested,
+            QStringLiteral("Модель STEP (*.step *.stp)"), QStringLiteral("step"),
+            [this, document, revision](const QString &path) {
+                const auto &current = controller->session();
+                if (current.revision() != revision || current.document() != document) {
+                    window->statusBar()->showMessage(
+                        QStringLiteral("Модель изменилась. Повторите экспорт STEP."), 6000);
+                    return;
+                }
+                if (controller->hasWork()) {
+                    window->statusBar()->showMessage(
+                        QStringLiteral("Дождитесь завершения операции и повторите экспорт STEP."),
+                        6000);
+                    return;
+                }
+                if (const auto error = writeStepModel(path, *document); !error.isEmpty()) {
+                    QMessageBox::warning(window, QStringLiteral("Ошибка экспорта STEP"), error);
+                    return;
+                }
+                rememberStepModelDirectory(path);
+                window->statusBar()->showMessage(QStringLiteral("Модель STEP сохранена в %1")
+                                                     .arg(QDir::toNativeSeparators(path)),
+                                                 6000);
+            },
+            /*keepExplicitSuffix=*/true);
     }
     MainWindow *window;
     RoutePanel *routePanel = nullptr;
@@ -3789,12 +3997,15 @@ class MainWindow::Impl {
     std::shared_ptr<const SingleBendPreviewBuilder> previewBuilder;
     std::shared_ptr<const BendingDrawingBuilder> drawingBuilder;
     std::shared_ptr<const application::FlatPatternBuilder> flatBuilder;
+    std::shared_ptr<const application::SheetProfileBuilder> profileBuilder;
     std::optional<std::pair<std::uint64_t, FlatPatternRequest>> scheduledFlatPrefetch;
     application::FlatPatternPtr displayedFlat;
     bool wantFlat = false;
     QLabel *partInputs = nullptr;
     QPushButton *editInputs = nullptr;
     QPointer<PartInputDialog> partInputDialog;
+    QPointer<SheetProfileDialog> profileDialog;
+    bool profileBuilding = false;
     bool automaticInputPrompt = true;
     std::uint64_t inputPromptSerial = 0;
     QAction *flatAction = nullptr;
@@ -3830,6 +4041,8 @@ class MainWindow::Impl {
     QPushButton *checkBend = nullptr;
     ProcessNavigationBar *processNavigation = nullptr;
     QPushButton *partPrimary = nullptr;
+    QPushButton *profileButton = nullptr;
+    QAction *profileAction = nullptr;
     QCheckBox *sheetSides = nullptr;
     QPushButton *changePartTools = nullptr;
     QPushButton *editBend = nullptr;
@@ -3840,6 +4053,7 @@ class MainWindow::Impl {
     QPushButton *resolveCheck = nullptr;
     QString checkBlocker;
     bool toolDraftChanged = false;
+    bool toolDraftSuggested = false;
     bool toolDraftPunchSelected = false, toolDraftDieSelected = false;
     bool singleBendSupported = false;
     bool matchingBendThickness = true;
@@ -3903,6 +4117,8 @@ class MainWindow::Impl {
     QPushButton *showPair = nullptr;
     QAction *saveAction = nullptr;
     QAction *saveAsAction = nullptr;
+    QAction *exportStepModelAction = nullptr;
+    QAction *exportStepModelToolbarAction = nullptr;
     std::shared_ptr<const ProjectWriter> writer;
     bool showingFailure = false;
     QLabel *error = nullptr;
@@ -3972,7 +4188,11 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     open->setShortcut(QKeySequence::Open);
     connect(open, &QAction::triggered, this, [this] {
         QString folder;
-        if (const auto &document = impl_->controller->session().document()) {
+        const auto &session = impl_->controller->session();
+        if (!session.projectPath().empty()) {
+            folder = displayPath(session.projectPath().parent_path());
+        } else if (const auto &document = session.document();
+                   document && !document->metadata().sheetProfile) {
             folder = displayPath(document->metadata().sourcePath.parent_path());
         } else {
             const auto installed =
@@ -3991,6 +4211,10 @@ MainWindow::MainWindow(RuntimeInfo runtime,
             openStep(path);
         }
     });
+    impl_->profileAction = fileMenu->addAction(QStringLiteral("Новый профиль…"));
+    impl_->profileAction->setObjectName(QStringLiteral("newSheetProfileAction"));
+    connect(impl_->profileAction, &QAction::triggered, this,
+            [this] { impl_->showSheetProfile(false); });
     impl_->saveAction = fileMenu->addAction(QStringLiteral("Сохранить проект"));
     impl_->saveAction->setObjectName(QStringLiteral("saveProjectAction"));
     impl_->saveAction->setShortcut(QKeySequence::Save);
@@ -4079,6 +4303,13 @@ MainWindow::MainWindow(RuntimeInfo runtime,
         });
         dialog->show();
     });
+    impl_->exportStepModelAction = fileMenu->addAction(QStringLiteral("Экспорт модели в STEP…"));
+    impl_->exportStepModelAction->setObjectName(QStringLiteral("exportStepModelAction"));
+    impl_->exportStepModelAction->setIconText(QStringLiteral("Экспорт STEP"));
+    impl_->exportStepModelAction->setToolTip(QStringLiteral("Экспорт согнутой 3D-модели в STEP"));
+    impl_->exportStepModelAction->setEnabled(false);
+    connect(impl_->exportStepModelAction, &QAction::triggered, this,
+            [this] { impl_->exportStepModel(); });
     fileMenu->addSeparator();
     auto *exit = fileMenu->addAction(QStringLiteral("Выход"));
     exit->setShortcut(QKeySequence::Quit);
@@ -4097,6 +4328,13 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     quickClose->setAccessibleName(QStringLiteral("Закрыть текущую деталь"));
     toolbar->addWidget(quickClose);
     toolbar->addAction(impl_->saveAction);
+    auto *exportStepButton = new QToolButton(toolbar);
+    exportStepButton->setObjectName(QStringLiteral("exportStepModelButton"));
+    exportStepButton->setDefaultAction(impl_->exportStepModelAction);
+    exportStepButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    exportStepButton->setAccessibleName(impl_->exportStepModelAction->text());
+    impl_->exportStepModelToolbarAction = toolbar->addWidget(exportStepButton);
+    impl_->exportStepModelToolbarAction->setVisible(false);
     toolbar->addAction(impl_->cancelAction);
     auto *toolSetupAction = viewMenu->addAction(QStringLiteral("Инструмент"));
     toolSetupAction->setObjectName(QStringLiteral("toolSetupAction"));
@@ -4116,7 +4354,8 @@ MainWindow::MainWindow(RuntimeInfo runtime,
         dock->setTitleBarWidget(new QWidget(dock));
         addDockWidget(area, dock);
     };
-    const auto taskPage = [](QWidget *content, QPushButton *primary, QWidget *parent) {
+    const auto taskPage = [](QWidget *content, QPushButton *primary, QWidget *parent,
+                             QPushButton *secondary = nullptr) {
         auto *page = new QWidget(parent);
         auto *pageLayout = new QVBoxLayout(page);
         pageLayout->setContentsMargins(0, 0, 0, 0);
@@ -4131,6 +4370,8 @@ MainWindow::MainWindow(RuntimeInfo runtime,
         auto *footer = new QWidget(page);
         auto *footerLayout = new QVBoxLayout(footer);
         footerLayout->setContentsMargins(18, 12, 18, 18);
+        if (secondary)
+            footerLayout->addWidget(secondary);
         primary->setMinimumHeight(44);
         footerLayout->addWidget(primary);
         pageLayout->addWidget(footer);
@@ -4373,7 +4614,14 @@ MainWindow::MainWindow(RuntimeInfo runtime,
             impl_->propertyTabs->setCurrentIndex(3);
         }
     });
-    auto *partPage = taskPage(panel, impl_->partPrimary, this);
+    impl_->profileButton = new QPushButton(panel);
+    impl_->profileButton->setObjectName(QStringLiteral("sheetProfileAction"));
+    impl_->profileButton->setMinimumHeight(36);
+    connect(impl_->profileButton, &QPushButton::clicked, this, [this] {
+        const auto &document = impl_->controller->session().document();
+        impl_->showSheetProfile(document && document->metadata().sheetProfile.has_value());
+    });
+    auto *partPage = taskPage(panel, impl_->partPrimary, this, impl_->profileButton);
     auto *bendPanel = new QWidget(this);
     auto *bendLayout = new QVBoxLayout(bendPanel);
     auto *angleList = new QListView(bendPanel);
@@ -4730,6 +4978,7 @@ MainWindow::MainWindow(RuntimeInfo runtime,
         impl_->setupAttempt.reset();
         const bool firstChange = !impl_->toolDraftChanged;
         impl_->toolDraftChanged = true;
+        impl_->toolDraftSuggested = false;
         impl_->toolDraftPunchSelected |= selected == ToolSelectionWidget::Change::Punch ||
                                          selected == ToolSelectionWidget::Change::Pair;
         impl_->toolDraftDieSelected |= selected == ToolSelectionWidget::Change::Die ||
@@ -5157,7 +5406,7 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     impl_->progress->setObjectName(QStringLiteral("importProgress"));
     impl_->progress->setRange(0, 0);
     impl_->progress->setMaximumWidth(140);
-    impl_->progress->setAccessibleName(QStringLiteral("Загрузка STEP"));
+    impl_->progress->setAccessibleName(QStringLiteral("Подготовка детали"));
     statusBar()->addPermanentWidget(impl_->progress);
 
     connect(impl_->controller, &ImportController::stateChanged, this, [this] {
@@ -5329,6 +5578,7 @@ MainWindow::MainWindow(RuntimeInfo runtime,
 MainWindow::~MainWindow() {
     qApp->removeEventFilter(this);
     delete impl_->partInputDialog.data();
+    delete impl_->profileDialog.data();
     delete impl_->drawingDialog.data();
     delete impl_->flatDxfDialog.data();
     delete impl_->updateDialog.data();
@@ -5403,6 +5653,11 @@ void MainWindow::setToolProfileImport(
 void MainWindow::setFlatPatternBuilder(
     std::shared_ptr<const application::FlatPatternBuilder> builder) {
     impl_->flatBuilder = std::move(builder);
+    impl_->refresh();
+}
+void MainWindow::setSheetProfileBuilder(
+    std::shared_ptr<const application::SheetProfileBuilder> builder) {
+    impl_->profileBuilder = std::move(builder);
     impl_->refresh();
 }
 } // namespace bending::ui

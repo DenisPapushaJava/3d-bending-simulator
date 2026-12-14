@@ -64,8 +64,10 @@ QString toolLibraryDirectory() {
 namespace {
 constexpr auto pdfDirectory = "drawing/lastPdfDirectory";
 constexpr auto dxfDirectory = "flatDxf/lastDirectory";
+constexpr auto stepDirectory = "stepModel/lastDirectory";
 QString suggestedExportPath(const QString &modelPath, const QString &label,
-                            const QString &extension, const char *directoryKey) {
+                            const QString &extension, const char *directoryKey,
+                            const QString &sourceDirectory, const QString &projectDirectory = {}) {
     const QFileInfo source(modelPath);
     auto name = source.completeBaseName().trimmed();
     for (auto &c : name)
@@ -75,7 +77,8 @@ QString suggestedExportPath(const QString &modelPath, const QString &label,
         name.chop(1);
     if (name.isEmpty())
         name = QStringLiteral("Модель");
-    auto filename = name + QStringLiteral(" — ") + label + extension;
+    auto filename =
+        label.isEmpty() ? name + extension : name + QStringLiteral(" — ") + label + extension;
     if (filename.size() > 255 || filename.toUtf8().size() > 255)
         filename = name + extension;
     const auto available = [](const QString &path) {
@@ -85,7 +88,7 @@ QString suggestedExportPath(const QString &modelPath, const QString &label,
     };
     const auto saved = preferences()->value(directoryKey).toString();
     for (const auto &folder :
-         {saved, modelPath.isEmpty() ? QString{} : source.absolutePath(),
+         {saved, projectDirectory, sourceDirectory,
           QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation), QDir::homePath()})
         if (available(folder))
             return QDir(folder).filePath(filename);
@@ -101,18 +104,30 @@ void rememberExportDirectory(const QString &path, const char *directoryKey) {
 }
 } // namespace
 QString suggestedDrawingPdfPath(const QString &modelPath) {
-    return suggestedExportPath(modelPath, QStringLiteral("чертёж"), QStringLiteral(".pdf"),
-                               pdfDirectory);
+    return suggestedExportPath(
+        modelPath, QStringLiteral("чертёж"), QStringLiteral(".pdf"), pdfDirectory,
+        modelPath.isEmpty() ? QString{} : QFileInfo(modelPath).absolutePath());
 }
 void rememberDrawingPdfDirectory(const QString &savedPdfPath) {
     rememberExportDirectory(savedPdfPath, pdfDirectory);
 }
 QString suggestedFlatDxfPath(const QString &modelPath) {
-    return suggestedExportPath(modelPath, QStringLiteral("развёртка"), QStringLiteral(".dxf"),
-                               dxfDirectory);
+    return suggestedExportPath(
+        modelPath, QStringLiteral("развёртка"), QStringLiteral(".dxf"), dxfDirectory,
+        modelPath.isEmpty() ? QString{} : QFileInfo(modelPath).absolutePath());
 }
 void rememberFlatDxfDirectory(const QString &savedDxfPath) {
     rememberExportDirectory(savedDxfPath, dxfDirectory);
+}
+QString suggestedStepModelPath(const QString &modelPath, const QString &projectPath) {
+    const QFileInfo source(modelPath);
+    const QFileInfo project(projectPath);
+    return suggestedExportPath(modelPath, {}, QStringLiteral(".step"), stepDirectory,
+                               source.isAbsolute() ? source.absolutePath() : QString{},
+                               projectPath.isEmpty() ? QString{} : project.absolutePath());
+}
+void rememberStepModelDirectory(const QString &savedPath) {
+    rememberExportDirectory(savedPath, stepDirectory);
 }
 viewer::ToolSegmentColors toolSegmentColors() {
     auto settings = preferences();
