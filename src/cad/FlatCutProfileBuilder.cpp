@@ -1,4 +1,5 @@
 #include "FlatCutProfileBuilder.h"
+#include "BendRadiusCutouts.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -252,7 +253,7 @@ TopoDS_Wire makeCutWire(const FlatCutLoop &loop, std::stop_token stop) {
 
 bool verifyNominalCircles(const std::vector<FlatCutLoop> &loops,
                           const std::vector<NominalCutCircle> &circles, double tolerance,
-                          std::stop_token stop) {
+                          std::stop_token stop, TopoDS_Face *nominalStock = nullptr) {
     if (loops.empty() || circles.empty() || stop.stop_requested())
         return false;
     std::vector<bool> replaced(loops.size());
@@ -326,6 +327,13 @@ bool verifyNominalCircles(const std::vector<FlatCutLoop> &loops,
                 radius + b.radiusMm + tolerance)
                 return false;
         }
+        if (nominalStock)
+            sheet.Add(TopoDS::Wire(wire.Reversed()));
+    }
+    if (nominalStock) {
+        if (!sheet.IsDone() || !BRepCheck_Analyzer(sheet.Face()).IsValid())
+            return false;
+        *nominalStock = sheet.Face();
     }
     return true;
 }
@@ -353,6 +361,11 @@ struct Mouth {
 struct Openings {
     std::vector<TopoDS_Wire> through;
     std::size_t blind = 0;
+    bool prismatic = true;
+};
+struct ThroughOpening {
+    TopoDS_Wire wire;
+    bool prismatic = false;
 };
 
 bool coaxial(const gp_Ax1 &a, const gp_Ax1 &b, double tolerance) {
@@ -386,8 +399,8 @@ std::optional<gp_Circ> completeCircle(const TopoDS_Wire &wire, double tolerance)
     return std::abs(std::abs(sweep) - fullTurn) <= angleTolerance ? circle : std::nullopt;
 }
 
-TopoDS_Wire throughWire(const TopoDS_Wire &lower, const TopoDS_Wire &upper,
-                        const std::vector<TopoDS_Face> &sides, double tolerance) {
+ThroughOpening throughWire(const TopoDS_Wire &lower, const TopoDS_Wire &upper,
+                           const std::vector<TopoDS_Face> &sides, double tolerance) {
     bool prismatic = true;
     for (const auto &face : sides) {
         const BRepAdaptor_Surface s(face, false);
@@ -399,7 +412,7 @@ TopoDS_Wire throughWire(const TopoDS_Wire &lower, const TopoDS_Wire &upper,
                       s.Direction().IsParallel(vertical, angleTolerance));
     }
     if (prismatic)
-        return lower;
+        return {lower, true};
 
     // A countersink is accepted only around a genuine complete cylindrical
     // bore. Its larger coaxial entrance never becomes an extra cut.
@@ -438,7 +451,7 @@ TopoDS_Wire throughWire(const TopoDS_Wire &lower, const TopoDS_Wire &upper,
     const auto centre =
         bore->Location().Translated(direction * (-bore->Location().Z() / direction.Z()));
     const auto circle = gp_Circ(gp_Ax2(centre, vertical), bore->Radius());
-    return BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(circle).Edge()).Wire();
+    return {BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(circle).Edge()).Wire(), false};
 }
 
 std::optional<Openings> recoverOpenings(const TopoDS_Shape &original, const ClosedCutouts &cutouts,
@@ -552,10 +565,11 @@ std::optional<Openings> recoverOpenings(const TopoDS_Shape &original, const Clos
         for (int index : component)
             sides.push_back(
                 TopoDS::Face(BRepBuilderAPI_Transform(faces(index), transform, true).Shape()));
-        auto wire = throughWire(lower, upper, sides, tolerance);
-        if (wire.IsNull())
+        auto opening = throughWire(lower, upper, sides, tolerance);
+        if (opening.wire.IsNull())
             return {};
-        openings.through.push_back(std::move(wire));
+        openings.prismatic &= opening.prismatic;
+        openings.through.push_back(std::move(opening.wire));
     }
     return openings;
 }
@@ -566,9 +580,9 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
                     const application::ClosedCutouts &cutouts, const SheetLayout &layout,
                     const std::map<std::size_t, std::size_t> &owners, const gp_Trsf &origin,
                     double thickness, double tolerance, std::stop_token stop, bool midThickness,
-                    CutJoinPolicy joinPolicy, TopoDS_Face *verifiedStock,
+                    CutJoinPolicy joinPolicy, FlatStockOutput stock,
                     std::optional<double> maximumInnerCutError,
-                    std::span<const NominalCircleSource> nominalCircles) {
+                    std::span<const NominalCircleSource> nominalCircles, bool useNominalCircles) {
     if (cutouts.status != ClosedCutoutStatus::None && cutouts.status != ClosedCutoutStatus::Filled)
         return {};
     auto result = std::make_shared<FlatCutProfile>();
@@ -608,17 +622,21 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
                 return {};
             approximatedVertices += loop->vertices.size();
         }
-        auto checked = innerApproximated ? makeCutWire(*loop, stop) : wire;
+        const auto nominal =
+            std::find_if(nominalCircles.begin(), nominalCircles.end(),
+                         [&](const auto &candidate) { return wire.IsSame(candidate.opening); });
+        // Use the certified source wire for the intermediate face that receives the
+        // other holes. Keep the sampled loop for the full check before substituting a circle.
+        const bool rebuildWire =
+            innerApproximated && !(useNominalCircles && nominal != nominalCircles.end());
+        auto checked = rebuildWire ? makeCutWire(*loop, stop) : wire;
         if (checked.IsNull())
             return {};
-        approximated |= innerApproximated;
+        approximated |= rebuildWire;
         innerForCheck.push_back(std::move(checked));
-        for (const auto &nominal : nominalCircles) {
-            if (wire.IsSame(nominal.opening)) {
-                replacements.push_back(
-                    {result->loops.size(), xy(nominal.circle.Location()), nominal.circle.Radius()});
-                break;
-            }
+        if (nominal != nominalCircles.end()) {
+            replacements.push_back(
+                {result->loops.size(), xy(nominal->circle.Location()), nominal->circle.Radius()});
         }
         result->loops.push_back(std::move(*loop));
     }
@@ -636,7 +654,11 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
         if (!openings)
             return {};
         result->blindOpenings = openings->blind;
-        if (openings->through.empty() && !verifiedStock && replacements.empty())
+        // A bore is enough for the cutting profile, while extruding it for preview
+        // would erase a countersink. Keep the original display path in this case.
+        if (stock.prismaticOpeningsOnly && (openings->blind != 0 || !openings->prismatic))
+            stock.face = nullptr;
+        if (openings->through.empty() && !stock.face && replacements.empty())
             return result;
         BRepBuilderAPI_MakeFace check(face);
         const double normal = BRepAdaptor_Surface(face).Plane().Axis().Direction().Z();
@@ -663,16 +685,31 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
             return {};
         face = check.Face();
     }
-    if (verifiedStock && result->blindOpenings == 0)
-        *verifiedStock = face;
     if (replacements.size() == nominalCircles.size() && !replacements.empty()) {
         try {
-            if (verifyNominalCircles(result->loops, replacements, tolerance, stop))
+            TopoDS_Face nominalStock;
+            if (verifyNominalCircles(result->loops, replacements, tolerance, stop,
+                                     useNominalCircles ? &nominalStock : nullptr)) {
                 result->nominalCircles = std::move(replacements);
+                if (useNominalCircles) {
+                    if (result->blindOpenings ||
+                        !verifiedBendRadiusCircles(*result, tolerance, stop))
+                        return {};
+                    for (const auto &circle : result->nominalCircles)
+                        result->loops[circle.loopIndex] = {{}, circle.centre, circle.radiusMm};
+                    face = nominalStock;
+                }
+            }
         } catch (const Standard_Failure &) {
             // An unsupported alternative leaves the verified DXF available.
+            if (useNominalCircles)
+                return {};
         }
     }
+    if (useNominalCircles && result->nominalCircles.empty())
+        return {};
+    if (stock.face && result->blindOpenings == 0)
+        *stock.face = face;
     return result;
 }
 } // namespace bending::cad

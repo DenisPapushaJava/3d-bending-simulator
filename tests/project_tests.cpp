@@ -2,6 +2,7 @@
 #include "ToolFixtures.h"
 #include "bending/application/DocumentSession.h"
 #include "bending/cad/SheetProfileBuilder.h"
+#include "bending/cad/StepImporter.h"
 #include "bending/project/ProjectFiles.h"
 #include "bending/project/ToolCatalog.h"
 
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string_view>
@@ -129,6 +131,18 @@ void testNominalDxfCache(const bending::project::ProjectFiles &files, const Docu
     require(ordinaryCache.flat && ordinaryCache.flat->info().cutProfile->nominalCircles.empty() &&
                 !ordinaryCache.exported,
             "Ordinary cache kept an unavailable nominal export reference");
+
+    profile->loops[1] = {{}, {20, 20, 0}, 10};
+    profile->nominalCircles = {{1, {20, 20, 0}, 10}};
+    dxf.exported->nominalCircleHoles = false;
+    require(!files.save(nativePath(path), document, {}, {}, {}, {}, {}, dxf),
+            "Cannot save already-round cut geometry");
+    const auto alreadyRound = files.load(nativePath(path), {}, {});
+    const auto &roundCache = std::get<OpenedProject>(alreadyRound).dxf;
+    require(roundCache.flat && roundCache.flat->info().cutProfile->loops[1].radiusMm == 10 &&
+                roundCache.flat->info().cutProfile->nominalCircles.empty() && roundCache.exported &&
+                roundCache.exported->path == exported,
+            "A canonical circle or its export reference was lost from the DXF cache");
 }
 
 void testSheetProfileProject() {
@@ -306,6 +320,320 @@ void testSheetProfileRadiusPolicy() {
     mismatch.insert(QStringLiteral("followsCommon"), QCborArray{true});
     source.insert(QStringLiteral("profileRadiusPolicy"), mismatch);
     checkFallback();
+}
+
+void testBendRadiusVariantProject() {
+    using namespace bending;
+    project::ProjectFiles files;
+    QTemporaryDir directory;
+    require(directory.isValid(), "Cannot create a radius variant test folder");
+    const auto source = read(QString::fromUtf8(BENDING_EXAMPLE_DIR) + "/bend-90-6mm.step");
+    const auto logicalPath = nativePath(QStringLiteral("Уголок — вариант R.step"));
+    cad::StepImporter importer;
+    auto imported = importer.readBytes(source.toStdString(), logicalPath);
+    auto marked = importer.readBendRadiusVariant(source.toStdString(), logicalPath);
+    if (const auto *error = std::get_if<cad::StepImportError>(&marked))
+        throw std::runtime_error(error->detail);
+    const auto &ordinary = std::get<std::unique_ptr<const cad::CadDocument>>(imported);
+    const auto &variant = std::get<std::unique_ptr<const cad::CadDocument>>(marked);
+    require(!ordinary->metadata().bendRadiusVariant && variant->metadata().bendRadiusVariant &&
+                variant->sourceStep() == ordinary->sourceStep(),
+            "The radius variant marker changed the embedded STEP or the plain import");
+    const auto path = directory.filePath(QStringLiteral("Вариант.bend"));
+    require(!files.save(nativePath(path), *variant, {}, {}, {}), "Cannot save radius variant");
+    const auto reopened = resultDocument(files.load(nativePath(path), {}, {}));
+    require(reopened && reopened->metadata().bendRadiusVariant &&
+                reopened->metadata().sourcePath.filename() == logicalPath &&
+                reopened->sourceStep() == variant->sourceStep(),
+            "Radius variant identity or geometry was lost when reopening");
+    auto manifest = project_fixture::compactRoot(read(path));
+    auto embedded = manifest.value("source").toMap();
+    require(manifest.value("version").toInteger() == 20 &&
+                embedded.value("bendRadiusVariant").toBool(),
+            "Radius variant did not use the portable STEP format");
+    embedded.insert(QStringLiteral("bendRadiusVariant"), QStringLiteral("true"));
+    manifest.insert(QStringLiteral("source"), embedded);
+    write(path, project_fixture::compactBytes(manifest));
+    const auto rejected = files.load(nativePath(path), {}, {});
+    const auto *error = std::get_if<ImportError>(&rejected);
+    require(error && error->code == ImportErrorCode::InvalidProject,
+            "An untyped radius variant marker was accepted");
+    const auto plate = read(QString::fromUtf8(BENDING_EXAMPLE_DIR) + "/plate-inch.stp");
+    require(std::holds_alternative<cad::StepImportError>(
+                importer.readBendRadiusVariant(plate.toStdString(), "plate.stp")),
+            "A flat STEP cannot be registered as a bend radius variant");
+}
+
+void testBendRadiusRecipeProject() {
+    using namespace bending;
+    project::ProjectFiles files;
+    QTemporaryDir directory;
+    require(directory.isValid(), "Cannot create a radius recipe test folder");
+    const auto sourceBytes = read(QString::fromUtf8(BENDING_EXAMPLE_DIR) + "/channel-2mm.step");
+    const auto originalName = nativePath(QStringLiteral("Исходный швеллер.stp"));
+    const auto activeName = nativePath(QStringLiteral("Швеллер — R8,43.step"));
+    const cad::StepImporter importer;
+    auto imported = importer.readBytes(sourceBytes.toStdString(), originalName);
+    const DocumentPtr baseline(
+        std::move(std::get<std::unique_ptr<const cad::CadDocument>>(imported)));
+    class ReorderedSource final : public Document {
+      public:
+        explicit ReorderedSource(DocumentPtr source)
+            : source_(std::move(source)), metadata_(source_->metadata()) {
+            std::reverse(metadata_.bendAnalysis.bends.begin(), metadata_.bendAnalysis.bends.end());
+        }
+        const DocumentMetadata &metadata() const noexcept override {
+            return metadata_;
+        }
+        const std::vector<FaceInfo> &faces() const noexcept override {
+            return source_->faces();
+        }
+        std::string_view sourceStep() const noexcept override {
+            return source_->sourceStep();
+        }
+
+      private:
+        DocumentPtr source_;
+        DocumentMetadata metadata_;
+    };
+    const auto reordered = std::make_shared<const ReorderedSource>(baseline);
+    const auto generated = resultDocument(cad::SheetProfileBuilder{}.build(
+        core::SheetProfile{2., 80., {40., 35., 25.}, {{90., true, 8.43}, {90., true, 2.}}},
+        activeName, {}, {}));
+    require(generated && !generated->sourceStep().empty(), "Cannot generate active STEP fixture");
+    const auto activeBytes = std::string(generated->sourceStep());
+    const auto path = directory.filePath(QStringLiteral("Радиус и отверстия.bend"));
+    QCborMap preserveManifest;
+    for (const auto mode :
+         {BendRadiusCutoutMode::PreserveContour, BendRadiusCutoutMode::NominalCircles}) {
+        const auto applied = std::make_shared<const AppliedBendRadius>(
+            AppliedBendRadius{reordered, {8.43, std::nullopt}, mode});
+        auto marked = importer.readBendRadiusVariant(activeBytes, activeName, {}, {}, applied);
+        const auto &variant = std::get<std::unique_ptr<const cad::CadDocument>>(marked);
+        require(!files.save(nativePath(path), *variant, {}, {}, {},
+                            {core::SheetMaterial::MildSteel, .5}),
+                "Cannot save portable radius recipe");
+        if (mode == BendRadiusCutoutMode::PreserveContour)
+            preserveManifest = project_fixture::compactRoot(read(path));
+        const auto restored = resultDocument(files.load(nativePath(path), {}, {}));
+        require(restored && restored->metadata().bendRadiusVariant &&
+                    restored->sourceStep() == activeBytes,
+                "Recipe changed the active STEP snapshot");
+        const auto &recipe = restored->metadata().appliedBendRadius;
+        require(recipe && recipe->mode == mode &&
+                    recipe->radii == std::vector<std::optional<double>>{std::nullopt, 8.43} &&
+                    !recipe->axialRelief && recipe->source &&
+                    recipe->source->metadata().sourcePath.filename() == originalName &&
+                    recipe->source->sourceStep() == sourceBytes.toStdString() &&
+                    !recipe->source->metadata().appliedBendRadius,
+                "Original STEP or editing mode did not survive the portable project");
+    }
+
+    const auto original = project_fixture::compactRoot(read(path));
+    const auto reject = [&](const QCborMap &manifest) {
+        write(path, project_fixture::compactBytes(manifest));
+        const auto rejected = files.load(nativePath(path), {}, {});
+        const auto *error = std::get_if<ImportError>(&rejected);
+        require(error && error->code == ImportErrorCode::InvalidProject,
+                "Inconsistent radius recipe was accepted");
+    };
+    const auto rejectEditedRecipe = [&](const QCborMap &recipe) {
+        auto changed = original;
+        auto source = changed.value("source").toMap();
+        source.insert(QStringLiteral("bendRadiusRecipe"), recipe);
+        changed.insert(QStringLiteral("source"), source);
+        reject(changed);
+    };
+    const auto record = original.value("source").toMap().value("bendRadiusRecipe").toMap();
+    auto changed = record;
+    changed.insert(QStringLiteral("data"), QByteArray("changed original bytes"));
+    rejectEditedRecipe(changed);
+    changed = record;
+    changed.insert(QStringLiteral("radiiMm"), QCborArray{9.5, QCborValue(QCborValue::Null)});
+    rejectEditedRecipe(changed);
+    const auto changeK = [](QCborMap manifest) {
+        auto parameters = manifest.value("parameters").toMap();
+        auto unfold = parameters.value("unfold").toMap();
+        unfold.insert(QStringLiteral("manualK"), .6);
+        parameters.insert(QStringLiteral("unfold"), unfold);
+        manifest.insert(QStringLiteral("parameters"), parameters);
+        return manifest;
+    };
+    reject(changeK(original));
+    write(path, project_fixture::compactBytes(changeK(preserveManifest)));
+    const auto contourProject = files.load(nativePath(path), {}, {});
+    const auto *preserved = std::get_if<OpenedProject>(&contourProject);
+    require(preserved && preserved->unfold.manualK == .6 &&
+                preserved->document->metadata().appliedBendRadius &&
+                preserved->document->sourceStep() == activeBytes,
+            "Preserve-contour recipe did not accept a change of unfold settings");
+}
+
+void testAxialRadiusReliefProject() {
+    using namespace bending;
+    project::ProjectFiles files;
+    QTemporaryDir directory;
+    require(directory.isValid(), "Cannot create an axial relief recipe test folder");
+    const cad::StepImporter importer;
+    const auto sourceName = nativePath(QStringLiteral("source-relief.step"));
+    const auto activeName = nativePath(QStringLiteral("active-relief.step"));
+    const auto profileStep = [](const core::SheetProfile &profile,
+                                const std::filesystem::path &logicalName) {
+        const auto generated =
+            resultDocument(cad::SheetProfileBuilder{}.build(profile, logicalName, {}, {}));
+        require(generated && !generated->sourceStep().empty(), "Cannot generate axial relief STEP");
+        return std::string(generated->sourceStep());
+    };
+    const core::SheetProfile profile{2., 80., {40., 35., 25.}, {{90., true, 4.}, {90., true, 4.}}};
+    auto imported = importer.readBytes(profileStep(profile, sourceName), sourceName);
+    const DocumentPtr source(
+        std::move(std::get<std::unique_ptr<const cad::CadDocument>>(imported)));
+    const auto &sourceBends = source->metadata().bendAnalysis.bends;
+    require(sourceBends.size() == 2, "Axial relief fixture must have two bends");
+    auto shorter = profile;
+    shorter.lengthMm = 78.;
+    shorter.bends[0].insideRadiusMm = 5.;
+    shorter.bends[1].insideRadiusMm = 6.;
+    const auto activeBytes = profileStep(shorter, activeName);
+    const auto secondProfileBend = std::ranges::max_element(
+        sourceBends, {}, [](const auto &bend) { return bend.axisStart.y; });
+    std::vector<std::optional<double>> radiiTargets(sourceBends.size(), 5.);
+    radiiTargets[static_cast<std::size_t>(secondProfileBend - sourceBends.begin())] = 6.;
+    BendRadiusAxialRelief relief{.3, .2, {}};
+    for (const auto &bend : sourceBends)
+        relief.axialInsetsMm.push_back(bend.axisStart.z < bend.axisEnd.z ? std::array{0., 2.}
+                                                                         : std::array{2., 0.});
+    const auto applied = std::make_shared<const AppliedBendRadius>(AppliedBendRadius{
+        source, std::move(radiiTargets), BendRadiusCutoutMode::PreserveContour, relief});
+    auto importedVariant = importer.readBendRadiusVariant(activeBytes, activeName, {}, {}, applied);
+    const auto &variant = std::get<std::unique_ptr<const cad::CadDocument>>(importedVariant);
+    const auto path = directory.filePath(QStringLiteral("axial-relief.bend"));
+    const auto projectPath = nativePath(path);
+    const auto unfold = core::UnfoldSettings{core::SheetMaterial::MildSteel, .45};
+    if (const auto error = files.save(projectPath, *variant, {}, {}, {}, unfold))
+        throw std::runtime_error("Cannot save a checked axial relief recipe: " + *error);
+
+    const auto portable = read(path);
+    const auto manifest = project_fixture::compactRoot(portable, 22);
+    const auto record = manifest.value("source").toMap().value("bendRadiusRecipe").toMap();
+    const auto reliefRecord = record.value("axialRelief").toMap();
+    require(reliefRecord.size() == 3, "Axial relief parameters missing from the recipe record");
+    const auto withRecipe = [&](QCborMap recipe, bool refreshHash = true) {
+        auto modified = manifest;
+        auto active = modified.value("source").toMap();
+        if (refreshHash) {
+            const auto baseline = recipe.take(QStringLiteral("data"));
+            recipe.remove(QStringLiteral("recipeSha256"));
+            constexpr QCborValue::EncodingOptions encoding{QCborValue::SortKeysInMaps,
+                                                           QCborValue::UseIntegers};
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(active.value("sha256").toString().toLatin1());
+            hash.addData(QCborValue(recipe).toCbor(encoding));
+            recipe.insert(QStringLiteral("recipeSha256"),
+                          QString::fromLatin1(hash.result().toHex()));
+            recipe.insert(QStringLiteral("data"), baseline);
+        }
+        active.insert(QStringLiteral("bendRadiusRecipe"), recipe);
+        modified.insert(QStringLiteral("source"), active);
+        return project_fixture::compactBytes(modified);
+    };
+    const auto checkLoadedRelief = [&] {
+        const auto restored = resultDocument(files.load(projectPath, {}, {}));
+        require(restored && restored->sourceStep() == activeBytes,
+                "Axial relief project did not reopen its active STEP");
+        const auto &recipe = restored->metadata().appliedBendRadius;
+        require(recipe && recipe->radii == applied->radii && recipe->axialRelief == relief &&
+                    recipe->source->sourceStep() == source->sourceStep() &&
+                    restored->metadata().radiusSourceBends == variant->metadata().radiusSourceBends,
+                "Axial relief project did not restore its inputs or bend bindings");
+        return restored;
+    };
+    checkLoadedRelief();
+
+    auto developmentFormat = manifest;
+    developmentFormat.insert(QStringLiteral("version"), 20);
+    write(path, project_fixture::compactBytes(developmentFormat));
+    const auto migrated = checkLoadedRelief();
+    require(!files.save(projectPath, *migrated, {}, {}, {}, unfold),
+            "Cannot migrate the development axial relief project");
+    (void)project_fixture::compactRoot(read(path), 22);
+
+    // Both the order of bends and the orientation of a saved anchor can change.
+    auto reordered = record;
+    const auto radii = record.value("radiiMm").toArray();
+    const auto anchors = record.value("originalBends").toArray();
+    const auto anchor = anchors.at(1).toArray();
+    auto reversed = anchor;
+    for (qsizetype i = 0; i < 3; ++i) {
+        reversed[i] = anchor.at(i + 3);
+        reversed[i + 3] = anchor.at(i);
+    }
+    reordered.insert(QStringLiteral("radiiMm"), QCborArray{radii.at(1), radii.at(0)});
+    reordered.insert(QStringLiteral("originalBends"), QCborArray{reversed, anchors.at(0)});
+    const auto insets = reliefRecord.value("axialInsetsMm").toArray();
+    const auto pair = insets.at(1).toArray();
+    auto reorderedRelief = reliefRecord;
+    reorderedRelief.insert(QStringLiteral("axialInsetsMm"),
+                           QCborArray{QCborArray{pair.at(1), pair.at(0)}, insets.at(0)});
+    reordered.insert(QStringLiteral("axialRelief"), reorderedRelief);
+    write(path, withRecipe(std::move(reordered)));
+    checkLoadedRelief();
+
+    const auto reject = [&](const QByteArray &bytes) {
+        write(path, bytes);
+        const auto checked = files.load(projectPath, {}, {});
+        const auto *error = std::get_if<ImportError>(&checked);
+        require(error && error->code == ImportErrorCode::InvalidProject,
+                "An inconsistent axial relief recipe was accepted");
+        return error->detail;
+    };
+    auto withoutRecipe = manifest;
+    auto active = withoutRecipe.value("source").toMap();
+    active.remove(QStringLiteral("bendRadiusRecipe"));
+    withoutRecipe.insert(QStringLiteral("source"), active);
+    reject(project_fixture::compactBytes(withoutRecipe));
+    auto withoutRelief = record;
+    withoutRelief.remove(QStringLiteral("axialRelief"));
+    reject(withRecipe(std::move(withoutRelief)));
+    const auto rejectRelief = [&](const QCborValue &edited, bool refreshHash = true) {
+        auto modified = record;
+        modified.insert(QStringLiteral("axialRelief"), edited);
+        return reject(withRecipe(std::move(modified), refreshHash));
+    };
+    const auto withInsets = [&](const QCborArray &edited) {
+        auto modified = reliefRecord;
+        modified.insert(QStringLiteral("axialInsetsMm"), edited);
+        return modified;
+    };
+    auto differentClearance = reliefRecord;
+    differentClearance.insert(QStringLiteral("clearanceMm"), .4);
+    rejectRelief(differentClearance, false);
+    rejectRelief(QCborValue(QCborValue::Null));
+    rejectRelief(withInsets(QCborArray{insets.at(0)}));
+    rejectRelief(withInsets(QCborArray{QCborArray{-1., 2.}, insets.at(1)}));
+    rejectRelief(withInsets(QCborArray{QCborArray{40., 40.}, insets.at(1)}));
+    rejectRelief(withInsets(QCborArray{QCborArray{0., 0.}, QCborArray{0., 0.}}));
+    auto nonfinite = reliefRecord;
+    nonfinite.insert(QStringLiteral("clearanceMm"), std::numeric_limits<double>::quiet_NaN());
+    rejectRelief(nonfinite);
+    auto zeroSupport = reliefRecord;
+    zeroSupport.insert(QStringLiteral("supportMm"), 0.);
+    rejectRelief(zeroSupport);
+    const auto first = insets.at(0).toArray();
+    require(
+        rejectRelief(withInsets(QCborArray{QCborArray{first.at(1), first.at(0)}, insets.at(1)})) ==
+            "Axial relief does not match the bends in the active STEP",
+        "Valid record with wrong axial endpoint passed active STEP binding");
+
+    write(path, portable);
+    auto invalidRecipe = *applied;
+    invalidRecipe.axialRelief->axialInsetsMm.pop_back();
+    auto invalidVariant = importer.readBendRadiusVariant(
+        activeBytes, activeName, {}, {},
+        std::make_shared<const AppliedBendRadius>(std::move(invalidRecipe)));
+    const auto &unsavable = std::get<std::unique_ptr<const cad::CadDocument>>(invalidVariant);
+    require(files.save(projectPath, *unsavable, {}, {}, {}, unfold) && read(path) == portable,
+            "Saving invalid axial relief replaced the last good project");
 }
 
 void testProject() {
@@ -1089,6 +1417,9 @@ int main(int argc, char **argv) {
         testProject();
         testSheetProfileProject();
         testSheetProfileRadiusPolicy();
+        testBendRadiusVariantProject();
+        testBendRadiusRecipeProject();
+        testAxialRadiusReliefProject();
         testBendProject();
         testCatalogProject();
         testPrivatePreparation();

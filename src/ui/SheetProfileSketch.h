@@ -165,4 +165,33 @@ fromNumbers(QPointF start, std::optional<QPointF> inward, End end, double flange
                          turnLeft, thicknessMm, radiusMm);
 }
 
+[[nodiscard]] inline std::optional<Extension> fromAlignedTip(QPointF start, QPointF inward,
+                                                             QPointF tip, End end,
+                                                             double thicknessMm, double radiusMm) {
+    using namespace detail;
+    const auto offset = tip - start;
+    const auto distance = magnitude(offset);
+    const auto outward = outwardDirection(start, inward);
+    if (!outward || !(distance >= minSketchLength && distance <= maxDimension) ||
+        !validDimension(thicknessMm))
+        return {};
+    const double forward = QPointF::dotProduct(offset, *outward);
+    const double lateral = outward->x() * offset.y() - outward->y() * offset.x();
+    const double across = std::abs(lateral);
+    if (across == 0. && forward <= 0.)
+        return {};
+
+    // Account for the active end moving back by (t / 2) * tan(turn / 2).
+    // For z = tan(turn / 2), the target yields (across + t) * z² + 2 * forward * z - across = 0.
+    const double discriminant = std::hypot(forward, std::sqrt((across + thicknessMm) * across));
+    const double halfTurn = forward >= 0. ? across / (discriminant + forward)
+                                          : (discriminant - forward) / (across + thicknessMm);
+    const double setback = thicknessMm * .5 * halfTurn;
+    const double flange = std::hypot(forward + setback, across) + setback;
+    const double angle = 180. - 2. * std::atan(halfTurn) / radiansPerDegree;
+    auto result =
+        fromNumbers(start, inward, end, flange, angle, lateral > 0., thicknessMm, radiusMm);
+    return result && magnitude(result->guideEnd - tip) <= 1.e-6 ? result : std::nullopt;
+}
+
 } // namespace bending::ui::sheet_sketch

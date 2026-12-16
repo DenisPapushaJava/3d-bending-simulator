@@ -30,12 +30,14 @@ enum class ImportErrorCode {
     PresentationFailed,
     InvalidProject,
     UnsupportedProjectVersion,
-    UnexpectedFailure
+    UnexpectedFailure,
+    BendRadiusAxialReliefAvailable
 };
 struct ImportError {
     ImportErrorCode code;
     std::string detail;
     std::vector<ImportDiagnostic> diagnostics;
+    std::optional<std::size_t> sourceBendIndex{}; // Original zone of a failed radius edit.
 };
 struct OpenedProject {
     DocumentPtr document;

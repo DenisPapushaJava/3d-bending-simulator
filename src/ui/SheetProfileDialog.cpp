@@ -261,6 +261,7 @@ class ProfileCanvas final : public QWidget {
         lengths_ = profile.flangeMm;
         bends_ = profile.bends;
         anchor_ = anchor;
+        alignmentReference_.reset();
         guides_.clear();
         bendCentres_.clear();
         witnesses_.clear();
@@ -297,6 +298,7 @@ class ProfileCanvas final : public QWidget {
         if (on && ready_ && !frozenView_)
             frozenView_ = view();
         drawing_ = on;
+        alignmentReference_.reset();
         closeInlineEditor();
     }
 
@@ -331,6 +333,7 @@ class ProfileCanvas final : public QWidget {
         autoRadiusAngle_ = autoRadiusAngle;
         if (!ready_) {
             drawing_ = false;
+            alignmentReference_.reset();
             closeInlineEditor();
         }
         update();
@@ -351,6 +354,7 @@ class ProfileCanvas final : public QWidget {
         if (end_ == end)
             return;
         end_ = end;
+        alignmentReference_.reset();
         update();
     }
 
@@ -375,6 +379,8 @@ class ProfileCanvas final : public QWidget {
     void showEdit(bool editing, const std::optional<Extension> &extension,
                   std::vector<SheetProfileElement> conflicts, bool invalid) {
         editing_ = editing;
+        if (editing_)
+            alignmentReference_.reset();
         conflicts_ = std::move(conflicts);
         editOutline_ = {};
         editLine_ = {};
@@ -405,6 +411,7 @@ class ProfileCanvas final : public QWidget {
     std::function<void(QPointF)> placeAnchor;
     std::function<void(End)> chooseEnd;
     std::function<void(const Extension &)> applyExtension;
+    std::function<bool(const Extension &)> validAlignment;
     std::function<void()> drawingFinished;
     std::function<void(int)> select;
     std::function<void(int, int, double)> applyDimension;
@@ -414,11 +421,12 @@ class ProfileCanvas final : public QWidget {
         QPainter paint(this);
         paint.setRenderHint(QPainter::Antialiasing);
         const auto base = palette().color(QPalette::Base);
+        const auto canvas = base.lightness() < 128 ? base : QColor(237, 240, 242);
         auto muted = palette().color(QPalette::Text);
         muted.setAlpha(110);
         const auto accent = palette().color(QPalette::Highlight);
         paint.setPen(palette().color(QPalette::Midlight));
-        paint.setBrush(base);
+        paint.setBrush(canvas);
         paint.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 8, 8);
         labels_.clear();
 
@@ -466,7 +474,7 @@ class ProfileCanvas final : public QWidget {
             const bool replacedTerminal = !editing_ && drawing_ && hover_ && !endpointAt(*hover_) &&
                                           !labelAt(*hover_) && !panStart_ &&
                                           (!inlineEditor_ || !inlineEditor_->isVisible()) &&
-                                          paintExtension(paint, transform, base, accent);
+                                          paintExtension(paint, transform, canvas, base, accent);
             const auto marker = [&](QPointF point, bool active) {
                 paint.setPen(QPen(active ? base : accent, 1.5));
                 paint.setBrush(active ? accent : base);
@@ -480,6 +488,13 @@ class ProfileCanvas final : public QWidget {
             } else {
                 marker(*anchor_, drawing_);
             }
+        }
+        if (alignmentReference_ && !panStart_) {
+            const auto reference = transform.map(*alignmentReference_);
+            const QPointF halfSize(3, 3);
+            paint.setPen(QPen(accent, 1.5));
+            paint.setBrush(base);
+            paint.drawRect(QRectF(reference - halfSize, reference + halfSize));
         }
         if (guides_.empty() && !anchor_) {
             paint.setPen(muted);
@@ -565,6 +580,7 @@ class ProfileCanvas final : public QWidget {
     }
 
     void mouseMoveEvent(QMouseEvent *event) override {
+        snap_ = event->modifiers().testFlag(Qt::ShiftModifier);
         if (panStart_) {
             const auto delta = event->position() - *panStart_;
             panStart_ = event->position();
@@ -572,9 +588,9 @@ class ProfileCanvas final : public QWidget {
             manualView_ = true;
         } else {
             updateCursor(event->position());
+            trackAlignmentReference(event->position());
         }
         hover_ = event->position();
-        snap_ = event->modifiers().testFlag(Qt::ShiftModifier);
         update();
     }
 
@@ -596,6 +612,7 @@ class ProfileCanvas final : public QWidget {
 
     void leaveEvent(QEvent *) override {
         hover_.reset();
+        alignmentReference_.reset();
         update();
     }
 
@@ -622,6 +639,7 @@ class ProfileCanvas final : public QWidget {
         Extension extension;
         bool aligned;
         bool hasEnoughStraight;
+        std::optional<QPointF> reference = {}; // Screen point when the end is aligned to a vertex.
     };
 
     struct ExtensionOutline {
@@ -635,6 +653,27 @@ class ProfileCanvas final : public QWidget {
         if (end_ == End::First)
             return {guides_.front(), guides_[1]};
         return {guides_.back(), guides_[guides_.size() - 2]};
+    }
+
+    static constexpr double referenceCapturePx = 8.;
+    static constexpr double alignmentTolerancePx = 5.;
+
+    void trackAlignmentReference(QPointF pointer) {
+        if (!drawing_ || !ready_ || editing_ || guides_.size() < 2 || outline_.isEmpty() ||
+            (inlineEditor_ && inlineEditor_->isVisible()) || labelAt(pointer))
+            return;
+        const auto transform = view();
+        const auto active = end_ == End::First ? std::size_t{0} : guides_.size() - 1;
+        double nearest = referenceCapturePx;
+        for (std::size_t i = 0; i < guides_.size(); ++i) {
+            if (i == active)
+                continue;
+            const auto distance = QLineF(pointer, transform.map(guides_[i])).length();
+            if (distance < nearest) {
+                nearest = distance;
+                alignmentReference_ = guides_[i];
+            }
+        }
     }
 
     [[nodiscard]] std::optional<End> endpointAt(QPointF point) const {
@@ -680,10 +719,53 @@ class ProfileCanvas final : public QWidget {
                extension.flangeMm - newSetback > core::sheetProfileMinimumStraightMm;
     }
 
+    [[nodiscard]] std::optional<PointerExtension> alignAlongDirection(const Extension &extension,
+                                                                      const Terminal &terminal,
+                                                                      const QTransform &transform,
+                                                                      QPointF vertex) const {
+        const auto tip = transform.map(extension.guideEnd);
+        const auto direction = tip - transform.map(extension.guideStart);
+        const double screenLength = std::hypot(direction.x(), direction.y());
+        if (screenLength <= 0.)
+            return {};
+        const auto axis = direction / screenLength;
+        const auto reference = transform.map(vertex);
+        const auto delta = reference - tip;
+        const double mmPerPixel =
+            QLineF(extension.guideStart, extension.guideEnd).length() / screenLength;
+        const auto &bend = extension.bend;
+        const double angle = bend ? bend->angleDeg : 180.;
+        const bool turnLeft = bend && (bend->turnLeft != (end_ == End::First));
+        double closest = alignmentTolerancePx;
+        std::optional<PointerExtension> best;
+        const auto tryCoordinate = [&](double offset, double along, double across, double cross) {
+            if (std::abs(along) <= 1.e-9)
+                return;
+            // Move the real tip along the polar ray. A nearby coordinate alone is insufficient
+            // when the ray is almost parallel to its guide.
+            const double travel = offset / along;
+            if (std::abs(travel) > closest ||
+                std::abs(across - travel * cross) < referenceCapturePx)
+                return;
+            const auto aligned = sheet_sketch::fromNumbers(terminal.point, terminal.inward, end_,
+                                                           extension.flangeMm + travel * mmPerPixel,
+                                                           angle, turnLeft, thickness_, radius_);
+            if (fits(aligned, terminal) && hasEnoughStraight(*aligned) && validAlignment &&
+                validAlignment(*aligned)) {
+                closest = std::abs(travel);
+                best = PointerExtension{*aligned, true, true, reference};
+            }
+        };
+        tryCoordinate(delta.x(), axis.x(), delta.y(), axis.y());
+        tryCoordinate(delta.y(), axis.y(), delta.x(), axis.x());
+        return best;
+    }
+
     [[nodiscard]] std::optional<PointerExtension>
     pointerExtension(QPointF viewportPoint, const QTransform &transform, bool forceSnap) const {
         const auto terminal = activeTerminal();
-        const auto point = transform.inverted().map(viewportPoint);
+        const auto toModel = transform.inverted();
+        const auto point = toModel.map(viewportPoint);
         const auto candidate = [&](bool aligned) -> std::optional<PointerExtension> {
             auto extension = sheet_sketch::fromPointer(terminal.point, terminal.inward, point, end_,
                                                        aligned, thickness_, radius_);
@@ -691,11 +773,41 @@ class ProfileCanvas final : public QWidget {
                 return {};
             return PointerExtension{*extension, aligned, hasEnoughStraight(*extension)};
         };
-        if (forceSnap)
-            return candidate(true);
-        if (sheet_sketch::nearSnapDirection(viewportPoint - transform.map(terminal.point)))
-            if (auto aligned = candidate(true))
-                return aligned;
+        if (forceSnap ||
+            sheet_sketch::nearSnapDirection(viewportPoint - transform.map(terminal.point))) {
+            auto polar = candidate(true);
+            if (polar && terminal.inward && !outline_.isEmpty()) {
+                if (alignmentReference_)
+                    if (auto aligned = alignAlongDirection(polar->extension, terminal, transform,
+                                                           *alignmentReference_))
+                        return aligned;
+                const auto opposite = end_ == End::First ? guides_.back() : guides_.front();
+                if (opposite != alignmentReference_)
+                    if (auto aligned =
+                            alignAlongDirection(polar->extension, terminal, transform, opposite))
+                        return aligned;
+            }
+            if (polar || forceSnap)
+                return polar;
+        }
+        if (alignmentReference_ && terminal.inward) {
+            const auto reference = transform.map(*alignmentReference_);
+            const auto delta = viewportPoint - reference;
+            const double dx = std::abs(delta.x()), dy = std::abs(delta.y());
+            if (std::min(dx, dy) <= alignmentTolerancePx &&
+                std::max(dx, dy) >= referenceCapturePx) {
+                auto target = viewportPoint;
+                if (dy <= dx)
+                    target.setY(reference.y());
+                else
+                    target.setX(reference.x());
+                const auto aligned =
+                    sheet_sketch::fromAlignedTip(terminal.point, *terminal.inward,
+                                                 toModel.map(target), end_, thickness_, radius_);
+                if (fits(aligned, terminal) && hasEnoughStraight(*aligned))
+                    return PointerExtension{*aligned, false, true, reference};
+            }
+        }
         return candidate(false);
     }
 
@@ -764,8 +876,8 @@ class ProfileCanvas final : public QWidget {
         paint.restore();
     }
 
-    bool paintExtension(QPainter &paint, const QTransform &transform, const QColor &base,
-                        const QColor &accent) {
+    bool paintExtension(QPainter &paint, const QTransform &transform, const QColor &canvas,
+                        const QColor &base, const QColor &accent) {
         const auto candidate = pointerExtension(*hover_, transform, snap_);
         if (!candidate)
             return false;
@@ -778,7 +890,7 @@ class ProfileCanvas final : public QWidget {
         const auto tangent = transform.map(outline.incomingTangent);
         const bool replacesTerminal = !tangent.isNull() && !outline_.isEmpty();
         if (replacesTerminal)
-            eraseRetiredTip(paint, tangent, transform.map(activeTerminal().point), base);
+            eraseRetiredTip(paint, tangent, transform.map(activeTerminal().point), canvas);
         if (!outline.path.isEmpty()) {
             auto fill = accent;
             fill.setAlpha(40);
@@ -797,6 +909,10 @@ class ProfileCanvas final : public QWidget {
                 paint.setPen(QPen(guide, snap_ ? 1.8 : 1.4, Qt::DashLine));
                 paint.drawLine(start - 12. * axis, next + 32. * axis);
             }
+        }
+        if (candidate->reference) {
+            paint.setPen(QPen(accent, 1.4, Qt::DashLine));
+            paint.drawLine(*candidate->reference, next);
         }
         QString text = QStringLiteral("%1 мм").arg(measurementText(extension.flangeMm));
         if (extension.bend)
@@ -914,6 +1030,7 @@ class ProfileCanvas final : public QWidget {
     }
 
     void beginEdit(Label label) {
+        alignmentReference_.reset();
         closeInlineEditor();
         auto *editor = new ProfileNumber(label.column ? 1. : minimumLength,
                                          label.column ? 179. : maximumLength, label.value, this);
@@ -979,7 +1096,7 @@ class ProfileCanvas final : public QWidget {
     End end_ = End::Last;
     double thickness_ = 0., radius_ = 0.;
     std::optional<double> autoRadiusAngle_;
-    std::optional<QPointF> anchor_, hover_, panStart_;
+    std::optional<QPointF> anchor_, hover_, panStart_, alignmentReference_;
     std::optional<QTransform> frozenView_;
     QPainterPath outline_;
     QSizeF sectionSize_;
@@ -1442,6 +1559,10 @@ struct SheetProfileDialog::Impl {
             refreshSketchHint();
         };
         canvas->applyExtension = [this](const Extension &extension) { extendProfile(extension); };
+        canvas->validAlignment = [this](const Extension &extension) {
+            return std::holds_alternative<core::SheetProfileGeometry>(
+                core::buildSheetProfile(extendedProfile(extension).profile));
+        };
         canvas->drawingFinished = [this] { refreshSketchHint(); };
         canvas->applyDimension = [this](int row, int column, double value) {
             if (auto *field = qobject_cast<QDoubleSpinBox *>(dimensions->cellWidget(row, column)))
@@ -2002,8 +2123,10 @@ struct SheetProfileDialog::Impl {
                 ? QStringLiteral(
                       "Укажите две точки первой полки. Shift фиксирует направление с шагом 45°.")
             : canvas->isDrawing()
-                ? QStringLiteral("Клик добавляет полку. Shift — шаг 45°. ПКМ или Esc — закончить "
-                                 "рисование.")
+                ? (profile.flangeMm.empty()
+                       ? QStringLiteral("Клик добавляет полку. ")
+                       : QStringLiteral("Для привязки к углу наведите на него. ")) +
+                      QStringLiteral("Shift — шаг 45°. ПКМ или Esc — закончить рисование.")
             : profile.flangeMm.empty()
                 ? QStringLiteral("Кликните по точке, чтобы продолжить, или задайте новое начало.")
                 : QStringLiteral("Кликните по свободному концу, чтобы продолжить. Размеры можно "

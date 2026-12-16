@@ -308,8 +308,9 @@ void testDrawnProfileSettings() {
                 !session.setSheetProfileRadiusPolicy(linked),
             "An imported STEP accepted a drawn profile's settings");
 
-    const auto sketch = std::make_shared<TestDocument>(
-        BendAnalysis{}, ThicknessAnalysis{}, core::SheetProfile{2., 300., {30., 30.}, {{}}, linked});
+    const auto sketch =
+        std::make_shared<TestDocument>(BendAnalysis{}, ThicknessAnalysis{},
+                                       core::SheetProfile{2., 300., {30., 30.}, {{}}, linked});
     const core::UnfoldSettings steel{core::SheetMaterial::MildSteel, .5};
     session.complete(session.beginImport("sketch.step"), DocumentPtr(sketch),
                      SheetProfilePublication{steel, false, .6, v22});
@@ -335,10 +336,11 @@ void testDrawnProfileSettings() {
     require(session.markSaved(edit + 2, "edited.bend") &&
                 !session.setSheetProfileRadiusPolicy({3., true, {true}}) && !session.modified(),
             "Linking a radius inconsistent with the built geometry changed the saved state");
-    require(session.setSheetProfileRadiusPolicy(own) && session.sheetProfileRadiusPolicy() == own &&
-                session.modified() && session.document() == sketch &&
-                session.revision() == revision && session.editRevision() == edit + 2,
-            "An explicit equal radius must mark the project dirty and keep checked geometry current");
+    require(
+        session.setSheetProfileRadiusPolicy(own) && session.sheetProfileRadiusPolicy() == own &&
+            session.modified() && session.document() == sketch && session.revision() == revision &&
+            session.editRevision() == edit + 2,
+        "An explicit equal radius must mark the project dirty and keep checked geometry current");
 
     const auto pending = session.beginImport("failed.step");
     require(!session.setPreferredDieGroove(v22), "A pending import accepted a tooling edit");

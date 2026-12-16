@@ -41,7 +41,8 @@ namespace {
 constexpr double angularTolerance = 1.e-7;
 constexpr double joinLimit = 1.e-4;
 constexpr int maximumPoles = 4096;
-constexpr std::size_t maximumPolylinePoints = 4096;
+// This polyline bounds the rim deviation. Export tessellation has a separate limit.
+constexpr std::size_t maximumProofPoints = 8192;
 
 bool sameSupport(const BRepAdaptor_Surface &a, const BRepAdaptor_Surface &b, double tolerance) {
     if (a.GetType() != b.GetType())
@@ -319,7 +320,7 @@ DevelopedRim cylindricalRim(const TopoDS_Edge &edge, const TopoDS_Face &face,
 // bounds it. Ordered axial poles make the corresponding planar rim a graph.
 bool appendChord(const Handle(Geom_BezierCurve) & arc, const gp_Vec &axial, double budget,
                  unsigned depth, std::vector<gp_Pnt2d> &points, std::stop_token stop) {
-    if (stop.stop_requested() || points.size() >= maximumPolylinePoints)
+    if (stop.stop_requested() || points.size() >= maximumProofPoints)
         return false;
     const gp_Vec across(-axial.Y(), axial.X(), 0);
     const auto coordinates = [&](const gp_Pnt &p) {
@@ -533,29 +534,51 @@ std::optional<DevelopedCrossBendOpening> certifiedOpening(const CrossBendOpening
     const auto output = joinedContour(innerFlange, mid.curve, tolerance);
     if (output.IsNull())
         return {};
-    const auto chordError = tolerance / 32;
-    const auto reference = checkedPolyline(mid.curve, mid.axial, chordError, stop);
-    if (reference.size() < 2)
-        return {};
+    std::array<DevelopedRim, 2> originalRims;
     for (std::size_t side = 0; side < opening.bendRims.size(); ++side) {
         const auto &rim = opening.bendRims[side];
         const auto &skin = opening.bendSkins[side];
         const auto check = cylindricalRim(rim, skin, *owners->bend, origin, tolerance);
         if (check.curve.IsNull() || std::abs(check.scale - mid.scale) > joinLimit)
             return {};
-        const auto original = checkedPolyline(check.curve, mid.axial, chordError, stop);
-        if (original.size() < 2)
-            return {};
-        const auto radius = BRepAdaptor_Surface(skin, false).Cylinder().Radius();
-        // Reverse development preserves the axial distance, while the
-        // circumferential distance may stretch at the outer surface.
-        const double stretch = std::max(1., radius / mid.scale);
-        const auto error = stretch * (polylineDeviation(reference, original, chordError) +
-                                      BRep_Tool::Tolerance(section->edge)) +
-                           BRep_Tool::Tolerance(rim);
-        if (!std::isfinite(error) || error > tolerance)
-            return {};
+        originalRims[side] = check;
     }
+    enum class Proof { Verified, Refine, Failed };
+    const auto prove = [&](double chordError) {
+        const auto reference = checkedPolyline(mid.curve, mid.axial, chordError, stop);
+        if (reference.size() < 2)
+            return Proof::Failed;
+        auto result = Proof::Verified;
+        for (std::size_t side = 0; side < originalRims.size(); ++side) {
+            const auto original =
+                checkedPolyline(originalRims[side].curve, mid.axial, chordError, stop);
+            if (original.size() < 2)
+                return Proof::Failed;
+            const auto radius =
+                BRepAdaptor_Surface(opening.bendSkins[side], false).Cylinder().Radius();
+            // Reverse development preserves axial distance and may stretch circumferential
+            // distance.
+            const double stretch = std::max(1., radius / mid.scale);
+            const double edgeError = stretch * BRep_Tool::Tolerance(section->edge) +
+                                     BRep_Tool::Tolerance(opening.bendRims[side]);
+            const double error =
+                stretch * polylineDeviation(reference, original, chordError) + edgeError;
+            if (!std::isfinite(error))
+                return Proof::Failed;
+            if (error <= tolerance)
+                continue;
+            // The two chords can overstate the actual deviation by 2h, and the bound
+            // adds another 2h. A tighter subdivision can remove at most that margin.
+            if (std::max(edgeError, error - 4 * chordError * stretch) > tolerance)
+                return Proof::Failed;
+            result = Proof::Refine;
+        }
+        return result;
+    };
+    const auto proof = prove(tolerance / 32);
+    if (proof == Proof::Failed ||
+        (proof == Proof::Refine && prove(tolerance / 48) != Proof::Verified))
+        return {};
     return DevelopedCrossBendOpening{
         output, commonFlangeCircle(innerFlange, outerFlange, tolerance), owners->bend->bendIndex};
 }

@@ -1,14 +1,18 @@
 #include "BendFixtures.h"
 #include "FlatCutProfileBuilder.h"
+#include "ShapeVolumeDifference.h"
+#include "SheetGeometry.h"
 #include "TrayFixtures.h"
 #include "bending/cad/BendingDrawingBuilder.h"
 #include "bending/cad/FlatPatternBuilder.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/cad/StepImporter.h"
+#include "bending/cad/occt/DocumentAccess.h"
 #include "bending/cad/occt/FlatPatternAccess.h"
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepAlgoAPI_Splitter.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
@@ -21,8 +25,12 @@
 #include <Geom_Line.hxx>
 #include <STEPControl_Writer.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
+#include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_ListOfShape.hxx>
+#include <TopoDS_Iterator.hxx>
+#include <TopoDS_Solid.hxx>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -52,6 +60,117 @@ application::FlatPatternPtr build(application::DocumentPtr d,
         throw std::runtime_error(e->detail);
     return std::get<application::FlatPatternPtr>(result);
 }
+
+void coplanarBendEnd(const std::filesystem::path &folder) {
+    const auto stock = fixtures::bentStrip();
+    const auto splitCap = [&](const TopoDS_Shape &seam) {
+        TopTools_ListOfShape arguments, tools;
+        arguments.Append(stock);
+        tools.Append(seam);
+        BRepAlgoAPI_Splitter split;
+        split.SetArguments(arguments);
+        split.SetTools(tools);
+        split.SetNonDestructive(true);
+        split.Build();
+        check(split.IsDone() && !split.HasErrors() && BRepCheck_Analyzer(split.Shape()).IsValid(),
+              "Could not split the planar bend cap");
+        return split.Shape();
+    };
+    const auto straight = load(stock, folder / "coplanar-cap-reference.step");
+    // Both cylinders still share the main cap, but only the outer cylinder touches its extra face.
+    const auto chord = BRepBuilderAPI_MakeEdge(fixtures::polar(6., std::numbers::pi / 6),
+                                               fixtures::polar(6., std::numbers::pi / 3))
+                           .Edge();
+    const auto split = load(splitCap(chord), folder / "coplanar-cap-split.step");
+    const auto &native = static_cast<const cad::CadDocument &>(*split);
+    check(
+        split->metadata().faceCount == straight->metadata().faceCount + 1 &&
+            cad::sameVolumeWithin(stock, cad::OcctDocumentAccess::shape(native), 1.e-6, 1.e-6, {}),
+        "Imprinting the cap seam changed the material or was lost on STEP import");
+    const auto &bends = split->metadata().bendAnalysis.bends;
+    check(bends.size() == 1 && !bends.front().trimmedEnds &&
+              std::abs(bends.front().lengthMm - 80.) < 1.e-5 &&
+              std::abs(bends.front().minimumStraightLengthMm - 80.) < 1.e-5,
+          "Splitting a planar cap changed the bend or its support interval");
+    const auto expected = build(straight);
+    const auto actual = build(split);
+    const auto footprint = [](const application::FlatPattern &flat) {
+        const auto &bounds = flat.info().bounds;
+        std::array sides{bounds.maximum.x - bounds.minimum.x, bounds.maximum.y - bounds.minimum.y};
+        std::ranges::sort(sides);
+        return sides;
+    };
+    const auto [width, length] = footprint(*actual);
+    const auto [expectedWidth, expectedLength] = footprint(*expected);
+    check(actual->info().cutProfile && actual->info().cutProfile->loops.size() == 1 &&
+              std::abs(width - expectedWidth) < 1.e-5 && std::abs(length - expectedLength) < 1.e-5,
+          "The split cap changed the developed cut contour");
+
+    // An axial cap plane alone cannot prove a connection between the two cylinders.
+    BRepBuilderAPI_MakeWire separated;
+    separated.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(5., -30., 0.), gp_Pnt(5., 0., 0.)).Edge());
+    separated.Add(
+        BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(fixtures::polar(5., 0.),
+                                                   fixtures::polar(5., std::numbers::pi / 4),
+                                                   fixtures::polar(5., std::numbers::pi / 2))
+                                    .Value())
+            .Edge());
+    separated.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0., 5., 0.), gp_Pnt(-30., 5., 0.)).Edge());
+    const auto noSharedCap =
+        load(splitCap(separated.Wire()), folder / "coplanar-cap-disjoint.step");
+    check(noSharedCap->metadata().faceCount == straight->metadata().faceCount + 1 &&
+              noSharedCap->metadata().bendAnalysis.bends.empty(),
+          "Disconnected cap faces were accepted from plane coincidence alone");
+}
+
+void fullPairedWallForSimulation(const std::filesystem::path &folder) {
+    TopoDS_Shape folded = BRepPrimAPI_MakeBox(120., 80., 2.).Shape();
+    const std::array parts{fixtures::traySide({10, 0, 0}, {1, 0, 0}, {0, -1, 0}, 110.),
+                           fixtures::traySide({0, 10, 0}, {0, 1, 0}, {-1, 0, 0}, 70.),
+                           BRepPrimAPI_MakeBox(gp_Pnt(-2., -4., 10.), 12., 2., 6.).Shape(),
+                           BRepPrimAPI_MakeBox(gp_Pnt(-4., -6., 8.), 2., 16., 10.).Shape()};
+    for (const auto &part : parts)
+        folded = BRepAlgoAPI_Fuse(folded, part).Shape();
+    ShapeUpgrade_UnifySameDomain unify(folded, true, true, true);
+    unify.Build();
+    TopExp_Explorer shells(unify.Shape(), TopAbs_SHELL);
+    check(shells.More(), "The touching flanges must form a shell");
+    std::vector<TopoDS_Shape> faces;
+    for (TopoDS_Iterator i(shells.Current()); i.More(); i.Next())
+        faces.push_back(i.Value());
+
+    // Enumerate the partly hidden skin before its full counterpart.
+    const BRep_Builder builder;
+    TopoDS_Shell reversedFaces;
+    builder.MakeShell(reversedFaces);
+    for (auto at = faces.rbegin(); at != faces.rend(); ++at)
+        builder.Add(reversedFaces, *at);
+    reversedFaces.Closed(true);
+    TopoDS_Solid solid;
+    builder.MakeSolid(solid);
+    builder.Add(solid, reversedFaces);
+    check(BRepCheck_Analyzer(solid).IsValid(), "Invalid touching-flange fixture");
+    const auto doc = load(solid, folder / "touching-flanges.step");
+    const auto result = cad::prepareSheetGeometry(doc, {});
+    const auto *prepared = std::get_if<cad::VerifiedSheetGeometry>(&result);
+    check(prepared && prepared->source == doc && prepared->layout->walls.size() == 3 &&
+              prepared->layout->bends.size() == 2,
+          "The touching flanges could not be separated into complete walls and bends");
+
+    const auto &native = static_cast<const cad::CadDocument &>(*doc);
+    TopTools_IndexedMapOfShape importedFaces;
+    TopExp::MapShapes(cad::OcctDocumentAccess::simulationShape(native), TopAbs_FACE, importedFaces);
+    const bool recoveredWall = std::ranges::any_of(prepared->layout->walls, [&](const auto &wall) {
+        GProp_GProps first, second, material;
+        BRepGProp::SurfaceProperties(importedFaces(wall.faces[0]), first);
+        BRepGProp::SurfaceProperties(importedFaces(wall.faces[1]), second);
+        BRepGProp::VolumeProperties(wall.solid, material);
+        return std::abs(second.Mass() - first.Mass() - 12.) < 1.e-5 &&
+               std::abs(material.Mass() - 2. * second.Mass()) < 1.e-5;
+    });
+    check(recoveredWall, "The partly hidden wall was not reconstructed from the full skin");
+}
+
 double displayVolume(const application::FlatPattern &flat) {
     double volume = 0;
     for (TopExp_Explorer e(cad::OcctFlatPatternAccess::shape(flat), TopAbs_FACE); e.More();
@@ -672,6 +791,12 @@ void ignoredCutouts(const std::filesystem::path &folder) {
     check(blind->info().cutProfile && blind->info().cutProfile->blindOpenings == 1 &&
               blind->info().cutProfile->loops.size() == 1,
           "A blind opening was exported as a through cut");
+    GProp_GProps blindStock;
+    BRepGProp::VolumeProperties(cad::OcctFlatPatternAccess::geometry(*blind), blindStock);
+    check(cad::OcctFlatPatternAccess::openingContours(*blind).size() == 1 &&
+              std::abs(std::abs(blindStock.Mass()) - displayVolume(*blind) -
+                       2 * std::numbers::pi * 1.5 * 1.5) < 1.,
+          "The displayed blank filled the blind pocket or cut it through");
     GProp_GProps props;
     BRepGProp::VolumeProperties(cad::OcctFlatPatternAccess::geometry(*flat), props);
     const double cutVolume = 55.5 * std::numbers::pi;
@@ -964,6 +1089,8 @@ int main(int argc, char **argv) {
         trayPatterns(folder);
         treePatterns(folder);
         cyclicReliefPattern(folder);
+        coplanarBendEnd(folder);
+        fullPairedWallForSimulation(folder);
         coplanarWallPattern(folder);
         splitLinkPattern(folder);
         linearCutJoin();

@@ -14,6 +14,7 @@ class ProcessNavigationBar final : public QToolBar {
   public:
     explicit ProcessNavigationBar(QAction &drawing, QAction &dxf, QWidget *parent = nullptr);
     void setCurrentStage(int stage);
+    void setStageEnabled(int stage, bool enabled);
     void setStageStatus(int stage, const QString &status);
 
   signals:

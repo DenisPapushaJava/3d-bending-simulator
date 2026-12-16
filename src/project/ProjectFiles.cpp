@@ -3,6 +3,7 @@
 #include "ProjectDxfCbor.h"
 #include "ToolJson.h"
 
+#include <QCborArray>
 #include <QCborMap>
 #include <QCborValue>
 
@@ -13,6 +14,8 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include <utility>
 
@@ -22,6 +25,7 @@ using namespace application;
 constexpr qint64 maximumProjectBytes = 92 * 1024 * 1024;
 constexpr int compactProjectVersion = 20;
 constexpr int sheetProfileProjectVersion = 21;
+constexpr int axialReliefProjectVersion = 22;
 const QByteArray projectSignature("BENDSIM\0", 8);
 QCborMap dxfInputs(const QCborMap &manifest) {
     const auto source = manifest.value(QStringLiteral("source")).toMap();
@@ -132,6 +136,218 @@ std::filesystem::path nativePath(const QString &path) {
 #else
     return std::filesystem::path(path.toUtf8().toStdString());
 #endif
+}
+bool validStepName(const QString &name) {
+    const auto suffix = qtPath(nativePath(name).extension()).toLower();
+    return !name.isEmpty() && !name.contains(QLatin1Char('/')) &&
+           !name.contains(QLatin1Char('\\')) && !name.contains(QChar(0)) &&
+           (suffix == QStringLiteral(".step") || suffix == QStringLiteral(".stp"));
+}
+QString cutoutModeName(BendRadiusCutoutMode mode) {
+    switch (mode) {
+    case BendRadiusCutoutMode::PreserveContour:
+        return QStringLiteral("preserve-contour");
+    case BendRadiusCutoutMode::NominalCircles:
+        return QStringLiteral("nominal-circles");
+    }
+    return {};
+}
+bool validRadiusTargets(const std::vector<std::optional<double>> &radii) {
+    return !radii.empty() && radii.size() <= maximumSheetBends &&
+           std::any_of(radii.begin(), radii.end(),
+                       [](const auto &radius) { return radius.has_value(); }) &&
+           std::all_of(radii.begin(), radii.end(), [](const auto &radius) {
+               return !radius || (std::isfinite(*radius) && *radius > 0. && *radius <= 1.e6);
+           });
+}
+template <class LengthAt>
+bool validRadiusRelief(const BendRadiusAxialRelief &relief, std::size_t bendCount,
+                       LengthAt bendLength) {
+    if (!std::isfinite(relief.clearanceMm) || relief.clearanceMm <= 0. ||
+        !std::isfinite(relief.supportMm) || relief.supportMm <= 0. ||
+        relief.axialInsetsMm.size() != bendCount)
+        return false;
+    bool hasInset = false;
+    for (std::size_t i = 0; i < bendCount; ++i) {
+        const auto &[start, end] = relief.axialInsetsMm[i];
+        if (!std::isfinite(start) || !std::isfinite(end) || start < 0. || end < 0. ||
+            !(start + end < bendLength(i)))
+            return false;
+        hasInset |= start > 0. || end > 0.;
+    }
+    return hasInset;
+}
+QCborMap radiusReliefRecord(const BendRadiusAxialRelief &relief) {
+    QCborArray insets;
+    for (const auto &[start, end] : relief.axialInsetsMm)
+        insets.append(QCborArray{start, end});
+    return {{QStringLiteral("clearanceMm"), relief.clearanceMm},
+            {QStringLiteral("supportMm"), relief.supportMm},
+            {QStringLiteral("axialInsetsMm"), insets}};
+}
+std::optional<BendRadiusAxialRelief> readRadiusRelief(const QCborValue &value,
+                                                      const std::vector<BendPreparation> &anchors) {
+    constexpr double invalidNumber = std::numeric_limits<double>::quiet_NaN();
+    const auto map = value.toMap();
+    const auto storedInsets = map.value(QStringLiteral("axialInsetsMm"));
+    const auto insets = storedInsets.toArray();
+    if (map.size() != 3 || !storedInsets.isArray() ||
+        insets.size() != static_cast<qsizetype>(anchors.size()))
+        return {};
+    BendRadiusAxialRelief relief{map.value(QStringLiteral("clearanceMm")).toDouble(invalidNumber),
+                                 map.value(QStringLiteral("supportMm")).toDouble(invalidNumber),
+                                 {}};
+    relief.axialInsetsMm.reserve(anchors.size());
+    for (const auto entry : insets) {
+        const auto pair = entry.toArray();
+        if (pair.size() != 2)
+            return {};
+        relief.axialInsetsMm.push_back(
+            {pair.at(0).toDouble(invalidNumber), pair.at(1).toDouble(invalidNumber)});
+    }
+    if (!validRadiusRelief(relief, anchors.size(),
+                           [&](std::size_t i) { return anchors[i].anchor.lengthMm; }))
+        return {};
+    return relief;
+}
+bool completeRadiusReliefBindings(const DocumentMetadata &metadata) {
+    const auto &recipe = metadata.appliedBendRadius;
+    if (!recipe || !recipe->axialRelief)
+        return true;
+    const auto count = recipe->radii.size();
+    const auto &bindings = metadata.radiusSourceBends;
+    if (bindings.size() != count)
+        return false;
+    std::vector<bool> matched(count);
+    for (const auto index : bindings) {
+        if (!index || *index >= count || matched[*index])
+            return false;
+        matched[*index] = true;
+    }
+    return true;
+}
+QByteArray radiusRecipeHash(const QCborMap &fields, const QByteArray &activeStepHash,
+                            const QCborMap &parameters) {
+    constexpr QCborValue::EncodingOptions encoding{QCborValue::SortKeysInMaps,
+                                                   QCborValue::UseIntegers};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(activeStepHash);
+    hash.addData(QCborValue(fields).toCbor(encoding));
+    if (fields.value(QStringLiteral("cutoutMode")).toString() ==
+        cutoutModeName(BendRadiusCutoutMode::NominalCircles))
+        hash.addData(QCborValue(parameters).toCbor(encoding));
+    return hash.result().toHex();
+}
+QCborMap bendRadiusRecipeRecord(const AppliedBendRadius &recipe, const QByteArray &activeStepHash,
+                                const QCborMap &parameters) {
+    const auto original = recipe.source->sourceStep();
+    const auto bytes =
+        QByteArray::fromRawData(original.data(), static_cast<qsizetype>(original.size()));
+    QCborArray radii;
+    for (const auto radius : recipe.radii)
+        radii.append(radius ? QCborValue(*radius) : QCborValue(QCborValue::Null));
+    QCborArray originalBends;
+    for (const auto &bend : recipe.source->metadata().bendAnalysis.bends) {
+        originalBends.append(QCborArray{
+            bend.axisStart.x, bend.axisStart.y, bend.axisStart.z, bend.axisEnd.x, bend.axisEnd.y,
+            bend.axisEnd.z, bend.angleRadians, bend.innerRadiusMm, bend.thicknessMm, bend.lengthMm,
+            bend.trimmedEnds, bend.minimumStraightLengthMm});
+    }
+    QCborMap record{
+        {QStringLiteral("name"), qtPath(recipe.source->metadata().sourcePath.filename())},
+        {QStringLiteral("sha256"),
+         QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())},
+        {QStringLiteral("radiiMm"), radii},
+        {QStringLiteral("originalBends"), originalBends},
+        {QStringLiteral("cutoutMode"), cutoutModeName(recipe.mode)}};
+    if (recipe.axialRelief)
+        record.insert(QStringLiteral("axialRelief"), radiusReliefRecord(*recipe.axialRelief));
+    record.insert(QStringLiteral("recipeSha256"),
+                  QString::fromLatin1(radiusRecipeHash(record, activeStepHash, parameters)));
+    record.insert(QStringLiteral("data"), bytes);
+    return record;
+}
+struct SavedBendRadiusRecipe {
+    QString sourceName;
+    QByteArray sourceBytes;
+    std::vector<std::optional<double>> radii;
+    std::vector<BendPreparation> anchors;
+    BendRadiusCutoutMode mode;
+    std::optional<BendRadiusAxialRelief> axialRelief;
+};
+std::optional<SavedBendRadiusRecipe> readBendRadiusRecipe(const QCborValue &value,
+                                                          const QByteArray &activeStepHash,
+                                                          const QCborMap &parameters) {
+    if (!value.isMap())
+        return {};
+    auto fields = value.toMap();
+    const auto data = fields.take(QStringLiteral("data"));
+    const auto recipeSha = fields.take(QStringLiteral("recipeSha256")).toString();
+    const auto name = fields.value(QStringLiteral("name")).toString();
+    const auto sourceSha = fields.value(QStringLiteral("sha256")).toString();
+    const auto storedRadii = fields.value(QStringLiteral("radiiMm"));
+    const auto radiusValues = storedRadii.toArray();
+    const auto storedBends = fields.value(QStringLiteral("originalBends"));
+    const auto originalBends = storedBends.toArray();
+    const auto modeName = fields.value(QStringLiteral("cutoutMode")).toString();
+    const auto storedRelief = fields.value(QStringLiteral("axialRelief"));
+    constexpr qsizetype sha256HexLength = 64;
+    if (fields.size() != (storedRelief.isUndefined() ? 5 : 6) || !data.isByteArray() ||
+        recipeSha.size() != sha256HexLength || sourceSha.size() != sha256HexLength ||
+        !validStepName(name) || !storedRadii.isArray() ||
+        radiusValues.size() > static_cast<qsizetype>(maximumSheetBends) || !storedBends.isArray() ||
+        originalBends.size() != radiusValues.size() ||
+        (modeName != cutoutModeName(BendRadiusCutoutMode::PreserveContour) &&
+         modeName != cutoutModeName(BendRadiusCutoutMode::NominalCircles)))
+        return {};
+    const auto bytes = data.toByteArray();
+    if (bytes.isEmpty() ||
+        static_cast<std::size_t>(bytes.size()) > cad::StepImporter::maximumSourceBytes ||
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() != sourceSha.toLatin1())
+        return {};
+    std::vector<std::optional<double>> radii;
+    radii.reserve(static_cast<std::size_t>(radiusValues.size()));
+    for (const auto radius : radiusValues) {
+        if (radius.isNull())
+            radii.push_back(std::nullopt);
+        else if (radius.isInteger() || radius.isDouble())
+            radii.push_back(radius.toDouble());
+        else
+            return {};
+    }
+    std::vector<BendPreparation> anchors;
+    anchors.reserve(radii.size());
+    constexpr double invalidNumber = std::numeric_limits<double>::quiet_NaN();
+    for (const auto value : originalBends) {
+        const auto row = value.toArray();
+        if (row.size() != 12 || !row.at(10).isBool())
+            return {};
+        const auto number = [&](qsizetype index) { return row.at(index).toDouble(invalidNumber); };
+        BendAnchor anchor{{number(0), number(1), number(2)},
+                          {number(3), number(4), number(5)},
+                          number(6),
+                          number(7),
+                          number(8),
+                          number(9),
+                          row.at(10).toBool(),
+                          number(11)};
+        anchors.push_back({"radius-" + std::to_string(anchors.size()), anchor, BendReview::Pending,
+                           std::nullopt});
+    }
+    if (!validRadiusTargets(radii) || !validBendPreparations(anchors) ||
+        recipeSha.toLatin1() != radiusRecipeHash(fields, activeStepHash, parameters))
+        return {};
+    std::optional<BendRadiusAxialRelief> axialRelief;
+    if (!storedRelief.isUndefined()) {
+        axialRelief = readRadiusRelief(storedRelief, anchors);
+        if (!axialRelief)
+            return {};
+    }
+    const auto mode = modeName == cutoutModeName(BendRadiusCutoutMode::NominalCircles)
+                          ? BendRadiusCutoutMode::NominalCircles
+                          : BendRadiusCutoutMode::PreserveContour;
+    return SavedBendRadiusRecipe{
+        name, bytes, std::move(radii), std::move(anchors), mode, std::move(axialRelief)};
 }
 ImportError invalid(const char *message) {
     return {ImportErrorCode::InvalidProject, message, {}};
@@ -449,6 +665,8 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
     const bool compact = bytes.startsWith(projectSignature);
     QJsonObject root;
     QByteArray sourceBytes;
+    QCborValue savedRadiusRecipe(QCborValue::Undefined);
+    QCborMap savedRadiusParameters;
     QCborMap cachedDxfInputs;
     QCborValue cachedDxf;
     if (compact) {
@@ -465,6 +683,9 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
         if (!data.isByteArray())
             return invalid("Missing binary STEP snapshot");
         sourceBytes = data.toByteArray();
+        savedRadiusRecipe = source.take(QStringLiteral("bendRadiusRecipe"));
+        if (!savedRadiusRecipe.isUndefined())
+            savedRadiusParameters = manifest.value(QStringLiteral("parameters")).toMap();
         manifest.insert(QStringLiteral("source"), source);
         cachedDxf = manifest.take(QStringLiteral("dxf"));
         if (cachedDxf.isMap())
@@ -480,10 +701,10 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
     if (root.value(QStringLiteral("format")).toString() != QStringLiteral("3d-bending-simulator"))
         return invalid("Unknown project format");
     const int version = root.value(QStringLiteral("version")).toInt();
-    if (version < 1 || version > sheetProfileProjectVersion ||
+    if (version < 1 || version > axialReliefProjectVersion ||
         compact != (version >= compactProjectVersion))
         return ImportError{ImportErrorCode::UnsupportedProjectVersion,
-                           "Supported project versions are 1 through 21",
+                           "Supported project versions are 1 through 22",
                            {}};
     if (root.value(QStringLiteral("units")).toString() != QStringLiteral("mm") ||
         !root.value(QStringLiteral("source")).isObject() ||
@@ -492,11 +713,7 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
     }
     const auto source = root.value(QStringLiteral("source")).toObject();
     const auto name = source.value(QStringLiteral("name")).toString();
-    const auto suffix = qtPath(nativePath(name).extension()).toLower();
-    if (name.isEmpty() || name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\')) ||
-        name.contains(QChar(0)) ||
-        (suffix != QStringLiteral(".step") && suffix != QStringLiteral(".stp")) ||
-        (!compact && !source.value(QStringLiteral("data")).isString()) ||
+    if (!validStepName(name) || (!compact && !source.value(QStringLiteral("data")).isString()) ||
         !source.value(QStringLiteral("sha256")).isString()) {
         return invalid("Invalid embedded STEP description");
     }
@@ -516,6 +733,22 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
     const auto recipe = source.value(QStringLiteral("profile"));
     const auto profileHash = source.value(QStringLiteral("profileSha256"));
     const auto radiusPolicy = source.value(QStringLiteral("profileRadiusPolicy"));
+    const auto radiusVariant = source.value(QStringLiteral("bendRadiusVariant"));
+    const bool requiresAxialRelief = version == axialReliefProjectVersion;
+    if (!radiusVariant.isUndefined() &&
+        ((!requiresAxialRelief && version != compactProjectVersion) || !radiusVariant.isBool()))
+        return invalid("Invalid bend radius variant marker");
+    if (source.contains(QStringLiteral("bendRadiusRecipe")) ||
+        (!savedRadiusRecipe.isUndefined() && !radiusVariant.toBool()))
+        return invalid("Unexpected bend radius recipe");
+    std::optional<SavedBendRadiusRecipe> radiusRecipe;
+    if (!savedRadiusRecipe.isUndefined()) {
+        radiusRecipe = readBendRadiusRecipe(savedRadiusRecipe, stepHash, savedRadiusParameters);
+        if (!radiusRecipe)
+            return invalid("Invalid bend radius recipe or its binding to the active STEP");
+    }
+    if (requiresAxialRelief && (!radiusRecipe || !radiusRecipe->axialRelief))
+        return invalid("This project version requires a checked axial relief recipe");
     std::optional<core::SheetProfile> profile;
     double sheetProfileOrientationRadians = 0.;
     std::optional<core::PreferredDieGroove> preferredDieGroove;
@@ -608,13 +841,64 @@ ImportResult ProjectFiles::load(const std::filesystem::path &path, std::stop_tok
         return invalid("Version 1 cannot contain bend preparations");
     }
     const auto absolute = std::filesystem::absolute(path).lexically_normal();
-    auto loaded =
-        importer_.readBytes(sourceBytes.toStdString(), absolute.parent_path() / nativePath(name),
-                            stop, progress, std::move(profile));
+    const auto logicalPath = absolute.parent_path() / nativePath(name);
+    std::shared_ptr<const AppliedBendRadius> appliedRadius;
+    if (radiusRecipe) {
+        const auto originalPath = absolute.parent_path() / nativePath(radiusRecipe->sourceName);
+        auto original =
+            importer_.readBytes(radiusRecipe->sourceBytes.toStdString(), originalPath, stop);
+        if (auto *error = std::get_if<cad::StepImportError>(&original))
+            return std::move(*error);
+        DocumentPtr baseline(
+            std::move(std::get<std::unique_ptr<const cad::CadDocument>>(original)));
+        const auto &baselineMetadata = baseline->metadata();
+        if (baselineMetadata.confirmedTubeProfile ||
+            baselineMetadata.bendAnalysis.status != BendRecognitionStatus::Completed ||
+            baselineMetadata.bendAnalysis.bends.size() != radiusRecipe->radii.size())
+            return invalid("Bend radius targets do not match the original STEP");
+        const auto bindings =
+            restoreBendPreparations(baselineMetadata.bendAnalysis, radiusRecipe->anchors);
+        std::vector<std::optional<double>> radii;
+        if (!bindings.unresolved.empty())
+            return invalid("Bend radius targets do not match the original STEP");
+        radii.reserve(bindings.byRecognizedBend.size());
+        std::optional<BendRadiusAxialRelief> axialRelief;
+        if (const auto &saved = radiusRecipe->axialRelief) {
+            axialRelief.emplace(BendRadiusAxialRelief{saved->clearanceMm, saved->supportMm, {}});
+            axialRelief->axialInsetsMm.reserve(bindings.byRecognizedBend.size());
+        }
+        for (std::size_t i = 0; i < bindings.byRecognizedBend.size(); ++i) {
+            const auto index = bindings.byRecognizedBend[i];
+            if (!index || *index >= radiusRecipe->radii.size())
+                return invalid("Bend radius targets do not match the original STEP");
+            radii.push_back(radiusRecipe->radii[*index]);
+            if (axialRelief) {
+                auto insets = radiusRecipe->axialRelief->axialInsetsMm[*index];
+                const auto &anchor = radiusRecipe->anchors[*index].anchor;
+                const auto &start = baselineMetadata.bendAnalysis.bends[i].axisStart;
+                const auto distance = [&](const PointMm &endpoint) {
+                    return std::hypot(start.x - endpoint.x, start.y - endpoint.y,
+                                      start.z - endpoint.z);
+                };
+                if (distance(anchor.axisEnd) < distance(anchor.axisStart))
+                    std::swap(insets[0], insets[1]);
+                axialRelief->axialInsetsMm.push_back(insets);
+            }
+        }
+        appliedRadius = std::make_shared<const AppliedBendRadius>(AppliedBendRadius{
+            std::move(baseline), std::move(radii), radiusRecipe->mode, std::move(axialRelief)});
+    }
+    auto loaded = radiusVariant.toBool()
+                      ? importer_.readBendRadiusVariant(sourceBytes.toStdString(), logicalPath,
+                                                        stop, progress, std::move(appliedRadius))
+                      : importer_.readBytes(sourceBytes.toStdString(), logicalPath, stop, progress,
+                                            std::move(profile));
     if (auto *error = std::get_if<cad::StepImportError>(&loaded)) {
         return std::move(*error);
     }
     DocumentPtr document(std::move(std::get<std::unique_ptr<const cad::CadDocument>>(loaded)));
+    if (!completeRadiusReliefBindings(document->metadata()))
+        return invalid("Axial relief does not match the bends in the active STEP");
     if (manual && rejected(*manual, document->metadata().thickness)) {
         return invalid("Saved thickness conflicts with embedded geometry");
     }
@@ -643,11 +927,15 @@ std::optional<std::string> ProjectFiles::save(
         return "Project filename must end with .bend";
     }
     const auto &profile = document.metadata().sheetProfile;
+    const bool bendRadiusVariant = document.metadata().bendRadiusVariant;
+    const auto &appliedRadius = document.metadata().appliedBendRadius;
     const auto &radiusPolicy =
         profile && !sheetProfileRadiusPolicy ? profile->radiusPolicy : sheetProfileRadiusPolicy;
     if (profile && (manualThicknessMm || !std::holds_alternative<core::SheetProfileGeometry>(
                                              core::buildSheetProfile(*profile))))
         return "Invalid drawn profile or its thickness";
+    if (profile && bendRadiusVariant)
+        return "Drawn profile cannot be saved as an imported bend radius variant";
     if (manualThicknessMm && rejected(*manualThicknessMm, document.metadata().thickness)) {
         return "Thickness conflicts with geometry";
     }
@@ -662,6 +950,32 @@ std::optional<std::string> ProjectFiles::save(
     const auto source = document.sourceStep();
     if (source.empty() || source.size() > cad::StepImporter::maximumSourceBytes) {
         return "Document has no supported STEP snapshot";
+    }
+    if (appliedRadius) {
+        if (!bendRadiusVariant || !appliedRadius->source ||
+            appliedRadius->source.get() == &document || !validRadiusTargets(appliedRadius->radii) ||
+            cutoutModeName(appliedRadius->mode).isEmpty())
+            return "Invalid bend radius recipe";
+        const auto &baseline = *appliedRadius->source;
+        const auto &baselineMetadata = baseline.metadata();
+        const auto originalSize = baseline.sourceStep().size();
+        if (baselineMetadata.sheetProfile || baselineMetadata.appliedBendRadius ||
+            baselineMetadata.confirmedTubeProfile ||
+            baselineMetadata.bendAnalysis.status != BendRecognitionStatus::Completed ||
+            appliedRadius->radii.size() != baselineMetadata.bendAnalysis.bends.size() ||
+            !validStepName(qtPath(baselineMetadata.sourcePath.filename())) || originalSize == 0 ||
+            originalSize > cad::StepImporter::maximumSourceBytes)
+            return "Invalid original STEP for bend radius recipe";
+        const auto &originalBends = baselineMetadata.bendAnalysis.bends;
+        if (appliedRadius->axialRelief &&
+            !validRadiusRelief(*appliedRadius->axialRelief, originalBends.size(),
+                               [&](std::size_t i) { return originalBends[i].lengthMm; }))
+            return "Invalid axial relief for bend radius recipe";
+        if (!completeRadiusReliefBindings(document.metadata()))
+            return "Axial relief does not match the bends in the active STEP";
+        if (source.size() + originalSize >
+            static_cast<std::size_t>(maximumProjectBytes - projectSignature.size()))
+            return "Project exceeds size limit";
     }
     if (stop.stop_requested()) {
         return "Save cancelled";
@@ -686,6 +1000,8 @@ std::optional<std::string> ProjectFiles::save(
     QJsonObject modelDescription{
         {QStringLiteral("name"), qtPath(document.metadata().sourcePath.filename())},
         {QStringLiteral("sha256"), QString::fromLatin1(stepHash)}};
+    if (bendRadiusVariant)
+        modelDescription.insert(QStringLiteral("bendRadiusVariant"), true);
     if (profile) {
         modelDescription.insert(QStringLiteral("profile"), sheetProfileJson(*profile));
         modelDescription.insert(QStringLiteral("profileSha256"),
@@ -697,19 +1013,21 @@ std::optional<std::string> ProjectFiles::save(
             modelDescription.insert(QStringLiteral("profileOrientationRadians"),
                                     sheetProfileOrientationRadians);
     }
-    const QJsonObject root{
-        {QStringLiteral("format"), QStringLiteral("3d-bending-simulator")},
-        {QStringLiteral("version"), profile ? sheetProfileProjectVersion : compactProjectVersion},
-        {QStringLiteral("units"), QStringLiteral("mm")},
-        {QStringLiteral("source"), modelDescription},
-        {QStringLiteral("parameters"),
-         QJsonObject{{QStringLiteral("unfold"), unfoldJson},
-                     {QStringLiteral("manualThicknessMm"), manualThicknessMm
-                                                               ? QJsonValue(*manualThicknessMm)
-                                                               : QJsonValue(QJsonValue::Null)}}},
-        {QStringLiteral("bends"), prepared},
-        {QStringLiteral("toolAssignments"), assignments},
-        {QStringLiteral("drawing"), drawingSettingsJson(drawing)}};
+    const int version = appliedRadius && appliedRadius->axialRelief ? axialReliefProjectVersion
+                        : profile                                   ? sheetProfileProjectVersion
+                                                                    : compactProjectVersion;
+    const QJsonObject root{{QStringLiteral("format"), QStringLiteral("3d-bending-simulator")},
+                           {QStringLiteral("version"), version},
+                           {QStringLiteral("units"), QStringLiteral("mm")},
+                           {QStringLiteral("source"), modelDescription},
+                           {QStringLiteral("parameters"),
+                            QJsonObject{{QStringLiteral("unfold"), unfoldJson},
+                                        {QStringLiteral("manualThicknessMm"),
+                                         manualThicknessMm ? QJsonValue(*manualThicknessMm)
+                                                           : QJsonValue(QJsonValue::Null)}}},
+                           {QStringLiteral("bends"), prepared},
+                           {QStringLiteral("toolAssignments"), assignments},
+                           {QStringLiteral("drawing"), drawingSettingsJson(drawing)}};
     auto manifest = QCborMap::fromJsonObject(root);
     if (preferredDieGroove) {
         manifest.insert(
@@ -722,6 +1040,11 @@ std::optional<std::string> ProjectFiles::save(
         manifest.insert(QStringLiteral("dxf"), cache);
     auto model = manifest.value(QStringLiteral("source")).toMap();
     model.insert(QStringLiteral("data"), bytes);
+    if (appliedRadius) {
+        model.insert(QStringLiteral("bendRadiusRecipe"),
+                     bendRadiusRecipeRecord(*appliedRadius, stepHash,
+                                            manifest.value(QStringLiteral("parameters")).toMap()));
+    }
     manifest.insert(QStringLiteral("source"), model);
     auto encoded = QCborValue(manifest).toCbor();
     if (!cache.isEmpty() && encoded.size() > maximumProjectBytes - projectSignature.size()) {

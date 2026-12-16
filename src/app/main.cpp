@@ -1,4 +1,5 @@
 #include "bending/Version.h"
+#include "bending/cad/BendRadiusBuilder.h"
 #include "bending/cad/BendingDrawingBuilder.h"
 #include "bending/cad/FlatPatternBuilder.h"
 #include "bending/cad/Kernel.h"
@@ -231,6 +232,7 @@ int main(int argc, char *argv[]) {
     window.setDrawingBuilder(std::make_shared<bending::cad::BendingDrawingBuilder>());
     window.setFlatPatternBuilder(std::make_shared<bending::cad::FlatPatternBuilder>());
     window.setSheetProfileBuilder(std::make_shared<bending::cad::SheetProfileBuilder>());
+    window.setBendRadiusBuilder(std::make_shared<bending::cad::BendRadiusBuilder>());
     window.setUpdateClient(&updates);
     const bool hasFile = !parser.positionalArguments().isEmpty();
     if (hasFile) {

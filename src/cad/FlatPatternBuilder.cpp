@@ -12,6 +12,7 @@
 #include "SheetGeometry.h"
 #include "SheetOrientation.h"
 #include "TrimmedBend.h"
+#include "TrimmedBendRadius.h"
 #include "bending/application/BendPreparation.h"
 #include "bending/cad/CadDocument.h"
 #include "bending/cad/occt/DocumentAccess.h"
@@ -65,7 +66,13 @@ using namespace application;
 using Wall = std::array<std::size_t, 2>;
 class CadFlatPattern final : public FlatPattern {
   public:
-    DocumentPtr source;
+    CadFlatPattern(DocumentPtr document, const FlatPatternRequest &inputs)
+        : source(std::move(document)), request(inputs) {
+        data.settings = request.settings;
+    }
+
+    const DocumentPtr source;
+    const FlatPatternRequest request;
     FlatPatternInfo data;
     TopoDS_Shape display;
     TopoDS_Shape geometry;
@@ -558,6 +565,12 @@ bool OcctFlatPatternAccess::belongsTo(const FlatPattern &pattern, const Document
     const auto *native = dynamic_cast<const CadFlatPattern *>(&pattern);
     return native && native->source.get() == &document;
 }
+bool OcctFlatPatternAccess::matchesRequest(const FlatPattern &pattern, const Document &document,
+                                           const FlatPatternRequest &request) {
+    const auto *native = dynamic_cast<const CadFlatPattern *>(&pattern);
+    return native && native->source.get() == &document && native->request == request;
+}
+
 const TopoDS_Shape &OcctFlatPatternAccess::shape(const FlatPattern &p) {
     return dynamic_cast<const CadFlatPattern &>(p).display;
 }
@@ -669,9 +682,7 @@ static FlatPatternPtr buildPlanarCutStock(const std::shared_ptr<const CadDocumen
     origin.SetTranslation(gp_Vec(-box.minimum.x, -box.minimum.y, 0));
     const auto cutFace =
         TopoDS::Face(BRepBuilderAPI_Transform(profile, origin * profileToPlane, true).Shape());
-    auto result = std::make_shared<CadFlatPattern>();
-    result->source = document;
-    result->data.settings = request.settings;
+    auto result = std::make_shared<CadFlatPattern>(document, request);
     result->data.thicknessMm = thickness;
     result->data.bounds = {
         {0, 0, 0}, {box.maximum.x - box.minimum.x, box.maximum.y - box.minimum.y, thickness}};
@@ -931,10 +942,8 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
                                               gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0), gp_Dir(0, 1, 0)));
         std::vector<Wall> pending{root};
         std::vector<bool> used(bends.size());
-        auto result = std::make_shared<CadFlatPattern>();
+        auto result = std::make_shared<CadFlatPattern>(document, request);
         result->layout.usesJoinedWallFaces = joinedWallFaces;
-        result->source = document;
-        result->data.settings = request.settings;
         result->data.thicknessMm = t;
         result->data.cutoutsIgnored = cutoutsIgnored;
         if (repaired)
@@ -1267,9 +1276,9 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
                     require(volume(overlap) <= budget, "Bend sectors share material");
                 }
         }
-        TopoDS_Shape reconstruction = original;
         const double partitionTolerance = sourceCaps ? std::min(tolerance, .001) : tolerance;
-        const auto reconstructs = [&](bool allowEmptyDifference = false) {
+        const auto reconstructs = [&](const TopoDS_Shape &reconstruction,
+                                      bool allowEmptyDifference = false) {
             const double actualVolume = volume(reconstruction);
             if (!std::isfinite(actualVolume) || !std::isfinite(sourceVolume) || actualVolume <= 0 ||
                 sourceVolume <= 0)
@@ -1296,7 +1305,95 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
         };
         // A partition already requires the actual source walls; do not check
         // the temporary prism reconstruction that will be replaced below.
-        bool complete = !partitionedSectors && reconstructs();
+        bool prismReconstruction = !partitionedSectors && reconstructs(original);
+        if (!prismReconstruction && !nonRadialEnds && !partitionedSectors && !repaired &&
+            !joinedWallFaces) {
+            try {
+                std::vector<TopoDS_Shape> prisms;
+                prisms.reserve(regions.size());
+                for (const auto &region : regions)
+                    prisms.push_back(region.solid);
+                std::vector<TopoDS_Shape> replacementPatches(result->layout.walls.size());
+                constexpr double faceAreaBudget = 1.e-5;
+                bool hasAlternative = false;
+                for (std::size_t i = 0; i < result->layout.walls.size(); ++i) {
+                    cancelled(stop);
+                    const auto &wall = result->layout.walls[i];
+                    const auto first = face(faces, wall.faces[0]);
+                    const auto second = face(faces, wall.faces[1]);
+                    if (area(second) <= area(first) + faceAreaBudget)
+                        continue;
+                    // A wall that meets another flange can lose part of its exposed skin.
+                    // The opposite skin must cover every point of the original face.
+                    const auto firstPlane = plane(faces, wall.faces[0]);
+                    const auto secondPlane = plane(faces, wall.faces[1]);
+                    const gp_Vec normal(firstPlane.Axis().Direction());
+                    const auto toFirst =
+                        normal * gp_Vec(secondPlane.Location(), firstPlane.Location()).Dot(normal);
+                    gp_Trsf projection;
+                    projection.SetTranslation(toFirst);
+                    const auto projected =
+                        BRepBuilderAPI_Transform(second, projection, true).Shape();
+                    if (area(boolean<BRepAlgoAPI_Cut>(first, projected, tolerance, stop,
+                                                      "Paired wall skin coverage failed")) >
+                        faceAreaBudget)
+                        continue;
+                    const auto patch =
+                        BRepBuilderAPI_Transform(projected, placements.at(wall.faces), true)
+                            .Shape();
+                    const auto box = bounds(patch);
+                    require(std::max(std::abs(box.minimum.z), std::abs(box.maximum.z)) <= tolerance,
+                            "A wall placement is outside the common flat plane");
+                    prisms[wallRegions[i]] = extruded(second, toFirst);
+                    replacementPatches[i] = patch;
+                    hasAlternative = true;
+                }
+                if (hasAlternative) {
+                    TopoDS_Compound parts;
+                    builder.MakeCompound(parts);
+                    for (const auto &prism : prisms)
+                        builder.Add(parts, prism);
+                    // Preserve the volume check on separate regions, then compare the real
+                    // union so a shared seam cannot mask either directed difference.
+                    const double partsVolume = volume(parts);
+                    if (std::abs(partsVolume - sourceVolume) <= budget) {
+                        auto combined = prisms.front();
+                        for (std::size_t i = 1; i < prisms.size(); ++i)
+                            combined =
+                                boolean<BRepAlgoAPI_Fuse>(combined, prisms[i], partitionTolerance,
+                                                          stop, "Paired wall union failed");
+                        ShapeUpgrade_UnifySameDomain unify(combined, true, true, false);
+                        unify.SetSafeInputMode(true);
+                        unify.SetLinearTolerance(partitionTolerance);
+                        cancelled(stop);
+                        unify.Build();
+                        cancelled(stop);
+                        const auto unionShape = unify.Shape();
+                        TopTools_IndexedMapOfShape solids;
+                        TopExp::MapShapes(unionShape, TopAbs_SOLID, solids);
+                        prismReconstruction =
+                            solids.Extent() == 1 && BRepCheck_Analyzer(unionShape).IsValid() &&
+                            std::abs(partsVolume - volume(unionShape)) <= budget &&
+                            reconstructs(unionShape);
+                    }
+                    if (prismReconstruction) {
+                        for (std::size_t i = 0; i < replacementPatches.size(); ++i) {
+                            if (replacementPatches[i].IsNull())
+                                continue;
+                            const auto region = wallRegions[i];
+                            result->layout.walls[i].solid = prisms[region];
+                            regions[region].solid = prisms[region];
+                            patches[region] = replacementPatches[i];
+                        }
+                    }
+                }
+            } catch (const FlatPatternError &) {
+                cancelled(stop);
+            } catch (const Standard_Failure &) {
+                cancelled(stop);
+            }
+        }
+        bool complete = prismReconstruction;
         std::vector<TopoDS_Shape> wallPrisms;
         if ((!complete && nonRadialEnds) || partitionedSectors) {
             // An oblique cut may also bevel a rigid wall through its thickness.
@@ -1328,10 +1425,10 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
             // Source tolerances can leave coincident boundary fragments in
             // independent pieces. Compare their real union with the source;
             // never add the same material twice via compound volume sums.
-            reconstruction =
+            const auto reconstruction =
                 boolean<BRepAlgoAPI_Fuse>((*actual)[0], remainder, partitionTolerance, stop,
                                           "Wall/bend reconstruction union failed");
-            complete = reconstructs(true);
+            complete = reconstructs(reconstruction, true);
         }
         require(complete,
                 "The recognized walls and bends do not reconstruct the complete original solid");
@@ -1417,10 +1514,14 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
         // Separating neighbouring bend sectors can require isolating the real
         // walls even when they have constant sections. Prove each wall still
         // matches the prism that generated its cutting patch.
+        const auto &radiusRecipe = native->metadata().appliedBendRadius;
+        const bool nominalRadiusVariant =
+            radiusRecipe && radiusRecipe->mode == BendRadiusCutoutMode::NominalCircles;
         bool restoredOwnershipVerified = false;
-        if ((!repaired || !request.allowCrossBendCutouts) && !stop.stop_requested()) {
+        if ((!repaired || !request.allowCrossBendCutouts || nominalRadiusVariant) &&
+            !stop.stop_requested()) {
             try {
-                bool cutStock = !nonRadialEnds && reconstruction.IsSame(original);
+                bool cutStock = !nonRadialEnds && prismReconstruction;
                 if (!nonRadialEnds && !cutStock &&
                     wallPrisms.size() == result->layout.walls.size()) {
                     cutStock = true;
@@ -1460,8 +1561,9 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
                             result->sourceWallOwners, origin, t, tolerance, stop,
                             nonRadialEnds || repaired,
                             sourceCaps ? CutJoinPolicy::SplineLine : CutJoinPolicy::LinearOnly,
-                            (sourceCaps || repaired) ? &verifiedStock : nullptr,
-                            maximumInnerCutError, nominalCircles);
+                            {.face = cutoutsIgnored || sourceCaps ? &verifiedStock : nullptr,
+                             .prismaticOpeningsOnly = !sourceCaps && !repaired},
+                            maximumInnerCutError, nominalCircles, nominalRadiusVariant);
                 }
             } catch (const FlatPatternError &) {
                 // A failed section only affects the optional DXF.
@@ -1472,6 +1574,9 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
             }
         }
         cancelled(stop);
+        if (nominalRadiusVariant && (!result->data.cutProfile || verifiedStock.IsNull()))
+            return FlatPatternError{FlatPatternErrorCode::UnsupportedGeometry,
+                                    "Не удалось подтвердить круглые отверстия на заготовке."};
         if (repaired && !request.allowCrossBendCutouts && !result->data.cutProfile)
             return FlatPatternError{FlatPatternErrorCode::UnsupportedGeometry,
                                     "Could not verify the cut profile at the cross-bend openings",
@@ -1496,8 +1601,12 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
             }
             cancelled(stop);
         }
-        bool stockDisplay = !cutoutsIgnored;
-        if (cutoutsIgnored) {
+        bool stockDisplay = !cutoutsIgnored || nominalRadiusVariant;
+        if (nominalRadiusVariant) {
+            result->display = extruded(verifiedStock, gp_Vec(0, 0, t));
+            result->geometry = result->display;
+            result->data.bounds = bounds(result->display);
+        } else if (cutoutsIgnored) {
             try {
                 auto cutouts = flatCutoutDisplay(OcctDocumentAccess::shape(*native), regions,
                                                  gp_Vec(-box.minimum.x, -box.minimum.y, 0),
@@ -1563,6 +1672,16 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
                 builder.Add(display, line);
         }
         result->display = display;
+        if (!repaired && !native->metadata().sheetProfile && result->data.cutProfile &&
+            result->data.cutProfile->blindOpenings == 0) {
+            const auto &recognized = native->metadata().bendAnalysis.bends;
+            for (const auto &flatBend : result->data.bends) {
+                const auto index = flatBend.bendIndex;
+                if (index < recognized.size() && recognized[index].trimmedEnds &&
+                    trimmedRadiusCandidate(result->layout, recognized, index, tolerance, stop))
+                    result->data.trimmedRadiusBends.push_back(index);
+            }
+        }
         cancelled(stop);
         return FlatPatternPtr(std::move(result));
     } catch (const TrimmedBendError &e) {

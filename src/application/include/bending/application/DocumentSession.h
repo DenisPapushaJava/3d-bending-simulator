@@ -41,6 +41,9 @@ class DocumentSession final {
     bool updateProgress(const ImportRequest &request, ImportPhase phase);
     bool complete(const ImportRequest &request, ImportResult result,
                   std::optional<SheetProfilePublication> profile = {});
+    // Publishes a checked shape for the current imported part while retaining its project.
+    bool applyBendRadiusVariant(std::uint64_t revision, std::uint64_t editRevision,
+                                DocumentPtr document);
     void cancel();
     void close();
     [[nodiscard]] ThicknessValidation setManualThickness(double valueMm);

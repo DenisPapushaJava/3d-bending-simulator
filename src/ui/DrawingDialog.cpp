@@ -1084,7 +1084,7 @@ class DrawingDialog::Impl {
             image->setPixmap(QPixmap::fromImage(raster));
             image->resize(fit);
             preview->showPaper();
-            exportPdf->setEnabled(!controller.hasWork());
+            exportPdf->setEnabled(!controller.hasWork() && !controller.isBendRadiusEditing());
         } catch (const std::exception &e) {
             showLayoutError(QString::fromUtf8(e.what()));
         }
@@ -1120,8 +1120,9 @@ class DrawingDialog::Impl {
         shadeIsometric->setEnabled(same && !busy && drawing && !settingsChanged);
         for (auto *button : paperFormats->buttons())
             button->setEnabled(same && !busy);
-        exportPdf->setEnabled(same && !busy && drawing && !settingsChanged && plan && !layoutBusy &&
-                              !layoutTimer->isActive() && layoutError.isEmpty());
+        exportPdf->setEnabled(same && !busy && !controller.isBendRadiusEditing() && drawing &&
+                              !settingsChanged && plan && !layoutBusy && !layoutTimer->isActive() &&
+                              layoutError.isEmpty());
         sectionControls();
         if (sectionDirty && same && !settingsChanged) {
             preview->showState(
@@ -1776,6 +1777,7 @@ DrawingDialog::DrawingDialog(ImportController &c,
             QStringLiteral("PDF (*.pdf)"), QStringLiteral("pdf"),
             [this, drawing, plan, tools](const QString &path) {
                 if (!isVisible() || !impl_->exportPdf->isEnabled() ||
+                    impl_->controller.isBendRadiusEditing() ||
                     drawing != impl_->controller.drawing() || plan != impl_->plan ||
                     tools != impl_->selectedToolRows()) {
                     impl_->status->setText(

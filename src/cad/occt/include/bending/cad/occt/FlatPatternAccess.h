@@ -36,6 +36,9 @@ class OcctFlatPatternAccess final {
   public:
     [[nodiscard]] static bool belongsTo(const application::FlatPattern &,
                                         const application::Document &);
+    [[nodiscard]] static bool matchesRequest(const application::FlatPattern &,
+                                             const application::Document &,
+                                             const application::FlatPatternRequest &);
     // Borrowed, independently built and meshed in the CAD worker.
     [[nodiscard]] static const TopoDS_Shape &shape(const application::FlatPattern &);
     // Verified calculation solid; closed cutouts may be filled, unlike the display skin.

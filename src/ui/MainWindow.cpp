@@ -1,6 +1,7 @@
 #include "bending/ui/MainWindow.h"
 #include "BendMessagePanel.h"
 #include "BendPlacementCoverage.h"
+#include "BendRadiusPanel.h"
 #include "DrawingDialog.h"
 #include "ExportFileDialog.h"
 #include "FlatDxfDialog.h"
@@ -27,6 +28,7 @@
 #include "ToolSegmentColorPreferences.h"
 #include <QAction>
 #include <QApplication>
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -92,7 +94,9 @@ constexpr int strokeEditorRole = Qt::UserRole + 1;
 const auto stepModelFileDialogName = QStringLiteral("stepModelFileDialog");
 
 bool canExportStepModel(const DocumentPtr &document) {
-    return document && document->metadata().sheetProfile && !document->sourceStep().empty();
+    return document &&
+           (document->metadata().sheetProfile || document->metadata().bendRadiusVariant) &&
+           !document->sourceStep().empty();
 }
 
 class BendListDelegate final : public QStyledItemDelegate {
@@ -437,6 +441,8 @@ QString errorText(ImportErrorCode code) {
         return QStringLiteral("Не удалось полностью перенести геометрию STEP.");
     case ImportErrorCode::InvalidGeometry:
         return QStringLiteral("Геометрия детали некорректна.");
+    case ImportErrorCode::BendRadiusAxialReliefAvailable:
+        return QStringLiteral("Нужен зазор у торца сгиба.");
     case ImportErrorCode::KernelFailure:
         return QStringLiteral("Геометрическое ядро не смогло обработать файл.");
     case ImportErrorCode::Cancelled:
@@ -537,8 +543,10 @@ class MainWindow::Impl {
         const bool newGeometry = shownBendRevision != session.revision();
         if (newGeometry) {
             closeExportFileDialogs(window, stepModelFileDialogName);
-            wantFlat = false;
+            wantFlat = applyingRadiusVariant && wantFlat;
             displayedFlat.reset();
+            if (!applyingRadiusVariant)
+                measurementsToggle->setChecked(false);
             shownBendRevision = session.revision();
             fillBends();
         }
@@ -570,10 +578,12 @@ class MainWindow::Impl {
         pairs->setEnabled(editable && pairs->count() > 0);
         showPair->setEnabled(editable && viewer->isReady() && pairs->count() > 0);
         showCutouts->setEnabled(editable && viewer->isReady());
-        saveAction->setEnabled(editable && writer != nullptr);
-        saveAsAction->setEnabled(editable && writer != nullptr);
+        const bool canSave = editable && writer && !controller->isBendRadiusEditing();
+        saveAction->setEnabled(canSave);
+        saveAsAction->setEnabled(canSave);
         const bool stepExportAvailable = canExportStepModel(document);
-        exportStepModelAction->setEnabled(editable && stepExportAvailable);
+        exportStepModelAction->setEnabled(editable && stepExportAvailable &&
+                                          !controller->isBendRadiusEditing());
         exportStepModelToolbarAction->setVisible(stepExportAvailable);
         if (document) {
             const auto &analysis = document->metadata().thickness;
@@ -620,24 +630,27 @@ class MainWindow::Impl {
             projectState->clear();
         }
         bendList->setEnabled(document && !controller->hasWork());
-        sheetSides->setVisible(document != nullptr);
         updateBendReviews();
         showSelectedBend(false);
         closeAction->setEnabled(document != nullptr || session.activeRequest().has_value());
         if (drawingAction)
-            drawingAction->setEnabled(drawingDialog ||
-                                      (drawingBuilder && controller->canPrepareDrawing()));
+            drawingAction->setEnabled(
+                !controller->isBendRadiusEditing() &&
+                (drawingDialog || (drawingBuilder && controller->canPrepareDrawing())));
         const bool cancellable =
             session.activeRequest().has_value() || controller->isPreparingPreview() ||
             controller->isPreparingDrawing() || controller->isPreparingFlatPattern() ||
-            controller->isPreparingRoute();
+            controller->isPreparingRoute() || controller->isBendRadiusEditing();
         cancelAction->setVisible(cancellable);
         cancelAction->setEnabled(cancellable);
         progress->setVisible(session.activeRequest().has_value() || controller->isSaving() ||
                              controller->isPreparingPreview() || controller->isPreparingDrawing() ||
                              controller->isPreparingFlatPattern() ||
-                             controller->isPreparingRoute());
-        if (controller->isPreparingRoute()) {
+                             controller->isPreparingRoute() ||
+                             controller->isPreparingBendRadiusVariant());
+        if (controller->isPreparingBendRadiusVariant()) {
+            window->statusBar()->showMessage(QStringLiteral("Перестраиваем гибы и развёртку…"));
+        } else if (controller->isPreparingRoute()) {
             window->statusBar()->showMessage(QStringLiteral("Подготовка 3D-порядка гибов…"));
         } else if (controller->isPreparingFlatPattern()) {
             window->statusBar()->showMessage(QStringLiteral("Подготовка теоретической развёртки…"));
@@ -687,9 +700,16 @@ class MainWindow::Impl {
                      diagnosticsText(session.error()->diagnostics);
         } else if (document) {
             detail = diagnosticsText(document->metadata().diagnostics);
+            if (document->metadata().closedCutouts.status == ClosedCutoutStatus::Filled) {
+                if (!detail.isEmpty())
+                    detail += QLatin1Char('\n');
+                detail += QStringLiteral(
+                    "Для проверки гибки используется копия с заполненными вырезами.");
+            }
         }
         diagnostics->setPlainText(detail);
         diagnostics->setVisible(!detail.isEmpty());
+        measurementsToggle->setVisible(document || !detail.isEmpty());
         refreshPreview();
         refreshFlat();
         scheduleFlatPrefetch();
@@ -1059,6 +1079,7 @@ class MainWindow::Impl {
             displayedFlat.reset();
             previewDisplayError = viewer->endBendPreview();
         }
+        refreshFlat();
     }
 
     bool commitStageTools() {
@@ -1207,7 +1228,9 @@ class MainWindow::Impl {
         }
     }
 
-    void editPartInputs() {
+    enum class PartInputAction { Edit, PrepareRadius };
+
+    void editPartInputs(PartInputAction action = PartInputAction::Edit) {
         if (partInputDialog) {
             partInputDialog->raise();
             partInputDialog->activateWindow();
@@ -1217,14 +1240,24 @@ class MainWindow::Impl {
             return;
         partInputDialog = new PartInputDialog(*controller, window);
         auto *dialog = partInputDialog.data();
-        const bool restoreFlatView = static_cast<bool>(displayedFlat);
-        QObject::connect(
-            dialog, &QDialog::finished, window, [this, dialog, restoreFlatView](int result) {
-                if (partInputDialog == dialog)
-                    partInputDialog.clear();
-                if (result == QDialog::Accepted && restoreFlatView && !controller->flatPattern())
-                    showFlat();
-            });
+        const bool restoreFlatView = wantFlat;
+        const bool reopenDrawing = drawingDialog && drawingDialog->isVisible();
+        const bool reopenDxf = flatDxfDialog && flatDxfDialog->isVisible();
+        const auto revision = controller->session().revision();
+        QObject::connect(dialog, &QDialog::finished, window,
+                         [this, dialog, revision, restoreFlatView, reopenDrawing, reopenDxf,
+                          action](int result) {
+                             if (partInputDialog == dialog)
+                                 partInputDialog.clear();
+                             if (result == QDialog::Accepted) {
+                                 if (restoreFlatView)
+                                     showFlat();
+                                 else if (action == PartInputAction::PrepareRadius)
+                                     prepareRadiusSource();
+                                 if (controller->session().revision() != revision)
+                                     reopenRadiusExports(reopenDrawing, reopenDxf);
+                             }
+                         });
         dialog->show();
     }
     void showSheetProfile(bool editExisting) {
@@ -1326,12 +1359,14 @@ class MainWindow::Impl {
         // A new request invalidates queued prompts, including a request later cancelled/failed.
         if (controller->session().activeRequest())
             ++inputPromptSerial;
-        if (!newGeometry || !automaticInputPrompt || !controller->session().document())
+        if (!newGeometry || applyingRadiusVariant || !automaticInputPrompt ||
+            !controller->session().document())
             return;
         const auto &session = controller->session();
         if (isPlanarCutCandidate(session.document()->metadata().bendAnalysis))
             return;
-        if ((!session.projectPath().empty() || session.document()->metadata().sheetProfile) &&
+        if ((!session.projectPath().empty() || session.document()->metadata().sheetProfile ||
+             session.document()->metadata().bendRadiusVariant) &&
             session.hasPartInputs())
             return;
         const auto serial = ++inputPromptSerial;
@@ -1371,10 +1406,20 @@ class MainWindow::Impl {
             controller->prefetchFlatPattern(flatBuilder);
         });
     }
+    void prepareRadiusSource() {
+        if (!controller->session().hasPartInputs()) {
+            editPartInputs(PartInputAction::PrepareRadius);
+        } else if (flatBuilder && !controller->flatPattern()) {
+            controller->prepareFlatPattern(flatBuilder);
+        }
+    }
+
     void showFlat() {
-        if (!flatBuilder || !controller->canPrepareFlatPattern())
+        const auto flat = controller->flatPattern();
+        if (!flat && (!flatBuilder || !controller->canPrepareFlatPattern()))
             return;
         if (!controller->session().hasPartInputs()) {
+            refreshFlat();
             editPartInputs();
             return;
         }
@@ -1386,14 +1431,20 @@ class MainWindow::Impl {
             displayedPreview.reset();
             (void)viewer->endBendPreview();
         }
-        controller->prepareFlatPattern(flatBuilder);
+        if (flat) {
+            refreshPreview();
+            refreshFlat();
+        } else {
+            controller->prepareFlatPattern(flatBuilder);
+        }
     }
     void refreshFlat() {
         const auto &s = controller->session();
-        const auto settings = s.unfoldSettings();
         const auto document = s.document();
         const bool planar = document && isPlanarCutCandidate(document->metadata().bendAnalysis);
-        const bool editable = s.document() && !controller->hasWork();
+        const bool tube = document && document->metadata().confirmedTubeProfile;
+        const bool canViewFlat = document && !planar && !tube;
+        const bool editable = document && !controller->hasWork();
         const auto crossBendCutouts = controller->crossBendCutouts();
         const bool allowCrossBendCutouts = controller->allowCrossBendCutouts();
         const bool offerCrossBendCutouts =
@@ -1402,31 +1453,43 @@ class MainWindow::Impl {
         ignoreCrossBendCutouts->setEnabled(offerCrossBendCutouts && editable && flatBuilder &&
                                            s.hasPartInputs());
         ignoreCrossBendCutouts->setChecked(allowCrossBendCutouts);
-        partInputs->setText(partInputsSummary(s));
+        const auto inputs = partInputsSummary(s, canViewFlat);
+        editInputs->setText(inputs + QStringLiteral("  ›"));
+        editInputs->setToolTip(inputs);
+        editInputs->setAccessibleDescription(inputs);
+        editInputs->setMinimumHeight(canViewFlat ? 46 : 32);
+        editInputs->setVisible(document != nullptr);
         editInputs->setEnabled(editable);
-        flatAction->setEnabled(!planar && flatBuilder && controller->canPrepareFlatPattern() &&
-                               !controller->isPreparingFlatPattern());
+        const auto flat = controller->flatPattern();
+        if (!flat && !controller->isPreparingFlatPattern())
+            wantFlat = false;
+        flatAction->setEnabled(canViewFlat &&
+                               (flat || (flatBuilder && controller->canPrepareFlatPattern() &&
+                                         (!wantFlat || !controller->isPreparingFlatPattern()))));
         flatAction->setText(controller->isPreparingFlatPattern()
                                 ? QStringLiteral("Готовим развёртку…")
-                            : controller->flatPattern() ? QStringLiteral("Показать развёртку")
+                            : flat ? QStringLiteral("Показать развёртку")
                             : !s.hasPartInputs() ? QStringLiteral("Развёртка: исходные данные…")
                                                  : QStringLiteral("Подготовить развёртку"));
-        for (auto *button : {flatButton, checkFlatButton})
-            if (button) {
-                button->setText(flatAction->text());
-                button->setEnabled(flatAction->isEnabled());
-            }
-        const auto flat = controller->flatPattern();
+        partViewSwitch->setVisible(canViewFlat);
+        flatButton->setEnabled(flatAction->isEnabled());
+        flatButton->setToolTip(flatAction->text());
+        (wantFlat ? flatButton : flatSource)->setChecked(true);
+        if (checkFlatButton) {
+            checkFlatButton->setText(flatAction->text());
+            checkFlatButton->setEnabled(flatAction->isEnabled());
+        }
         if (flatDxfAction) {
             const bool ready = bool(controller->dxfFlatPattern());
             const bool bent = document && !document->metadata().bendAnalysis.bends.empty();
             const bool failed = !ready && (flat || controller->flatPatternError().has_value());
             const bool canExport = controller->canPrepareFlatPattern();
             flatDxfAction->setEnabled(
-                flatDxfDialog ||
-                (canExport && (planar ? ready || (flatBuilder && !failed &&
-                                                  !controller->isPreparingFlatPattern())
-                                      : ready && s.hasPartInputs())));
+                !controller->isBendRadiusEditing() &&
+                (flatDxfDialog ||
+                 (canExport && (planar ? ready || (flatBuilder && !failed &&
+                                                   !controller->isPreparingFlatPattern())
+                                       : ready && s.hasPartInputs()))));
             flatDxfAction->setStatusTip(
                 !document ? QStringLiteral("Откройте деталь")
                 : crossBendCutouts ? QStringLiteral("Контуры отверстий на гибе требуют проверки")
@@ -1440,13 +1503,11 @@ class MainWindow::Impl {
                 : controller->isPreparingFlatPattern() ? QStringLiteral("Готовим развёртку…")
                                                        : QStringLiteral("Нужна готовая развёртка"));
         }
-        if (!flat && !controller->isPreparingFlatPattern())
-            wantFlat = false;
-        if (displayedFlat && displayedFlat != flat) {
+        if (displayedFlat && !flat) {
             (void)viewer->endBendPreview();
             displayedFlat.reset();
         }
-        QString status;
+        QString status, details;
         if (!planar && controller->isPreparingFlatPattern())
             status = allowCrossBendCutouts
                          ? QStringLiteral("Пересчитываем развёртку с заполненными отверстиями…")
@@ -1464,17 +1525,30 @@ class MainWindow::Impl {
                                    .arg(crossBendCutouts);
             else
                 status = QStringLiteral("Развёртка этой формы пока не поддерживается.");
-            flatStatus->setToolTip(text(flatError->detail));
-        } else if (!planar && flat) {
-            const auto &info = flat->info();
+            details = text(flatError->detail);
+        } else if (canViewFlat && wantFlat && flat) {
+            QString displayError;
+            if (displayedFlat != flat) {
+                displayError = viewer->presentFlatPattern(flat, s.revision());
+                if (displayError.isEmpty()) {
+                    displayedFlat = flat;
+                    viewer->setDimensionsVisible(true);
+                }
+            }
+            const auto &statusFlat = displayedFlat ? displayedFlat : flat;
+            const auto &info = statusFlat->info();
+            const auto bendCount = statusFlat != flat || info.ignoredCrossBendCutouts
+                                       ? info.bends.size()
+                                       : bendRows.size();
             status = QStringLiteral(
                          "Расчётная развёртка %1 × %2 мм · t %3 · гибов %4\nСвободная гибка · %5")
-                         .arg(number(info.bounds.maximum.x), number(info.bounds.maximum.y),
+                         .arg(number(info.bounds.maximum.x - info.bounds.minimum.x),
+                              number(info.bounds.maximum.y - info.bounds.minimum.y),
                               number(info.thicknessMm))
-                         .arg(info.ignoredCrossBendCutouts ? info.bends.size() : bendRows.size())
-                         .arg(settings.manualK ? QStringLiteral("K задан вручную")
-                                               : QStringLiteral("справочник Wiz Parts v1"));
-            QString details =
+                         .arg(bendCount)
+                         .arg(info.settings.manualK ? QStringLiteral("K задан вручную")
+                                                    : QStringLiteral("справочник Wiz Parts v1"));
+            details =
                 QStringLiteral("Теоретический расчёт без калибровки станка. Координаты линий гибов "
                                "— от края заготовки, не X упора.");
             if (info.ignoredCrossBendCutouts && info.cutProfile) {
@@ -1497,32 +1571,65 @@ class MainWindow::Impl {
                                .arg(b.bendIndex + 1, 2, 10, QLatin1Char('0'))
                                .arg(number(b.radiusMm), compactValue(b.k), number(b.allowanceMm),
                                     number(b.lengthMm()));
-            flatStatus->setToolTip(details);
-            if (checkFlatStatus)
-                checkFlatStatus->setToolTip(details);
-            if (wantFlat && displayedFlat != flat) {
-                const auto displayError = viewer->presentFlatPattern(flat, s.revision());
-                if (displayError.isEmpty()) {
-                    displayedFlat = flat;
-                    viewer->setDimensionsVisible(true);
-                } else
-                    status =
-                        QStringLiteral("Развёртка рассчитана; ошибка показа: %1").arg(displayError);
+            if (!displayError.isEmpty()) {
+                status =
+                    QStringLiteral("Развёртка рассчитана; ошибка показа: %1").arg(displayError);
+                details.prepend(displayedFlat ? QStringLiteral("Во вьюпорте прежняя развёртка. ")
+                                              : QStringLiteral("Параметры расчётной развёртки. "));
             }
-        } else
-            status.clear();
+        } else if (offerCrossBendCutouts && !flat) {
+            status = QStringLiteral("Отверстия на гибе требуют проверки.");
+        } else if (canViewFlat && !s.hasPartInputs()) {
+            status = QStringLiteral("Укажите материал и толщину для развёртки.");
+        }
         flatStatus->setText(status);
+        flatStatus->setToolTip(details);
         flatStatus->setVisible(!status.isEmpty());
-        if (checkFlatStatus)
+        if (checkFlatStatus) {
             checkFlatStatus->setVisible(displayedFlat || controller->isPreparingFlatPattern() ||
                                         controller->flatPatternError().has_value());
-        if (checkFlatStatus)
             checkFlatStatus->setText(status);
+            checkFlatStatus->setToolTip(details);
+        }
         if (checkFlatButton)
             checkFlatButton->setVisible(displayedFlat != nullptr);
-        flatSource->setVisible(displayedFlat != nullptr);
         if (checkFlatSource)
             checkFlatSource->setVisible(displayedFlat != nullptr);
+        if (radiusPanel)
+            radiusPanel->refresh(wantFlat && displayedFlat);
+    }
+
+    void applyBendRadiusVariant() {
+        const bool reopenDrawing = drawingDialog && drawingDialog->isVisible();
+        const bool reopenDxf = flatDxfDialog && flatDxfDialog->isVisible();
+        const auto &proposal = controller->bendRadiusProposal();
+        const auto *verified = proposal ? std::get_if<BendRadiusVariant>(&*proposal) : nullptr;
+        const bool cornerChanged = verified && verified->cornerChange;
+        const QScopedValueRollback applying(applyingRadiusVariant, true);
+        if (controller->applyBendRadiusVariant()) {
+            reopenRadiusExports(reopenDrawing, reopenDxf);
+            if (cornerChanged)
+                window->statusBar()->showMessage(QStringLiteral("Подрезка угла пересчитана."),
+                                                 4500);
+        }
+    }
+
+    void reopenRadiusExports(bool reopenDrawing, bool reopenDxf) {
+        if (drawingDialog)
+            drawingDialog->reject();
+        if (flatDxfDialog)
+            flatDxfDialog->reject();
+        if (!reopenDrawing && !reopenDxf)
+            return;
+        const auto revision = controller->session().revision();
+        QTimer::singleShot(0, window, [this, revision, reopenDrawing, reopenDxf] {
+            if (controller->session().revision() != revision)
+                return;
+            if (reopenDxf)
+                flatDxfAction->trigger();
+            if (reopenDrawing)
+                drawingAction->trigger();
+        });
     }
 
     void refreshWorkflow() {
@@ -1536,23 +1643,29 @@ class MainWindow::Impl {
             tools && (toolSelection->usesCatalog() || toolDraftChanged || (entry && entry->tools));
         partName->setText(document ? partDisplayName(document->metadata())
                                    : QStringLiteral("Перетащите STEP/STP или .bend в окно"));
-        partToolSummary->setText(
-            chosen ? QStringLiteral("Инструмент: %1").arg(toolSelection->summary()) : QString{});
-        partToolSummary->setVisible(document && chosen);
         partReadiness->setText(checkBlocker);
         partReadiness->setVisible(
             document && !checkBlocker.isEmpty() &&
             (!singleBendSupported || !matchingBendThickness || !entry || !included(entry->review)));
         projectState->setVisible(document &&
                                  (session.modified() || !session.projectPath().empty()));
-        bendList->setVisible(bendModel->rowCount() > 1 ||
-                             (!bendRows.empty() && bendRows.front().size() > 1) ||
-                             (!entry && bendModel->rowCount() > 0));
+        const bool hasBendDetails =
+            bendModel->rowCount() > 0 || !session.bendBindings().unresolved.empty();
+        partBendsTitle->setText(bendRows.empty()
+                                    ? QStringLiteral("Зоны гиба")
+                                    : QStringLiteral("Гибы · %1").arg(bendRows.size()));
+        partBendsTitle->setVisible(hasBendDetails);
+        bendList->setVisible(bendModel->rowCount() > 0);
         editBend->setVisible(document && (row >= 0 || !session.bendBindings().unresolved.empty()));
-        editBend->setEnabled(!controller->hasWork());
-        changePartTools->setVisible(document && chosen);
-        changePartTools->setEnabled(!controller->hasWork());
-        partPrimary->setEnabled(!controller->hasWork());
+        const bool radiusPending = controller->isBendRadiusEditing();
+        editBend->setEnabled(!controller->hasWork() && !radiusPending);
+        partPrimary->setEnabled(!controller->hasWork() && !radiusPending);
+        processNavigation->setStageEnabled(1, !radiusPending);
+        processNavigation->setStageEnabled(2, !radiusPending);
+        partPrimary->setVisible(!document ||
+                                (!document->metadata().confirmedTubeProfile &&
+                                 !isPlanarCutCandidate(document->metadata().bendAnalysis)));
+        partPrimary->setToolTip(chosen ? toolSelection->summary() : QString{});
         partPrimary->setText(document ? QStringLiteral("К инструменту →")
                                       : QStringLiteral("Открыть деталь…"));
         const bool drawnPart = document && document->metadata().sheetProfile.has_value();
@@ -3346,6 +3459,7 @@ class MainWindow::Impl {
 
     void showThicknessEvidence(bool updateInput) {
         bendList->setCurrentIndex({});
+        radiusPanel->setSelectedBend(std::nullopt);
         const auto &session = controller->session();
         const auto &document = session.document();
         if (!document) {
@@ -3470,6 +3584,7 @@ class MainWindow::Impl {
         bendRows.clear();
         bendRowBySource.clear();
         cutoutNotice->clear();
+        cutoutNotice->hide();
         showCutouts->hide();
         const auto &document = controller->session().document();
         if (!document) {
@@ -3487,14 +3602,12 @@ class MainWindow::Impl {
                 partitions[index] = entry->strokePartition;
         viewer->setBendStrokePartitions(std::move(partitions), controller->session().revision());
         bendRowBySource.resize(sourceOrder.size());
-        if (cutouts.status == ClosedCutoutStatus::Filled) {
-            cutoutNotice->setText(QStringLiteral("Вырезы найдены и подсвечены.\nВлияние на металл "
-                                                 "и реальную опору не учитывается."));
-        } else if (cutouts.status != ClosedCutoutStatus::None) {
-            cutoutNotice->setText(QStringLiteral(
-                "Не удалось надёжно заполнить замкнутые вырезы. "
-                "Просмотр исходного CAD доступен; поддержка движения не подтверждена."));
+        if (cutouts.status != ClosedCutoutStatus::None &&
+            cutouts.status != ClosedCutoutStatus::Filled) {
+            cutoutNotice->setText(QStringLiteral("Вырезы требуют проверки перед гибкой."));
+            cutoutNotice->setToolTip(QStringLiteral("Не удалось надёжно заполнить вырезы."));
         }
+        cutoutNotice->setVisible(!cutoutNotice->text().isEmpty());
         showCutouts->setVisible(!cutouts.boundaryFaces.empty());
         switch (analysis.status) {
         case BendRecognitionStatus::Completed:
@@ -3591,6 +3704,12 @@ class MainWindow::Impl {
                                : QLatin1Char('\n') + status));
             item->setToolTip(item->text());
         }
+        constexpr int listHeightLimit = 180;
+        int listHeight = 2 * bendList->frameWidth();
+        for (int row = 0; row < bendModel->rowCount() && listHeight < listHeightLimit; ++row)
+            listHeight += bendList->sizeHintForRow(row) + 2 * bendList->spacing();
+        bendList->setFixedHeight(std::min(listHeight, listHeightLimit));
+
         QStringList unresolved;
         for (const auto index : session.bendBindings().unresolved) {
             const auto &entry = session.bends()[index];
@@ -3859,6 +3978,8 @@ class MainWindow::Impl {
         window->close();
     }
     void save(bool choosePath) {
+        if (controller->isBendRadiusEditing())
+            return;
         if (toolDraftChanged && !commitStageTools()) {
             propertyTabs->setCurrentIndex(3);
             refreshPreview();
@@ -3901,11 +4022,19 @@ class MainWindow::Impl {
     void exportStepModel() {
         const auto &session = controller->session();
         const auto document = session.document();
-        if (!canExportStepModel(document) || controller->hasWork())
+        if (!canExportStepModel(document) || controller->hasWork() ||
+            controller->isBendRadiusEditing())
             return;
         const auto revision = session.revision();
-        const auto suggested = suggestedStepModelPath(displayPath(document->metadata().sourcePath),
-                                                      displayPath(session.projectPath()));
+        auto modelPath = displayPath(document->metadata().sourcePath);
+        if (document->metadata().bendRadiusVariant) {
+            const QFileInfo original(modelPath);
+            modelPath =
+                QDir(original.path())
+                    .filePath(original.completeBaseName() + QStringLiteral(" — вариант R.step"));
+        }
+        const auto suggested =
+            suggestedStepModelPath(modelPath, displayPath(session.projectPath()));
         chooseExportFile(
             window, stepModelFileDialogName, QStringLiteral("Экспорт модели в STEP"), suggested,
             QStringLiteral("Модель STEP (*.step *.stp)"), QStringLiteral("step"),
@@ -3916,10 +4045,9 @@ class MainWindow::Impl {
                         QStringLiteral("Модель изменилась. Повторите экспорт STEP."), 6000);
                     return;
                 }
-                if (controller->hasWork()) {
+                if (controller->hasWork() || controller->isBendRadiusEditing()) {
                     window->statusBar()->showMessage(
-                        QStringLiteral("Дождитесь завершения операции и повторите экспорт STEP."),
-                        6000);
+                        QStringLiteral("Завершите текущую правку и повторите экспорт STEP."), 6000);
                     return;
                 }
                 if (const auto error = writeStepModel(path, *document); !error.isEmpty()) {
@@ -4000,9 +4128,11 @@ class MainWindow::Impl {
     std::shared_ptr<const application::SheetProfileBuilder> profileBuilder;
     std::optional<std::pair<std::uint64_t, FlatPatternRequest>> scheduledFlatPrefetch;
     application::FlatPatternPtr displayedFlat;
+    BendRadiusPanel *radiusPanel = nullptr;
     bool wantFlat = false;
-    QLabel *partInputs = nullptr;
+    bool applyingRadiusVariant = false;
     QPushButton *editInputs = nullptr;
+    QWidget *partViewSwitch = nullptr;
     QPointer<PartInputDialog> partInputDialog;
     QPointer<SheetProfileDialog> profileDialog;
     bool profileBuilding = false;
@@ -4043,12 +4173,10 @@ class MainWindow::Impl {
     QPushButton *partPrimary = nullptr;
     QPushButton *profileButton = nullptr;
     QAction *profileAction = nullptr;
-    QCheckBox *sheetSides = nullptr;
-    QPushButton *changePartTools = nullptr;
     QPushButton *editBend = nullptr;
     QLabel *partName = nullptr;
-    QLabel *partToolSummary = nullptr;
     QLabel *partReadiness = nullptr;
+    QLabel *partBendsTitle = nullptr;
     QLabel *checkScope = nullptr;
     QPushButton *resolveCheck = nullptr;
     QString checkBlocker;
@@ -4178,7 +4306,8 @@ MainWindow::MainWindow(RuntimeInfo runtime,
                 impl_->viewer->clearDocument(revision);
                 return QString{};
             }
-            return impl_->viewer->presentDocument(std::move(document), revision);
+            return impl_->viewer->presentDocument(std::move(document), revision,
+                                                  impl_->applyingRadiusVariant);
         },
         this);
 
@@ -4382,47 +4511,41 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     impl_->project->setMinimumWidth(230);
     impl_->project->setMaximumHeight(100);
     impl_->project->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    auto *leftPanel = new QWidget(this);
-    auto *leftLayout = new QVBoxLayout(leftPanel);
-    leftLayout->addWidget(impl_->project);
-    impl_->bendSummary = new QLabel(leftPanel);
+    auto *panel = new QWidget(this);
+    auto *layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(18, 18, 18, 18);
+    impl_->bendSummary = new QLabel(panel);
     impl_->bendSummary->setObjectName(QStringLiteral("bendSummary"));
     impl_->bendSummary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     impl_->bendSummary->setWordWrap(true);
     impl_->bendSummary->setTextFormat(Qt::PlainText);
-    leftLayout->addWidget(impl_->bendSummary);
-    impl_->cutoutNotice = new QLabel(leftPanel);
+    impl_->cutoutNotice = new QLabel(panel);
     impl_->cutoutNotice->setObjectName(QStringLiteral("cutoutNotice"));
     impl_->cutoutNotice->setWordWrap(true);
     impl_->cutoutNotice->setTextFormat(Qt::PlainText);
     impl_->cutoutNotice->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     impl_->cutoutNotice->setStyleSheet(QStringLiteral("color:#85530C;"));
-    leftLayout->addWidget(impl_->cutoutNotice);
-    impl_->showCutouts = new QPushButton(QStringLiteral("Подсветка вырезов"), leftPanel);
+    impl_->showCutouts = new QPushButton(QStringLiteral("Подсветка вырезов"), panel);
     impl_->showCutouts->setObjectName(QStringLiteral("showIgnoredCutouts"));
-    leftLayout->addWidget(impl_->showCutouts);
     impl_->showCutouts->setCheckable(true);
     impl_->showCutouts->setChecked(true);
     connect(impl_->showCutouts, &QPushButton::toggled, impl_->viewer,
             &viewer::ViewerWidget::setCutoutsVisible);
-    impl_->bendList = new QListView(leftPanel);
+    impl_->bendList = new QListView(panel);
     impl_->bendList->setObjectName(QStringLiteral("bendList"));
-    impl_->bendList->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    impl_->bendList->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    impl_->bendList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     impl_->bendList->setAccessibleName(QStringLiteral("Гибы детали"));
     impl_->bendModel = new QStandardItemModel(impl_->bendList);
     impl_->bendList->setModel(impl_->bendModel);
     impl_->addBendListEditor(impl_->bendList);
-    leftLayout->addWidget(impl_->bendList);
-    auto *panel = new QWidget(this);
-    auto *layout = new QVBoxLayout(panel);
-    layout->setContentsMargins(18, 18, 18, 18);
     auto *partTitle = new QLabel(QStringLiteral("Деталь"), panel);
     partTitle->setStyleSheet(QStringLiteral("font-size:18px;font-weight:500;"));
-    layout->addWidget(partTitle);
     impl_->partName = new QLabel(panel);
     impl_->partName->setObjectName(QStringLiteral("partName"));
     impl_->partName->setWordWrap(true);
     impl_->partName->setTextFormat(Qt::PlainText);
+    layout->addWidget(partTitle);
     layout->addWidget(impl_->partName);
     const auto label = [&](const QString &name) {
         auto *result = new QLabel(panel);
@@ -4436,12 +4559,6 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     impl_->properties = label(QStringLiteral("documentProperties"));
     impl_->projectState = label(QStringLiteral("projectState"));
     impl_->thickness = label(QStringLiteral("thicknessProperties"));
-    impl_->partInputs = label(QStringLiteral("partInputsSummary"));
-    impl_->editInputs = new QPushButton(QStringLiteral("Изменить…"), panel);
-    impl_->editInputs->setObjectName(QStringLiteral("editPartInputs"));
-    impl_->editInputs->setAccessibleName(QStringLiteral("Изменить материал и толщину детали"));
-    layout->addWidget(impl_->editInputs);
-    connect(impl_->editInputs, &QPushButton::clicked, this, [this] { impl_->editPartInputs(); });
     impl_->flatAction = new QAction(QStringLiteral("Подготовить развёртку"), this);
     impl_->flatAction->setObjectName(QStringLiteral("flatPatternAction"));
     impl_->flatAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+U")));
@@ -4451,40 +4568,83 @@ MainWindow::MainWindow(RuntimeInfo runtime,
         menu->addSeparator();
         menu->addAction(impl_->flatAction);
         auto *source = menu->addAction(QStringLiteral("Показать деталь (STEP)"));
-        connect(source, &QAction::triggered, this, [this] {
-            impl_->showSource();
-            impl_->refreshFlat();
-        });
+        connect(source, &QAction::triggered, this, [this] { impl_->showSource(); });
     }
-    impl_->flatButton = new QPushButton(panel);
+    auto *views = impl_->partViewSwitch = new QWidget(panel);
+    auto *viewLayout = new QHBoxLayout(views);
+    viewLayout->setContentsMargins(0, 0, 0, 0);
+    auto *viewGroup = new QButtonGroup(views);
+    impl_->flatSource = new QPushButton(QStringLiteral("3D"), views);
+    impl_->flatSource->setObjectName(QStringLiteral("showPartModel"));
+    impl_->flatSource->setAccessibleName(QStringLiteral("Показать деталь в 3D"));
+    impl_->flatButton = new QPushButton(QStringLiteral("Развёртка"), views);
     impl_->flatButton->setObjectName(QStringLiteral("showFlatPattern"));
+    for (auto *button : {impl_->flatSource, impl_->flatButton}) {
+        button->setCheckable(true);
+        button->setMinimumHeight(32);
+        viewGroup->addButton(button);
+        viewLayout->addWidget(button, 1);
+    }
+    impl_->flatSource->setChecked(true);
+    layout->insertWidget(2, views);
     connect(impl_->flatButton, &QPushButton::clicked, impl_->flatAction, &QAction::trigger);
-    layout->addWidget(impl_->flatButton);
-    impl_->flatSource = new QPushButton(QStringLiteral("Показать деталь"), panel);
-    connect(impl_->flatSource, &QPushButton::clicked, this, [this] {
-        impl_->showSource();
-        impl_->refreshFlat();
-    });
-    layout->addWidget(impl_->flatSource);
+    connect(impl_->flatSource, &QPushButton::clicked, this, [this] { impl_->showSource(); });
+    auto *sheetSides = new QCheckBox(QStringLiteral("Стороны A/B"), panel);
+    sheetSides->setObjectName(QStringLiteral("sheetSidesToggle"));
+    sheetSides->setMinimumHeight(32);
+    sheetSides->setToolTip(
+        QStringLiteral("Две стороны листа сохраняют цвет при гибке и развороте детали. Метка 1 "
+                       "показывает исходный край."));
+    sheetSides->hide();
+    layout->insertWidget(layout->indexOf(views) + 1, sheetSides);
+    if (auto *action = impl_->viewer->sheetOrientationAction()) {
+        const auto sync = [action, sheetSides] {
+            const QSignalBlocker blocked(sheetSides);
+            const bool available = action->isEnabled();
+            sheetSides->setChecked(action->isChecked());
+            sheetSides->setEnabled(available);
+            sheetSides->setVisible(available);
+        };
+        connect(action, &QAction::changed, this, sync);
+        connect(sheetSides, &QCheckBox::toggled, action, &QAction::setChecked);
+        sync();
+    }
     impl_->flatStatus = label(QStringLiteral("flatPatternStatus"));
+    impl_->editInputs = new QPushButton(panel);
+    impl_->editInputs->setObjectName(QStringLiteral("editPartInputs"));
+    impl_->editInputs->setAccessibleName(QStringLiteral("Изменить исходные данные детали"));
+    impl_->editInputs->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    impl_->editInputs->setStyleSheet(QStringLiteral("text-align: left; padding: 5px 8px;"));
+    layout->addWidget(impl_->editInputs);
+    connect(impl_->editInputs, &QPushButton::clicked, this, [this] { impl_->editPartInputs(); });
+    impl_->radiusPanel = new BendRadiusPanel(*impl_->controller, panel);
+    layout->addWidget(impl_->radiusPanel);
+    impl_->radiusPanel->applyVariant = [this] { impl_->applyBendRadiusVariant(); };
+    impl_->radiusPanel->prepareSource = [this] { impl_->prepareRadiusSource(); };
     impl_->ignoreCrossBendCutouts =
         new QCheckBox(QStringLiteral("Не учитывать отверстия на гибе"), panel);
     impl_->ignoreCrossBendCutouts->setObjectName(QStringLiteral("ignoreCrossBendCutouts"));
     impl_->ignoreCrossBendCutouts->setToolTip(
         QStringLiteral("Заполнить отверстия на временной копии для расчёта развёртки"));
     impl_->ignoreCrossBendCutouts->hide();
-    layout->addWidget(impl_->ignoreCrossBendCutouts);
+    layout->insertWidget(layout->indexOf(impl_->flatStatus) + 1, impl_->ignoreCrossBendCutouts);
     connect(impl_->ignoreCrossBendCutouts, &QCheckBox::clicked, this, [this](bool checked) {
         if (impl_->controller->setAllowCrossBendCutouts(checked))
             impl_->showFlat();
         else
             impl_->refreshFlat();
     });
-    leftLayout->removeWidget(impl_->project);
-    leftLayout->setContentsMargins(0, 0, 0, 0);
-    impl_->bendList->setMaximumHeight(180);
-    layout->addWidget(leftPanel);
-    impl_->partToolSummary = label(QStringLiteral("partToolSummary"));
+    layout->addWidget(impl_->cutoutNotice);
+    layout->addWidget(impl_->showCutouts);
+    impl_->partBendsTitle = label(QStringLiteral("partBendsTitle"));
+    layout->addWidget(impl_->bendList);
+    auto *editBend = new QPushButton(QStringLiteral("Параметры операции…"), panel);
+    impl_->editBend = editBend;
+    editBend->setObjectName(QStringLiteral("editSelectedBend"));
+    editBend->setFlat(true);
+    layout->addWidget(editBend);
+    connect(editBend, &QPushButton::clicked, this,
+            [this] { impl_->propertyTabs->setCurrentIndex(1); });
     impl_->partReadiness = label(QStringLiteral("partReadiness"));
     impl_->thicknessInput = new QDoubleSpinBox(panel);
     impl_->thicknessInput->setObjectName(QStringLiteral("thicknessInput"));
@@ -4526,8 +4686,11 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     impl_->showPair = new QPushButton(QStringLiteral("Показать поверхности"), panel);
     impl_->showPair->setObjectName(QStringLiteral("showThicknessFaces"));
     layout->addWidget(impl_->showPair);
-    connect(impl_->showPair, &QPushButton::clicked, this,
-            [this] { impl_->showThicknessEvidence(true); });
+    connect(impl_->showPair, &QPushButton::clicked, this, [this] {
+        if (impl_->wantFlat)
+            impl_->showSource();
+        impl_->showThicknessEvidence(true);
+    });
     connect(impl_->pairs, &QComboBox::currentIndexChanged, this,
             [this](int) { impl_->showThicknessEvidence(true); });
     connect(impl_->bendList->selectionModel(), &QItemSelectionModel::currentChanged, this, [this] {
@@ -4539,69 +4702,52 @@ MainWindow::MainWindow(RuntimeInfo runtime,
         impl_->showSelectedBend(true);
         impl_->refreshPreview();
     });
+    const auto pickRadiusContext = [this](const QModelIndex &item) {
+        const auto row = static_cast<std::size_t>(item.row());
+        const bool single = row < impl_->bendRows.size() && impl_->bendRows[row].size() == 1;
+        impl_->radiusPanel->setSelectedBend(single ? std::optional{impl_->bendRows[row].front()}
+                                                   : std::nullopt);
+    };
+    connect(impl_->bendList, &QListView::clicked, this, pickRadiusContext);
+    connect(impl_->bendList, &QListView::activated, this, pickRadiusContext);
     impl_->selection = label(QStringLiteral("faceProperties"));
-    impl_->sheetSides = new QCheckBox(QStringLiteral("Стороны A/B"), panel);
-    impl_->sheetSides->setObjectName(QStringLiteral("sheetSidesToggle"));
-    impl_->sheetSides->setMinimumHeight(32);
-    impl_->sheetSides->setToolTip(
-        QStringLiteral("Две стороны листа сохраняют цвет при гибке и развороте детали. Метка 1 "
-                       "показывает исходный край."));
-    impl_->sheetSides->setEnabled(false);
-    layout->addWidget(impl_->sheetSides);
-    if (auto *action = impl_->viewer->sheetOrientationAction()) {
-        const auto sync = [action, toggle = impl_->sheetSides] {
-            const QSignalBlocker blocked(toggle);
-            toggle->setChecked(action->isChecked());
-            toggle->setEnabled(action->isEnabled());
-        };
-        connect(action, &QAction::changed, this, sync);
-        connect(impl_->sheetSides, &QCheckBox::toggled, action, &QAction::setChecked);
-        sync();
-    }
     auto *measurementsToggle = new QToolButton(panel);
     impl_->measurementsToggle = measurementsToggle;
     measurementsToggle->setObjectName(QStringLiteral("measurementsToggle"));
-    measurementsToggle->setText(QStringLiteral("Измерения и ручные параметры ▸"));
+    measurementsToggle->setText(QStringLiteral("Диагностика"));
     measurementsToggle->setCheckable(true);
-    measurementsToggle->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    measurementsToggle->setArrowType(Qt::RightArrow);
+    measurementsToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     measurementsToggle->setMinimumHeight(32);
     auto *measurements = new QWidget(panel);
+    measurements->setObjectName(QStringLiteral("partDiagnosticsDetails"));
     impl_->measurements = measurements;
     auto *measurementsLayout = new QVBoxLayout(measurements);
     measurementsLayout->setContentsMargins(0, 0, 0, 0);
     measurementsLayout->addWidget(impl_->project);
-    for (auto *w :
-         {static_cast<QWidget *>(impl_->properties), static_cast<QWidget *>(impl_->thicknessInput),
-          static_cast<QWidget *>(impl_->applyThickness),
-          static_cast<QWidget *>(impl_->automaticThickness), static_cast<QWidget *>(impl_->pairs),
-          static_cast<QWidget *>(impl_->showPair), static_cast<QWidget *>(impl_->selection)}) {
+    for (auto *w : std::initializer_list<QWidget *>{
+             impl_->thickness, impl_->pairs, impl_->showPair, impl_->thicknessInput,
+             impl_->applyThickness, impl_->automaticThickness, impl_->bendSummary, impl_->selection,
+             impl_->properties, impl_->projectState}) {
         layout->removeWidget(w);
         measurementsLayout->addWidget(w);
     }
     layout->addWidget(measurementsToggle);
     layout->addWidget(measurements);
     measurements->hide();
-    connect(measurementsToggle, &QToolButton::toggled, measurements, &QWidget::setVisible);
+    connect(measurementsToggle, &QToolButton::toggled, measurements,
+            [measurementsToggle, measurements](bool openDetails) {
+                measurementsToggle->setArrowType(openDetails ? Qt::DownArrow : Qt::RightArrow);
+                measurements->setVisible(openDetails);
+            });
     impl_->error = label(QStringLiteral("importError"));
     impl_->error->setStyleSheet(QStringLiteral("color:#9D2828;"));
-    impl_->diagnostics = new QPlainTextEdit(panel);
+    impl_->diagnostics = new QPlainTextEdit(measurements);
     impl_->diagnostics->setObjectName(QStringLiteral("importDiagnostics"));
     impl_->diagnostics->setReadOnly(true);
     impl_->diagnostics->setMaximumHeight(150);
     impl_->diagnostics->setAccessibleName(QStringLiteral("Подробности диагностики импорта"));
-    layout->addWidget(impl_->diagnostics);
-    auto *editBend = new QPushButton(QStringLiteral("Параметры сгиба…"), panel);
-    impl_->editBend = editBend;
-    editBend->setObjectName(QStringLiteral("editSelectedBend"));
-    editBend->setFlat(true);
-    layout->addWidget(editBend);
-    connect(editBend, &QPushButton::clicked, this,
-            [this] { impl_->propertyTabs->setCurrentIndex(1); });
-    impl_->changePartTools = new QPushButton(QStringLiteral("Изменить инструмент…"), panel);
-    impl_->changePartTools->setFlat(true);
-    layout->addWidget(impl_->changePartTools);
-    connect(impl_->changePartTools, &QPushButton::clicked, this,
-            [this] { impl_->propertyTabs->setCurrentIndex(3); });
+    measurementsLayout->addWidget(impl_->diagnostics);
     layout->addStretch();
     impl_->partPrimary = new QPushButton(panel);
     impl_->partPrimary->setObjectName(QStringLiteral("partPrimaryAction"));
@@ -4772,10 +4918,7 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     connect(impl_->checkFlatButton, &QPushButton::clicked, impl_->flatAction, &QAction::trigger);
     operationLayout->addWidget(impl_->checkFlatButton);
     impl_->checkFlatSource = new QPushButton(QStringLiteral("Показать деталь"), operationPanel);
-    connect(impl_->checkFlatSource, &QPushButton::clicked, this, [this] {
-        impl_->showSource();
-        impl_->refreshFlat();
-    });
+    connect(impl_->checkFlatSource, &QPushButton::clicked, this, [this] { impl_->showSource(); });
     operationLayout->addWidget(impl_->checkFlatSource);
     impl_->checkFlatStatus = new QLabel(operationPanel);
     impl_->checkFlatStatus->setWordWrap(true);
@@ -5451,7 +5594,7 @@ MainWindow::MainWindow(RuntimeInfo runtime,
             [this](quint64 revision, int index) {
                 const auto &session = impl_->controller->session();
                 if (revision != session.revision() || !session.document() ||
-                    impl_->controller->hasWork())
+                    impl_->controller->hasWork() || impl_->controller->isBendRadiusEditing())
                     return;
                 if (index < -1 ||
                     (index >= 0 && static_cast<std::size_t>(index) >=
@@ -5463,7 +5606,10 @@ MainWindow::MainWindow(RuntimeInfo runtime,
                 // starting another scene update or invoking the route/tool workflow.
                 const QSignalBlocker block(impl_->bendList->selectionModel());
                 impl_->bendList->setCurrentIndex(item);
-                impl_->showSelectedBend(impl_->selectedBendZones().size() > 1);
+                const auto zones = impl_->selectedBendZones();
+                impl_->radiusPanel->setSelectedBend(zones.size() == 1 ? std::optional{zones.front()}
+                                                                      : std::nullopt);
+                impl_->showSelectedBend(zones.size() > 1);
             });
     connect(impl_->viewer, &viewer::ViewerWidget::selectionChanged, this,
             [this](quint64 revision, int index) {
@@ -5654,6 +5800,12 @@ void MainWindow::setFlatPatternBuilder(
     std::shared_ptr<const application::FlatPatternBuilder> builder) {
     impl_->flatBuilder = std::move(builder);
     impl_->refresh();
+}
+void MainWindow::setBendRadiusBuilder(
+    std::shared_ptr<const application::BendRadiusBuilder> builder) {
+    impl_->controller->setBendRadiusBuilder(builder);
+    impl_->radiusPanel->setBuilder(std::move(builder));
+    impl_->refreshFlat();
 }
 void MainWindow::setSheetProfileBuilder(
     std::shared_ptr<const application::SheetProfileBuilder> builder) {

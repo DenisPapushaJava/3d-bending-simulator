@@ -415,7 +415,13 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     const auto refresh = [=, &controller, this] {
         const auto flat = current();
         const auto profile = flat ? flat->info().cutProfile : nullptr;
-        const auto candidateCount = profile ? profile->nominalCircles.size() : 0;
+        const auto candidateCount =
+            profile ? std::count_if(profile->nominalCircles.begin(), profile->nominalCircles.end(),
+                                    [&](const auto &circle) {
+                                        return circle.loopIndex < profile->loops.size() &&
+                                               profile->loops[circle.loopIndex].radiusMm == 0;
+                                    })
+                    : 0;
         nominalCircleHoles->setVisible(candidateCount != 0);
         if (!candidateCount) {
             const QSignalBlocker blocker(nominalCircleHoles);
@@ -447,7 +453,9 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
         const auto &saved = controller.dxfExport();
         const bool useBends = selected.includeBends;
         const bool validLayer = !useBends || validBendLayer(selected.bendLayer);
-        const bool canSave = profile && validHoles && validLayer && validMarks && validNotches;
+        const bool editingRadius = controller.isBendRadiusEditing();
+        const bool canSave =
+            !editingRadius && profile && validHoles && validLayer && validMarks && validNotches;
         const bool matchesMarking =
             saved && saved->includeBends == useBends &&
             saved->bendNotchDiameterMm == selected.bendNotchDiameterMm &&
@@ -478,7 +486,9 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
         save->setEnabled(canSave);
         layer->setEnabled(useBends);
         color->setEnabled(useBends);
-        if (!inputsCurrent())
+        if (editingRadius)
+            status->setText(QStringLiteral("Примените или отмените правку радиуса для экспорта."));
+        else if (!inputsCurrent())
             status->setText(controller.session().activeRequest()
                                 ? QStringLiteral("Загружаем деталь…")
                                 : QStringLiteral("Задайте материал и толщину."));
@@ -603,7 +613,7 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     connect(colors, &QButtonGroup::idClicked, this, refresh);
     connect(save, &QPushButton::clicked, this, [=, this, &controller] {
         const auto flat = current();
-        if (!flat || !flat->info().cutProfile)
+        if (!flat || !flat->info().cutProfile || controller.isBendRadiusEditing())
             return;
         const auto selected = options();
         chooseExportFile(
@@ -612,7 +622,7 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
             [=, this, &controller](const QString &path) {
                 if (!isVisible())
                     return;
-                if (flat != current()) {
+                if (flat != current() || controller.isBendRadiusEditing()) {
                     status->setText(QStringLiteral("Развёртка изменилась. Повторите сохранение."));
                     return;
                 }

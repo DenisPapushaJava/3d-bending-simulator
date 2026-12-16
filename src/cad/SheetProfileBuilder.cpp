@@ -10,20 +10,12 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRep_Tool.hxx>
 #include <GC_MakeArcOfCircle.hxx>
-#include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
-#include <StepData_Protocol.hxx>
-#include <StepData_StepModel.hxx>
-#include <StepData_StepWriter.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Wire.hxx>
-#include <XSControl_Controller.hxx>
-#include <XSControl_WorkSession.hxx>
 
 #include <gp_Pln.hxx>
-#include <mutex>
-#include <sstream>
 #include <utility>
 
 namespace bending::cad {
@@ -91,30 +83,6 @@ TopoDS_Shape buildSolid(const core::SheetProfileGeometry &section, double length
     return solid;
 }
 
-std::string writeStep(const TopoDS_Shape &solid, std::stop_token stop) {
-    if (stop.stop_requested())
-        return {};
-    std::lock_guard lock(stepExchangeMutex());
-    if (stop.stop_requested())
-        return {};
-    STEPControl_Writer writer;
-    const auto model = writer.Model();
-    model->SetLocalLengthUnit(1.);
-    model->SetWriteLengthUnit(1.);
-    if (writer.Transfer(solid, STEPControl_ManifoldSolidBrep) != IFSelect_RetDone ||
-        stop.stop_requested())
-        return {};
-    const auto protocol =
-        Handle(StepData_Protocol)::DownCast(writer.WS()->NormAdaptor()->Protocol());
-    if (protocol.IsNull())
-        return {};
-    StepData_StepWriter serializer(model);
-    serializer.SendModel(protocol);
-    std::ostringstream stream;
-    if (!serializer.Print(stream))
-        return {};
-    return std::move(stream).str();
-}
 } // namespace
 
 application::ImportResult
@@ -138,7 +106,7 @@ SheetProfileBuilder::build(const core::SheetProfile &profile,
             return ImportError{ImportErrorCode::InvalidGeometry,
                                "Не удалось построить замкнутое тело профиля.",
                                {}};
-        auto source = writeStep(solid, stop);
+        auto source = writeStepSolid(solid, stop);
         if (stop.stop_requested())
             return cancelled();
         if (source.empty())

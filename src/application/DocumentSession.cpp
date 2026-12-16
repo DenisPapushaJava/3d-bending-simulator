@@ -250,7 +250,7 @@ bool DocumentSession::complete(const ImportRequest &request, ImportResult result
             (project || !sheetProfile ||
              (sheetProfile->radiusPolicy &&
               !core::validSheetProfileRadiusPolicy(*sheetProfile->radiusPolicy,
-                                                 sheetProfile->bends)) ||
+                                                   sheetProfile->bends)) ||
              !core::validUnfoldSettings(profile->unfold) ||
              !validSheetProfileOrientation(profile->sheetProfileOrientationRadians) ||
              (profile->preferredDieGroove &&
@@ -301,6 +301,47 @@ bool DocumentSession::complete(const ImportRequest &request, ImportResult result
         error_ = ImportError{
             ImportErrorCode::UnexpectedFailure, "Importer returned a null document", {}};
     }
+    return true;
+}
+
+bool DocumentSession::applyBendRadiusVariant(std::uint64_t revision, std::uint64_t editRevision,
+                                             DocumentPtr document) {
+    if (!document_ || document_->metadata().sheetProfile || active_ || revision != revision_ ||
+        editRevision != editRevision_ || !document || document == document_ ||
+        document->metadata().sheetProfile || document->sourceStep().empty())
+        return false;
+    const auto &previous = document_->metadata().appliedBendRadius;
+    const auto &next = document->metadata().appliedBendRadius;
+    if (!document->metadata().bendRadiusVariant && (!previous || previous->source != document))
+        return false;
+    const bool sameRadii =
+        previous && next && previous->source == next->source && previous->radii == next->radii;
+    const bool policyChanged = sameRadii && previous->mode != next->mode;
+    if (document->sourceStep() == document_->sourceStep() && !policyChanged)
+        return false;
+    if (manualThickness_) {
+        const auto validation =
+            validateThickness(*manualThickness_, document->metadata().thickness);
+        if (validation == ThicknessValidation::Invalid ||
+            validation == ThicknessValidation::ConflictsWithGeometry)
+            return false;
+    }
+
+    auto bends = sameRadii ? bends_ : std::vector<BendPreparation>{};
+    auto bindings = restoreBendPreparations(document->metadata().bendAnalysis, bends);
+    document_ = std::move(document);
+    bends_ = std::move(bends);
+    bendBindings_ = std::move(bindings);
+    if (drawing_) {
+        drawing_->baseFace.reset();
+        drawing_->sectionEdits.clear();
+        drawing_->views.clear();
+    }
+    ++revision_;
+    ++editRevision_;
+    ++drawingRevision_;
+    modified_ = true;
+    error_.reset();
     return true;
 }
 

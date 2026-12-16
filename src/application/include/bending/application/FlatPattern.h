@@ -44,6 +44,8 @@ struct FlatPatternInfo {
     std::shared_ptr<const ModelMeasurements> measurements = {};
     std::shared_ptr<const FlatCutProfile> cutProfile = {};
     std::size_t ignoredCrossBendCutouts = 0;
+    // Recognized zones eligible to try an individual radius increase at a ruled end.
+    std::vector<std::size_t> trimmedRadiusBends{};
 };
 [[nodiscard]] inline bool canUseFlatPatternOnDrawing(const FlatPatternInfo &info) noexcept {
     return !info.ignoredCrossBendCutouts || (info.cutProfile && !info.cutProfile->loops.empty() &&

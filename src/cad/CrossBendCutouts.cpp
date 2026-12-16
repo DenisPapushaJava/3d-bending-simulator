@@ -68,6 +68,14 @@ struct Topology {
                : second == face && first != face ? first
                                                  : 0;
     }
+
+    bool seam(const TopoDS_Edge &edge, const TopoDS_Face &face) const {
+        if (!adjacent.Contains(edge))
+            return false;
+        const auto &owners = adjacent.FindFromKey(edge);
+        return owners.Extent() == 2 && owners.First().IsSame(face) && owners.Last().IsSame(face) &&
+               BRep_Tool::IsClosed(edge, face);
+    }
 };
 
 struct CylinderSide {
@@ -140,17 +148,13 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
         return {};
     std::vector<CylinderSide> neighbours;
     std::set<int> directFlanges;
+    bool repeatedCylindricalNeighbour = false;
     for (int i = 1; i <= edges.Extent(); ++i) {
         const auto edge = TopoDS::Edge(edges(i));
         const int id = topology.other(edge, seed);
-        if (fullCylinder && !id && topology.adjacent.Contains(edge)) {
-            const auto &owners = topology.adjacent.FindFromKey(edge);
-            if (owners.Extent() == 2 && owners.First().IsSame(face) && owners.Last().IsSame(face) &&
-                BRep_Tool::IsClosed(edge, face))
-                continue;
-        }
-        if (id <= 0 || std::any_of(neighbours.begin(), neighbours.end(),
-                                   [id](const auto &side) { return side.face == id; }))
+        if (fullCylinder && !id && topology.seam(edge, face))
+            continue;
+        if (id <= 0)
             return {};
         const BRepAdaptor_Surface surface(TopoDS::Face(topology.faces(id)), false);
         if (fullCylinder && surface.GetType() == GeomAbs_Plane) {
@@ -159,11 +163,16 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
         }
         if (surface.GetType() != GeomAbs_Cylinder)
             return {};
+        const bool seen = std::any_of(neighbours.begin(), neighbours.end(),
+                                      [id](const auto &side) { return side.face == id; });
+        if (fullCylinder && seen)
+            return {};
+        repeatedCylindricalNeighbour |= seen;
         neighbours.push_back({id, edge, surface.Cylinder()});
     }
     if (fullCylinder && (neighbours.size() != 2 || directFlanges.size() != 2))
         return {};
-    // The pair of different radii forms the bend. The other coaxial pair is a split drill wall.
+    // The pair of different radii forms the bend. The other edges lead to the drill wall.
     std::optional<Hole> matched;
     for (std::size_t i = 0; i < neighbours.size(); ++i) {
         for (std::size_t j = i + 1; j < neighbours.size(); ++j) {
@@ -185,6 +194,13 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
             for (std::size_t k = 0; k < neighbours.size(); ++k)
                 if (k != i && k != j)
                     pending.push_back(neighbours[k].face);
+            // Both junction edges of the blend can belong to one cylindrical drill face.
+            const bool singleDrillWall = !fullCylinder && pending.front() == pending.back();
+            if (repeatedCylindricalNeighbour != singleDrillWall)
+                continue;
+            if (singleDrillWall && (pending.front() == a.face || pending.front() == b.face))
+                continue;
+            const std::size_t expectedWalls = singleDrillWall ? 2 : 4;
             const auto drill =
                 fullCylinder
                     ? seedSurface.Cylinder()
@@ -203,12 +219,12 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
                 const auto id = pending[cursor];
                 if (!result.walls.insert(id).second)
                     continue;
-                // This path supports one blend wall and three split cylindrical drill walls.
-                if (result.walls.size() > 4) {
+                if (result.walls.size() > expectedWalls) {
                     valid = false;
                     break;
                 }
-                const BRepAdaptor_Surface surface(TopoDS::Face(topology.faces(id)), false);
+                const auto wall = TopoDS::Face(topology.faces(id));
+                const BRepAdaptor_Surface surface(wall, false);
                 if (surface.GetType() != GeomAbs_Cylinder ||
                     !coaxial(drill, surface.Cylinder(), tolerance) ||
                     std::abs(drill.Radius() - surface.Cylinder().Radius()) > tolerance) {
@@ -216,9 +232,12 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
                     break;
                 }
                 TopTools_IndexedMapOfShape cutEdges;
-                TopExp::MapShapes(topology.faces(id), TopAbs_EDGE, cutEdges);
+                TopExp::MapShapes(wall, TopAbs_EDGE, cutEdges);
                 for (int n = 1; n <= cutEdges.Extent(); ++n) {
-                    const auto next = topology.other(TopoDS::Edge(cutEdges(n)), id);
+                    const auto edge = TopoDS::Edge(cutEdges(n));
+                    const auto next = topology.other(edge, id);
+                    if (singleDrillWall && !next && topology.seam(edge, wall))
+                        continue;
                     if (next <= 0) {
                         valid = false;
                         break;
@@ -229,9 +248,11 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
                         pending.push_back(next);
                 }
             }
-            if (!valid || (fullCylinder ? directFlanges != std::set<int>{first, second}
-                                        : result.walls.size() != 4 || !observed.contains(first) ||
-                                              !observed.contains(second)))
+            if (!valid ||
+                (fullCylinder
+                     ? directFlanges != std::set<int>{first, second}
+                     : result.walls.size() != expectedWalls || !observed.contains(first) ||
+                           !observed.contains(second) || (singleDrillWall && observed.size() != 2)))
                 continue;
             for (const int wall : result.walls)
                 BRepBndLib::AddOptimal(topology.faces(wall), result.bounds, false, false);

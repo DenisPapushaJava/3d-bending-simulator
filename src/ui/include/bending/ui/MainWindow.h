@@ -3,6 +3,7 @@
 #include "bending/core/ToolCatalog.h"
 #include <QMainWindow>
 
+#include "bending/application/BendRadiusBuilder.h"
 #include "bending/application/BendingDrawing.h"
 #include "bending/application/DocumentImporter.h"
 #include "bending/application/FlatPattern.h"
@@ -47,6 +48,7 @@ class MainWindow final : public QMainWindow {
                               application::ToolLibraryStorage, core::ToolCatalog starter = {});
     void setDrawingBuilder(std::shared_ptr<const application::BendingDrawingBuilder> builder);
     void setFlatPatternBuilder(std::shared_ptr<const application::FlatPatternBuilder> builder);
+    void setBendRadiusBuilder(std::shared_ptr<const application::BendRadiusBuilder> builder);
     void setSheetProfileBuilder(std::shared_ptr<const application::SheetProfileBuilder> builder);
     // Borrowed client; app keeps it alive until after this window is destroyed.
     void setUpdateClient(update::UpdateClient *client);

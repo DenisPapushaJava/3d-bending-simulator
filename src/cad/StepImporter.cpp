@@ -1,6 +1,7 @@
 #include "bending/cad/StepImporter.h"
 #include "ModelMeasurements.h"
 
+#include "BendRadiusBindings.h"
 #include "BendRecognizer.h"
 #include "CadDocumentData.h"
 #include "ClosedCutouts.h"
@@ -24,12 +25,15 @@
 #include <Interface_CheckIterator.hxx>
 #include <STEPConstruct_UnitContext.hxx>
 #include <STEPControl_Reader.hxx>
+#include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
 #include <StepBasic_ConversionBasedUnitAndLengthUnit.hxx>
 #include <StepBasic_MeasureWithUnit.hxx>
 #include <StepBasic_SiUnit.hxx>
 #include <StepBasic_SiUnitAndLengthUnit.hxx>
+#include <StepData_Protocol.hxx>
 #include <StepData_StepModel.hxx>
+#include <StepData_StepWriter.hxx>
 #include <StepGeom_GeomRepContextAndGlobUnitAssCtxAndGlobUncertaintyAssCtx.hxx>
 #include <StepGeom_GeometricRepresentationContext.hxx>
 #include <StepGeom_GeometricRepresentationContextAndGlobalUnitAssignedContext.hxx>
@@ -44,6 +48,7 @@
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <XSControl_Controller.hxx>
 #include <XSControl_TransferReader.hxx>
 #include <XSControl_WorkSession.hxx>
 
@@ -61,6 +66,31 @@ namespace bending::cad {
 std::mutex &stepExchangeMutex() {
     static std::mutex mutex;
     return mutex;
+}
+
+std::string writeStepSolid(const TopoDS_Shape &solid, std::stop_token stop) {
+    if (stop.stop_requested())
+        return {};
+    std::lock_guard lock(stepExchangeMutex());
+    if (stop.stop_requested())
+        return {};
+    STEPControl_Writer writer;
+    const auto model = writer.Model();
+    model->SetLocalLengthUnit(1.);
+    model->SetWriteLengthUnit(1.);
+    if (writer.Transfer(solid, STEPControl_ManifoldSolidBrep) != IFSelect_RetDone ||
+        stop.stop_requested())
+        return {};
+    const auto protocol =
+        Handle(StepData_Protocol)::DownCast(writer.WS()->NormAdaptor()->Protocol());
+    if (protocol.IsNull())
+        return {};
+    StepData_StepWriter serializer(model);
+    serializer.SendModel(protocol);
+    std::ostringstream stream;
+    if (!serializer.Print(stream))
+        return {};
+    return std::move(stream).str();
 }
 
 namespace {
@@ -385,6 +415,21 @@ StepImportResult StepImporter::readBytes(std::string source, const std::filesyst
                                          std::stop_token stop,
                                          const application::ImportProgress &progress,
                                          std::optional<core::SheetProfile> profile) const {
+    return readSnapshot(std::move(source), path, stop, progress, std::move(profile), false);
+}
+
+StepImportResult StepImporter::readBendRadiusVariant(
+    std::string source, const std::filesystem::path &path, std::stop_token stop,
+    const application::ImportProgress &progress,
+    std::shared_ptr<const application::AppliedBendRadius> recipe) const {
+    return readSnapshot(std::move(source), path, stop, progress, {}, true, std::move(recipe));
+}
+
+StepImportResult
+StepImporter::readSnapshot(std::string source, const std::filesystem::path &path,
+                           std::stop_token stop, const application::ImportProgress &progress,
+                           std::optional<core::SheetProfile> profile, bool bendRadiusVariant,
+                           std::shared_ptr<const application::AppliedBendRadius> recipe) const {
     std::vector<ImportDiagnostic> diagnostics;
     const auto fail = [&](StepImportErrorCode code, std::string detail) -> StepImportResult {
         return StepImportError{code, std::move(detail), std::move(diagnostics)};
@@ -611,6 +656,17 @@ StepImportResult StepImporter::readBytes(std::string source, const std::filesyst
             // Optional drawing classification must leave a valid solid usable.
         }
         data->metadata.confirmedTubeProfile = data->tubeProfile.has_value();
+        if (bendRadiusVariant) {
+            if (!hasBendCandidates || data->metadata.confirmedTubeProfile) {
+                return fail(StepImportErrorCode::InvalidGeometry,
+                            "STEP варианта должен содержать листовую деталь с гибами.");
+            }
+            data->metadata.bendRadiusVariant = true;
+            if (recipe)
+                data->metadata.radiusSourceBends =
+                    bindRadiusVariantBends(*recipe, data->metadata, faces, stop);
+            data->metadata.appliedBendRadius = std::move(recipe);
+        }
         for (int i = 1; i <= faces.Extent(); ++i) {
             if (stop.stop_requested()) {
                 return fail(StepImportErrorCode::Cancelled, "Import cancelled during preparation");
