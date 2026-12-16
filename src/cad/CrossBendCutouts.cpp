@@ -200,7 +200,9 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
                 continue;
             if (singleDrillWall && (pending.front() == a.face || pending.front() == b.face))
                 continue;
-            const std::size_t expectedWalls = singleDrillWall ? 2 : 4;
+            // Periodic drill walls may have a different number of fragments after STEP
+            // exchange. Walk the full connected boundary and cap the number of faces.
+            const std::size_t maximumWalls = singleDrillWall ? 2 : 4;
             const auto drill =
                 fullCylinder
                     ? seedSurface.Cylinder()
@@ -219,7 +221,7 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
                 const auto id = pending[cursor];
                 if (!result.walls.insert(id).second)
                     continue;
-                if (result.walls.size() > expectedWalls) {
+                if (result.walls.size() > maximumWalls) {
                     valid = false;
                     break;
                 }
@@ -248,11 +250,9 @@ std::optional<Hole> enclosedHole(const Topology &topology, int seed, double tole
                         pending.push_back(next);
                 }
             }
-            if (!valid ||
-                (fullCylinder
-                     ? directFlanges != std::set<int>{first, second}
-                     : result.walls.size() != expectedWalls || !observed.contains(first) ||
-                           !observed.contains(second) || (singleDrillWall && observed.size() != 2)))
+            if (!valid || (fullCylinder ? directFlanges != std::set<int>{first, second}
+                                        : !observed.contains(first) || !observed.contains(second) ||
+                                              (singleDrillWall && observed.size() != 2)))
                 continue;
             for (const int wall : result.walls)
                 BRepBndLib::AddOptimal(topology.faces(wall), result.bounds, false, false);
