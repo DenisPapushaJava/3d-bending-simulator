@@ -160,10 +160,16 @@ void fullPairedWallForSimulation(const std::filesystem::path &folder) {
     const auto &native = static_cast<const cad::CadDocument &>(*doc);
     TopTools_IndexedMapOfShape importedFaces;
     TopExp::MapShapes(cad::OcctDocumentAccess::simulationShape(native), TopAbs_FACE, importedFaces);
+    const auto faceCount = static_cast<std::size_t>(importedFaces.Extent());
     const bool recoveredWall = std::ranges::any_of(prepared->layout->walls, [&](const auto &wall) {
+        const auto [firstFace, secondFace] = wall.faces;
+        check(firstFace > 0 && firstFace <= faceCount && secondFace > 0 && secondFace <= faceCount,
+              "The reconstructed wall points outside the imported face map");
         GProp_GProps first, second, material;
-        BRepGProp::SurfaceProperties(importedFaces(wall.faces[0]), first);
-        BRepGProp::SurfaceProperties(importedFaces(wall.faces[1]), second);
+        BRepGProp::SurfaceProperties(importedFaces(static_cast<Standard_Integer>(firstFace)),
+                                     first);
+        BRepGProp::SurfaceProperties(importedFaces(static_cast<Standard_Integer>(secondFace)),
+                                     second);
         BRepGProp::VolumeProperties(wall.solid, material);
         return std::abs(second.Mass() - first.Mass() - 12.) < 1.e-5 &&
                std::abs(material.Mass() - 2. * second.Mass()) < 1.e-5;

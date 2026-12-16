@@ -242,17 +242,17 @@ void slottedFlange(const std::filesystem::path &folder) {
         }
         return BRepAlgoAPI_Cut(channel, cutter).Shape();
     };
-    const auto far = writeAndRead(slotted(25.), folder / "slot-flat.step");
-    const auto preserved = change(far, {6.43, 6.43});
+    const auto slotOnFlange = writeAndRead(slotted(25.), folder / "slot-flat.step");
+    const auto preserved = change(slotOnFlange, {6.43, 6.43});
     const auto &profile = *preserved.flat->info().cutProfile;
     require(profile.loops.size() == 2 && profile.loops.back().radiusMm == 0 &&
                 profile.nominalCircles.empty(),
             "A slot outside the changed bend must stay a slot");
-    const auto near = writeAndRead(slotted(8.9), folder / "slot-near-bend.step");
-    const auto rejected = cad::BendRadiusBuilder{}.build(near, {6.43, 6.43}, request, {});
+    const auto slotNearBend = writeAndRead(slotted(8.9), folder / "slot-near-bend.step");
+    const auto rejected = cad::BendRadiusBuilder{}.build(slotNearBend, {6.43, 6.43}, request, {});
     const auto *error = std::get_if<application::ImportError>(&rejected);
     require(error && error->sourceBendIndex &&
-                *error->sourceBendIndex < near->metadata().bendAnalysis.bends.size(),
+                *error->sourceBendIndex < slotNearBend->metadata().bendAnalysis.bends.size(),
             "A slot newly crossing a bend must never be treated as a circle");
 }
 
@@ -504,12 +504,12 @@ void coaxialOpenings(const std::filesystem::path &folder) {
     const auto before = openingCylinders(*document, radii, axis);
     require(before.size() == 2, "The coaxial fixture needs two separate through-hole cylinders");
     const auto &bends = document->metadata().bendAnalysis.bends;
-    const auto near = std::ranges::find_if(bends, [](const auto &bend) {
+    const auto entryBend = std::ranges::find_if(bends, [](const auto &bend) {
         return equal(bend.axisStart.y, 0.) && equal(bend.axisEnd.y, 0.);
     });
-    require(near != bends.end(), "Missing bend on the flange near the drilled entry");
+    require(entryBend != bends.end(), "Missing bend on the flange near the drilled entry");
     std::vector<std::optional<double>> targets(bends.size());
-    targets[static_cast<std::size_t>(near - bends.begin())] = 2.5;
+    targets[static_cast<std::size_t>(entryBend - bends.begin())] = 2.5;
     const auto changed = change(document, targets);
     const auto &profile = *changed.flat->info().cutProfile;
     require(profile.loops.size() == 3 && profile.nominalCircles.size() == 1 &&

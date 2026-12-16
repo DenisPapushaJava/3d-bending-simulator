@@ -3168,7 +3168,7 @@ void checkExportedCutProfile(const application::FlatPatternInfo &info, const QBy
     const auto entities = dxfGeometryEntities(bytes, QStringLiteral("0"));
     qsizetype entityIndex = 0;
     constexpr double tolerance = 1.e-4;
-    const auto near = [](auto a, auto b) { return std::abs(a - b) <= tolerance; };
+    const auto closeEnough = [](auto a, auto b) { return std::abs(a - b) <= tolerance; };
     for (const auto &loop : info.cutProfile->loops) {
         const auto count = loop.radiusMm > 0 ? 1 : loop.vertices.size();
         for (std::size_t edge = 0; edge < count; ++edge) {
@@ -3186,10 +3186,11 @@ void checkExportedCutProfile(const application::FlatPatternInfo &info, const QBy
                 throw std::runtime_error("Missing or invalid DXF geometry coordinate");
             };
             const auto matchesXY = [&](int x, int y, const application::PointMm &expected) {
-                return near(value(x), expected.x) && near(value(y), expected.y);
+                return closeEnough(value(x), expected.x) && closeEnough(value(y), expected.y);
             };
             if (loop.radiusMm > 0) {
-                check(tags.front() == QStringLiteral("CIRCLE") && near(value(40), loop.radiusMm) &&
+                check(tags.front() == QStringLiteral("CIRCLE") &&
+                          closeEnough(value(40), loop.radiusMm) &&
                           matchesXY(10, 20, frame.map(loop.centre)),
                       "DXF changed a verified circle's size or position");
                 continue;
@@ -3208,13 +3209,13 @@ void checkExportedCutProfile(const application::FlatPatternInfo &info, const QBy
                 const auto sweep =
                     std::fmod(endAngle - startAngle + 2 * std::numbers::pi, 2 * std::numbers::pi);
                 const auto matchesAt = [&](double radians, const application::PointMm &point) {
-                    return near(centreX + radius * std::cos(radians), point.x) &&
-                           near(centreY + radius * std::sin(radians), point.y);
+                    return closeEnough(centreX + radius * std::cos(radians), point.x) &&
+                           closeEnough(centreY + radius * std::sin(radians), point.y);
                 };
                 check(tags.front() == QStringLiteral("ARC") &&
                           matchesAt(startAngle, vertex.bulge > 0 ? start : end) &&
                           matchesAt(endAngle, vertex.bulge > 0 ? end : start) &&
-                          near(sweep, 4 * std::abs(std::atan(vertex.bulge))),
+                          closeEnough(sweep, 4 * std::abs(std::atan(vertex.bulge))),
                       "DXF changed a verified cutting arc");
             }
         }

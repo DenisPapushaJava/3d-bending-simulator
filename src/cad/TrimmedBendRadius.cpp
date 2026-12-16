@@ -158,8 +158,8 @@ AxialRange rectangularSeam(const TopoDS_Shape &shape, Wall wall, const gp_Vec &s
 
     const auto ray = radial(wall == Wall::Parent ? angle : 0.);
     const auto depth = [&](const gp_Pnt &p) { return (gp_Vec(p.XYZ()) - shift).Dot(ray); };
-    const auto far = std::numeric_limits<double>::infinity();
-    AxialRange axial{far, -far}, across{far, -far};
+    const auto infinity = std::numeric_limits<double>::infinity();
+    AxialRange axial{infinity, -infinity}, across{infinity, -infinity};
     double perimeter = 0.;
     std::array<std::pair<gp_Pnt, gp_Pnt>, 4> rails;
     std::size_t count = 0;

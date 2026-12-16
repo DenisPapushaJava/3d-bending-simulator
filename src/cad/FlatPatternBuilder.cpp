@@ -1584,12 +1584,12 @@ static FlatPatternResult buildSheet(DocumentPtr document, FlatPatternRequest req
         if (repaired)
             result->drawingCutFace = verifiedStock;
         if (restoredOwnershipVerified && !result->drawingCutFace.IsNull()) {
-            const auto &regions = result->layout.bends;
+            const auto &bendRegions = result->layout.bends;
             const auto region =
-                std::find_if(regions.begin(), regions.end(), [&](const auto &entry) {
+                std::find_if(bendRegions.begin(), bendRegions.end(), [&](const auto &entry) {
                     return entry.bendIndex == bends.size() - 1;
                 });
-            if (region != regions.end()) {
+            if (region != bendRegions.end()) {
                 try {
                     result->restoredDrawingBend = restoredSourceBend(
                         bends.back(), *region, *result, OcctDocumentAccess::shape(*native), faces,
