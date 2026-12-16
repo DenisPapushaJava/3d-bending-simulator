@@ -1400,7 +1400,7 @@ struct SheetProfileDialog::Impl {
         return control;
     }
 
-    QAction *historyAction(QWidget *parent, QHBoxLayout *toolbar, bool redo, const char *name,
+    QAction *historyAction(QWidget *parent, QHBoxLayout *toolbar, bool redo, const char *objectName,
                            const QString &label) const {
         auto *action = new QAction(label, dialog);
         auto *control = new QToolButton(parent);
@@ -1421,7 +1421,7 @@ struct SheetProfileDialog::Impl {
         action->setShortcuts(keys);
         action->setEnabled(false);
         dialog->addAction(action);
-        control->setObjectName(QString::fromLatin1(name));
+        control->setObjectName(QString::fromLatin1(objectName));
         control->setDefaultAction(action);
         control->setAccessibleName(label);
         control->setToolButtonStyle(Qt::ToolButtonIconOnly);
@@ -1661,9 +1661,9 @@ struct SheetProfileDialog::Impl {
                                                   : QStringLiteral("Поворот по часовой стрелке"));
     }
 
-    QToolButton *directionButton(QWidget *parent, const QString &name) const {
+    QToolButton *directionButton(QWidget *parent, const QString &objectName) const {
         auto *control = new QToolButton(parent);
-        control->setObjectName(name);
+        control->setObjectName(objectName);
         control->setAccessibleName(QStringLiteral("Сменить сторону гиба"));
         control->setToolTip(QStringLiteral("Сменить сторону гиба"));
         control->setToolButtonStyle(Qt::ToolButtonIconOnly);
@@ -1935,9 +1935,9 @@ struct SheetProfileDialog::Impl {
             candidate.bends.push_back(*extension.bend);
             linked.push_back(true);
         } else {
-            auto &length =
+            auto &flangeLength =
                 activeEnd == End::First ? candidate.flangeMm.front() : candidate.flangeMm.back();
-            length += extension.flangeMm;
+            flangeLength += extension.flangeMm;
         }
         if (extension.newAnchor) {
             edit.anchor = extension.newAnchor;

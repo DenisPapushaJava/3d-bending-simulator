@@ -110,8 +110,8 @@ std::optional<core::SheetProfile> readSheetProfile(const QJsonValue &value) {
             return {};
         profile.flangeMm.push_back(flange.toDouble());
     }
-    for (const auto &value : bendValues) {
-        const auto bend = value.toObject();
+    for (const auto &bendValue : bendValues) {
+        const auto bend = bendValue.toObject();
         const auto angle = bend.value(QStringLiteral("angleDeg"));
         const auto left = bend.value(QStringLiteral("turnLeft"));
         const auto radius = bend.value(QStringLiteral("insideRadiusMm"));
@@ -318,8 +318,8 @@ std::optional<SavedBendRadiusRecipe> readBendRadiusRecipe(const QCborValue &valu
     std::vector<BendPreparation> anchors;
     anchors.reserve(radii.size());
     constexpr double invalidNumber = std::numeric_limits<double>::quiet_NaN();
-    for (const auto value : originalBends) {
-        const auto row = value.toArray();
+    for (const auto bendValue : originalBends) {
+        const auto row = bendValue.toArray();
         if (row.size() != 12 || !row.at(10).isBool())
             return {};
         const auto number = [&](qsizetype index) { return row.at(index).toDouble(invalidNumber); };

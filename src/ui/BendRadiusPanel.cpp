@@ -217,9 +217,9 @@ BendRadiusPanel::BendRadiusPanel(ImportController &controller, QWidget *parent)
         field->setSuffix(QStringLiteral(" мм"));
         field->setSpecialValueText(QStringLiteral("Укажите"));
         field->installEventFilter(this);
-        auto *input = static_cast<RadiusSpinBox *>(field)->input();
-        input->installEventFilter(this);
-        connect(input, &QLineEdit::textEdited, this, [this] { updateAxialReliefControls(); });
+        auto *reliefInput = static_cast<RadiusSpinBox *>(field)->input();
+        reliefInput->installEventFilter(this);
+        connect(reliefInput, &QLineEdit::textEdited, this, [this] { updateAxialReliefControls(); });
         connect(field, &QDoubleSpinBox::valueChanged, this,
                 [this] { updateAxialReliefControls(); });
     }
@@ -356,10 +356,10 @@ void BendRadiusPanel::resetForSource(application::DocumentPtr source, bool keepE
             auto index = std::optional{i};
             if (metadata.appliedBendRadius)
                 index = i < bindings.size() ? bindings[i] : std::nullopt;
-            const auto data = index && *index < individual_.size()
-                                  ? QVariant::fromValue(static_cast<qulonglong>(*index))
-                                  : QVariant{};
-            scope_->addItem(bendLabel(i), data);
+            const auto bendData = index && *index < individual_.size()
+                                      ? QVariant::fromValue(static_cast<qulonglong>(*index))
+                                      : QVariant{};
+            scope_->addItem(bendLabel(i), bendData);
         }
         requested_ = targets();
     }
