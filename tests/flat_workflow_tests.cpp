@@ -1323,6 +1323,34 @@ bool sketchPreviewChanged(const QImage &before, const QImage &after, const QRect
     return false;
 }
 
+QWidget *showAlignmentSketch(ui::SheetProfileDialog &editor, double thicknessMm) {
+    auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
+    auto *thickness = editor.findChild<QDoubleSpinBox *>("sheetProfileThickness");
+    auto *radius = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
+    check(canvas && thickness && radius, "Cannot access the sketch alignment fixture");
+    // Keep the drawing transform steady while the panel adds profile rows and the summary wraps.
+    canvas->setFixedSize(520, 350);
+    auto palette = canvas->palette();
+    palette.setColor(QPalette::Base, Qt::white);
+    palette.setColor(QPalette::Highlight, QColor(0, 40, 100));
+    canvas->setPalette(palette);
+    editor.resize(920, 560);
+    editor.show();
+    thickness->setValue(thicknessMm);
+    radius->setValue(2.);
+    QApplication::processEvents();
+    return canvas;
+}
+
+QTransform sketchProjection(const ui::SheetProfileDialog &editor, QPointF start, QPointF firstTip) {
+    const double scale = QLineF(start, firstTip).length() / editor.profile().flangeMm.front();
+    QTransform placement;
+    placement.translate(start.x(), start.y());
+    placement.scale(scale, -scale);
+    placement.rotateRadians(editor.orientationRadians());
+    return placement;
+}
+
 void pressSketchKey(QWidget *widget, int key, Qt::KeyboardModifiers modifiers = {}) {
     QPointer<QWidget> receiver(widget);
     QKeyEvent down(QEvent::KeyPress, key, modifiers);
@@ -1339,18 +1367,7 @@ void checkSketchReferenceAlignment() {
     const QColor sketchBackground(0xed, 0xf0, 0xf2);
     for (auto mode : {Mode::Height, Mode::Column, Mode::ForcedAngle}) {
         ui::SheetProfileDialog editor(std::nullopt, {}, QStringLiteral("Привязка профиля"));
-        editor.resize(920, 560);
-        editor.show();
-        auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
-        auto *thickness = editor.findChild<QDoubleSpinBox *>("sheetProfileThickness");
-        auto *radius = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
-        check(canvas && thickness && radius, "Cannot access the sketch alignment fixture");
-        auto palette = canvas->palette();
-        palette.setColor(QPalette::Base, Qt::white);
-        canvas->setPalette(palette);
-        thickness->setValue(4.);
-        radius->setValue(2.);
-        QApplication::processEvents();
+        auto *canvas = showAlignmentSketch(editor, 4.);
 
         const auto sample = [](const QImage &image, QPointF point) {
             return image.pixelColor((point * image.devicePixelRatio()).toPoint());
@@ -1424,61 +1441,59 @@ void checkSketchPolarEndAlignment() {
     enum class Mode { EqualHeight, EqualColumn, OutsideSnapRange };
     for (const auto mode : {Mode::EqualHeight, Mode::EqualColumn, Mode::OutsideSnapRange}) {
         ui::SheetProfileDialog editor(std::nullopt, {}, QStringLiteral("Равные торцы"));
-        editor.resize(920, 560);
-        editor.show();
-        auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
-        auto *thickness = editor.findChild<QDoubleSpinBox *>("sheetProfileThickness");
-        auto *radius = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
-        check(canvas && thickness && radius, "Cannot access the polar alignment fixture");
-        thickness->setValue(4.);
-        radius->setValue(2.);
-        QApplication::processEvents();
+        auto *canvas = showAlignmentSketch(editor, 4.);
 
         const bool alignColumn = mode == Mode::EqualColumn;
         const bool nearReference = mode != Mode::OutsideSnapRange;
         const auto orient = [=](QPointF p) { return alignColumn ? QPointF(p.y(), p.x()) : p; };
-        const auto click = [&](QPointF offset, Qt::KeyboardModifiers modifiers = {}) {
-            const auto point = orient(offset);
-            clickSketch(canvas, point.x(), point.y(), modifiers);
-        };
-        const QPointF reference(-95., -60.), corner(-95., 70.), active(85., 70.);
-        click(alignColumn ? active : reference);
-        click(corner);
-        click(alignColumn ? reference : active);
+        const auto first = orient(alignColumn ? QPointF(85., 70.) : QPointF(-95., -60.));
+        const auto corner = orient(QPointF(-95., 70.));
+        const auto last = orient(alignColumn ? QPointF(-95., -60.) : QPointF(85., 70.));
+        clickSketch(canvas, first.x(), first.y());
+        clickSketch(canvas, corner.x(), corner.y());
+        clickSketch(canvas, last.x(), last.y());
         if (alignColumn)
-            click(active);
+            clickSketch(canvas, first.x(), first.y());
         const auto before = editor.profile();
-        check(before.flangeMm.size() == 2 && before.bends.front().angleDeg == 90.,
+        const auto initial = core::buildSheetProfile(before);
+        const auto *initialGeometry = std::get_if<core::SheetProfileGeometry>(&initial);
+        check(before.flangeMm.size() == 2 && before.bends.front().angleDeg == 90. &&
+                  initialGeometry,
               "Cannot draw the polar alignment fixture");
-
+        const auto view = sketchProjection(editor, first, corner);
+        const auto &points = initialGeometry->dimensionPoints;
+        const auto opposite = alignColumn ? points.back() : points.front();
+        const auto active = alignColumn ? points.front() : points.back();
+        const auto reference = view.map(QPointF(opposite.x, opposite.y));
+        const auto terminal = view.map(QPointF(active.x, active.y));
+        const auto direction = orient(QPointF(0., -1.));
+        const auto levelTip =
+            terminal + direction * QPointF::dotProduct(reference - terminal, direction);
+        const auto target = levelTip - direction * (nearReference ? 2. : 17.);
         const QPointF centre(canvas->width() / 2., canvas->height() / 2.);
-        const QPointF target(active.x() + 1., reference.y() + (nearReference ? 2. : 17.));
         const auto modifiers = alignColumn ? Qt::ShiftModifier : Qt::NoModifier;
         QEvent leave(QEvent::Leave);
         QApplication::sendEvent(canvas, &leave);
         const auto baseline = canvas->grab().toImage();
-        moveSketch(canvas, orient(target), modifiers);
+        moveSketch(canvas, target, modifiers);
         const auto preview = canvas->grab().toImage();
-        const auto changedAt = [&](QPointF offset) {
-            const auto pixel = ((centre + orient(offset)) * preview.devicePixelRatio()).toPoint();
-            return preview.pixelColor(pixel) != baseline.pixelColor(pixel);
-        };
-        bool referenceVisible = false;
-        for (int x = -30; x <= 30; ++x)
-            for (int dy = -1; dy <= 1; ++dy)
-                referenceVisible |= changedAt({double(x), reference.y() + dy});
-        check(referenceVisible == nearReference,
-              "The opposite end guide disagreed with the polar snap range");
+        const auto guideHalfSize = orient(QPointF(28., 2.));
+        const auto guideCentre = centre + (reference + levelTip) / 2.;
+        const bool referenceVisible = sketchPreviewChanged(
+            baseline, preview, QRectF(guideCentre - guideHalfSize, guideCentre + guideHalfSize));
+        check(referenceVisible == nearReference, alignColumn ? "The far end column guide is missing"
+                                                 : nearReference
+                                                     ? "The far end height guide is missing"
+                                                     : "A guide appeared outside snap range");
         if (nearReference) {
-            bool directionVisible = false;
-            for (int dx = -12; dx <= 2; ++dx)
-                for (int dy = 15; dy <= 25; ++dy)
-                    directionVisible |= changedAt({active.x() + dx, reference.y() - dy});
-            check(directionVisible, "The end alignment hid the polar direction guide");
+            const auto ahead = centre + levelTip + direction * 20.;
+            check(sketchPreviewChanged(baseline, preview,
+                                       QRectF(ahead - QPointF(8., 5.), QSizeF(16., 10.))),
+                  "The end alignment hid the polar direction guide");
         }
         check(editor.profile() == before, "The combined guide committed an unclicked extension");
 
-        click(target, modifiers);
+        clickSketch(canvas, target.x(), target.y(), modifiers);
         const auto accepted = editor.profile();
         check(accepted.flangeMm.size() == 3 && accepted.bends.size() == 2,
               "The polar preview did not commit a valid flange");
@@ -1502,15 +1517,7 @@ void checkSketchPolarEndAlignment() {
 
 void checkSketchAlignmentFallback() {
     ui::SheetProfileDialog editor(std::nullopt, {}, QStringLiteral("Незамкнутый профиль"));
-    editor.resize(920, 560);
-    editor.show();
-    auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
-    auto *thickness = editor.findChild<QDoubleSpinBox *>("sheetProfileThickness");
-    auto *radius = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
-    check(canvas && thickness && radius, "Cannot access the blocked alignment fixture");
-    thickness->setValue(1.);
-    radius->setValue(2.);
-    QApplication::processEvents();
+    auto *canvas = showAlignmentSketch(editor, 1.);
 
     const QPointF reference(-115., -55.), firstCorner(110., -55.);
     clickSketch(canvas, reference.x(), reference.y());
@@ -1535,7 +1542,9 @@ void checkSketchAlignmentFallback() {
     QEvent leave(QEvent::Leave);
     QApplication::sendEvent(canvas, &leave);
     const auto baseline = canvas->grab().toImage();
-    const QPointF target(-32., reference.y() + 4.);
+    const auto &terminal = geometry->dimensionPoints.back();
+    const auto view = sketchProjection(editor, reference, firstCorner);
+    const QPointF target(view.map(QPointF(terminal.x, terminal.y)).x(), reference.y() + 4.);
     moveSketch(canvas, target);
     const auto preview = canvas->grab().toImage();
     const QPointF centre(canvas->width() / 2., canvas->height() / 2.);
@@ -1553,15 +1562,7 @@ void checkSketchAlignmentFallback() {
 
 void checkSketchExplicitPolarReference() {
     ui::SheetProfileDialog editor(std::nullopt, {}, QStringLiteral("Ориентир на диагонали"));
-    editor.resize(920, 560);
-    editor.show();
-    auto *canvas = editor.findChild<QWidget *>("sheetProfileCanvas");
-    auto *thickness = editor.findChild<QDoubleSpinBox *>("sheetProfileThickness");
-    auto *radius = editor.findChild<QDoubleSpinBox *>("sheetProfileDefaultRadius");
-    check(canvas && thickness && radius, "Cannot access the explicit polar reference fixture");
-    thickness->setValue(1.);
-    radius->setValue(2.);
-    QApplication::processEvents();
+    auto *canvas = showAlignmentSketch(editor, 1.);
 
     const QPointF opposite(-140., -55.), firstCorner(-105., 10.);
     clickSketch(canvas, opposite.x(), opposite.y());
@@ -1573,12 +1574,9 @@ void checkSketchExplicitPolarReference() {
     const auto rebuilt = core::buildSheetProfile(before);
     const auto *geometry = std::get_if<core::SheetProfileGeometry>(&rebuilt);
     check(before.flangeMm.size() == 4 && geometry, "Cannot draw the explicit reference fixture");
-    QTransform placement;
-    placement.rotateRadians(editor.orientationRadians());
-    const double scale = QLineF(opposite, firstCorner).length() / before.flangeMm.front();
+    const auto view = sketchProjection(editor, opposite, firstCorner);
     const auto offset = [&](core::ProfilePoint point) {
-        const auto placed = placement.map(QPointF(point.x, point.y));
-        return opposite + scale * QPointF(placed.x(), -placed.y());
+        return view.map(QPointF(point.x, point.y));
     };
     const auto vertex = offset(geometry->dimensionPoints[2]);
     const auto active = offset(geometry->dimensionPoints.back());
