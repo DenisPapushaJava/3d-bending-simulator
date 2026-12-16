@@ -1,12 +1,14 @@
 #pragma once
 
 #include "bending/application/Thickness.h"
+#include "bending/core/SheetProfile.h"
 #include "bending/core/ToolSelection.h"
 
 #include <array>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -81,6 +83,21 @@ struct ClosedCutouts {
     std::vector<std::size_t> boundaryFaces;
     double addedVolumeMm3 = 0.0;
 };
+enum class BendRadiusCutoutMode { PreserveContour, NominalCircles };
+class Document;
+struct BendRadiusAxialRelief {
+    double clearanceMm;
+    double supportMm;
+    // Pairs are ordered by source bend, measured inward from its axisStart and axisEnd.
+    std::vector<std::array<double, 2>> axialInsetsMm;
+    bool operator==(const BendRadiusAxialRelief &) const = default;
+};
+struct AppliedBendRadius {
+    std::shared_ptr<const Document> source;
+    std::vector<std::optional<double>> radii;
+    BendRadiusCutoutMode mode = BendRadiusCutoutMode::PreserveContour;
+    std::optional<BendRadiusAxialRelief> axialRelief{};
+};
 struct DocumentMetadata {
     std::filesystem::path sourcePath;
     std::vector<std::string> sourceLengthUnits;
@@ -98,6 +115,11 @@ struct DocumentMetadata {
     // Prepared source-only hints; bend IDs belong to this import's bendAnalysis.
     std::vector<core::ToolFlangeHint> toolShapeHints{};
     bool confirmedTubeProfile = false; // Source geometry passed the tube drawing recognizer.
+    std::optional<core::SheetProfile> sheetProfile{}; // Validated recipe for a drawn STEP snapshot.
+    bool bendRadiusVariant = false; // STEP snapshot for the applied radius variant.
+    std::shared_ptr<const AppliedBendRadius> appliedBendRadius{};
+    // Current recognized bend -> zone in the original radius recipe. Unconfirmed links stay empty.
+    std::vector<std::optional<std::size_t>> radiusSourceBends{};
 };
 
 // Immutable snapshot shared by the session and its presenter after worker preparation ends.

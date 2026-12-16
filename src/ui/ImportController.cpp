@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QThread>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <optional>
@@ -14,8 +15,36 @@
 namespace bending::ui {
 using namespace application;
 
+namespace {
+bool finiteRelief(const BendRadiusAxialRelief &relief,
+                  std::span<const std::optional<double>> radii) {
+    if (!std::isfinite(relief.clearanceMm) || relief.clearanceMm <= 0. ||
+        !std::isfinite(relief.supportMm) || relief.supportMm <= 0. ||
+        std::ranges::none_of(radii, [](const auto &radius) { return radius.has_value(); }))
+        return false;
+    if (relief.axialInsetsMm.empty())
+        return true;
+    if (relief.axialInsetsMm.size() != radii.size())
+        return false;
+    bool hasCut = false;
+    for (std::size_t i = 0; i < radii.size(); ++i)
+        for (const double inset : relief.axialInsetsMm[i]) {
+            if (!std::isfinite(inset) || inset < 0. || (inset > 0. && !radii[i]))
+                return false;
+            hasCut |= inset > 0.;
+        }
+    return hasCut;
+}
+} // namespace
+
 class ImportController::Impl {
   public:
+    struct ProfileJob {
+        std::shared_ptr<const SheetProfileBuilder> builder;
+        core::SheetProfile profile;
+        SheetProfilePublication publication;
+    };
+
     Impl(ImportController *controller, std::shared_ptr<const DocumentImporter> service,
          Presenter display)
         : owner(controller), importer(std::move(service)), presenter(std::move(display)) {
@@ -35,28 +64,40 @@ class ImportController::Impl {
         }
         const auto request = *pending;
         pending.reset();
+        auto profile = std::exchange(pendingProfile, {});
         beginForeground();
         const auto token = stop.get_token();
         running = true;
         // Only this task executes in the worker. Session and presentation stay in the GUI thread.
         QMetaObject::invokeMethod(
             worker,
-            [this, request, token, service = importer] {
+            [this, request, token, service = importer, profile = std::move(profile)] {
                 ImportResult result =
                     ImportError{ImportErrorCode::Cancelled, "Import cancelled", {}};
                 if (!token.stop_requested()) {
                     try {
-                        result = service->load(
-                            request.source, token, [this, request](ImportPhase phase) {
-                                QMetaObject::invokeMethod(
-                                    owner,
-                                    [this, request, phase] {
-                                        if (!stopping && session.updateProgress(request, phase)) {
-                                            emit owner->stateChanged();
-                                        }
-                                    },
-                                    Qt::QueuedConnection);
-                            });
+                        const auto progress = [this, request](ImportPhase phase) {
+                            QMetaObject::invokeMethod(
+                                owner,
+                                [this, request, phase] {
+                                    if (!stopping && session.updateProgress(request, phase)) {
+                                        emit owner->stateChanged();
+                                    }
+                                },
+                                Qt::QueuedConnection);
+                        };
+                        result = profile ? profile->builder->build(profile->profile, request.source,
+                                                                   token, progress)
+                                         : service->load(request.source, token, progress);
+                        if (profile) {
+                            const auto document = resultDocument(result);
+                            if (document &&
+                                (document->metadata().sheetProfile != profile->profile ||
+                                 !std::holds_alternative<DocumentPtr>(result)))
+                                result = ImportError{ImportErrorCode::InvalidGeometry,
+                                                     "The built profile differs from the sketch",
+                                                     {}};
+                        }
                     } catch (const std::exception &error) {
                         result = ImportError{ImportErrorCode::UnexpectedFailure, error.what(), {}};
                     } catch (...) {
@@ -66,8 +107,12 @@ class ImportController::Impl {
                 }
                 QMetaObject::invokeMethod(
                     owner,
-                    [this, request, result = std::move(result)]() mutable {
+                    [this, request, result = std::move(result),
+                     publication =
+                         profile ? std::optional{profile->publication} : std::nullopt]() mutable {
                         running = false;
+                        if (profileRequestId == request.id)
+                            profileRequestId.reset();
                         if (stopping) {
                             return;
                         }
@@ -95,9 +140,17 @@ class ImportController::Impl {
                             const auto revision = session.revision();
                             auto *project = std::get_if<OpenedProject>(&result);
                             auto restoredDxf = project ? std::move(project->dxf) : ProjectDxf{};
-                            session.complete(request, std::move(result));
-                            if (session.revision() != revision)
+                            session.complete(request, std::move(result), publication);
+                            if (session.revision() != revision) {
+                                if (publication) {
+                                    discardRouteCache();
+                                    invalidateRoute();
+                                    invalidateFlat();
+                                    invalidatePreview();
+                                    invalidateDrawing();
+                                }
                                 dxf = std::move(restoredDxf);
+                            }
                         }
                         dispatch();
                         emit owner->stateChanged();
@@ -115,6 +168,56 @@ class ImportController::Impl {
     QObject *worker = nullptr;
     std::stop_source stop; // Foreground cancellation; read-ahead has its own source.
     std::optional<ImportRequest> pending;
+    std::optional<ProfileJob> pendingProfile;
+    std::optional<std::uint64_t> profileRequestId;
+    struct RadiusSource {
+        DocumentPtr document;
+        std::uint64_t revision;
+        std::uint64_t editRevision;
+        FlatPatternRequest flat;
+        bool operator==(const RadiusSource &) const = default;
+    };
+    struct RadiusInputEdit {
+        std::function<void(QString)> completion;
+    };
+    struct RadiusKey {
+        DocumentPtr original;
+        std::shared_ptr<const BendRadiusBuilder> builder;
+        FlatPatternRequest request;
+        std::vector<std::optional<double>> radii;
+        std::optional<BendRadiusAxialRelief> relief{};
+        bool operator==(const RadiusKey &) const = default;
+    };
+    struct RadiusJob {
+        RadiusSource source;
+        RadiusKey key;
+        std::stop_source stop;
+        std::optional<RadiusInputEdit> inputEdit;
+    };
+    struct ReadyRadius {
+        RadiusKey key;
+        BendRadiusVariant variant;
+    };
+    struct RadiusDraft {
+        RadiusSource source;
+        RadiusKey key;
+        std::optional<BendRadiusResult> result;
+        [[nodiscard]] bool matches(const RadiusJob &job) const {
+            return !job.inputEdit && !job.stop.stop_requested() && source == job.source &&
+                   key == job.key;
+        }
+    };
+    struct RadiusSourceFlat {
+        DocumentPtr document;
+        FlatPatternRequest request;
+        FlatPatternPtr flat;
+    };
+    std::optional<RadiusSourceFlat> radiusSourceFlat;
+    std::shared_ptr<const BendRadiusBuilder> radiusBuilder;
+    std::shared_ptr<RadiusJob> activeRadius;
+    std::optional<RadiusJob> pendingRadius;
+    std::vector<ReadyRadius> readyRadii;
+    std::optional<RadiusDraft> radiusDraft;
     bool running = false; // Foreground queued/running; speculative work has its own slot.
     bool stopping = false;
     bool saving = false;
@@ -222,6 +325,8 @@ class ImportController::Impl {
     ProjectDxf dxf;
     std::optional<FlatPatternError> flatError;
     std::optional<FlatPatternRequest> flatRequest;
+    std::optional<FlatPatternError> crossBendCutError;
+    bool allowCrossBendCutouts = false;
     struct FlatJob {
         DocumentPtr document;
         FlatPatternRequest request;
@@ -231,13 +336,51 @@ class ImportController::Impl {
     };
     std::shared_ptr<FlatJob> activeFlat;
     [[nodiscard]] FlatPatternRequest currentFlatRequest() const {
-        return {session.unfoldSettings(), session.manualThicknessMm()};
+        return {session.unfoldSettings(), session.manualThicknessMm(), allowCrossBendCutouts};
+    }
+    [[nodiscard]] RadiusSource currentRadiusSource() const {
+        // A published variant must have a confirmed cut profile even if the source preview
+        // was permitted to ignore unverified crossings.
+        return {session.document(),
+                session.revision(),
+                session.editRevision(),
+                {session.unfoldSettings(), session.manualThicknessMm(), false}};
+    }
+    [[nodiscard]] bool currentRadiusSource(const RadiusSource &source) const {
+        return !stopping && !session.activeRequest() && source == currentRadiusSource();
+    }
+    bool clearRadius() {
+        const auto interrupted = activeRadius && activeRadius->stop.request_stop();
+        const bool changed = interrupted || pendingRadius || radiusDraft;
+        pendingRadius.reset();
+        radiusDraft.reset();
+        return changed;
+    }
+    void rememberRadius(const RadiusKey &key, const BendRadiusVariant &variant) {
+        std::erase_if(readyRadii, [&](const auto &entry) { return entry.key == key; });
+        constexpr std::size_t readyLimit = 2;
+        if (readyRadii.size() >= readyLimit)
+            readyRadii.erase(readyRadii.begin());
+        readyRadii.push_back({key, {variant.document, variant.flat, {}, variant.cornerChange}});
+    }
+    void rememberRadiusSource(const RadiusKey &key, const FlatPatternPtr &sourceFlat) {
+        if (validFlat(sourceFlat, key.request) && sourceFlat->info().cutProfile &&
+            !sourceFlat->info().cutProfile->loops.empty())
+            radiusSourceFlat = RadiusSourceFlat{key.original, key.request, sourceFlat};
+    }
+    void dispatchRadius();
+    [[nodiscard]] QString publishRadiusVariant(const BendRadiusVariant &, DocumentSession);
+    static bool shareableWithDrawing(const FlatPatternPtr &pattern) {
+        return pattern && application::canUseFlatPatternOnDrawing(pattern->info());
     }
     static bool validFlat(const FlatPatternPtr &pattern, const FlatPatternRequest &request) {
         if (!pattern)
             return false;
         const auto &info = pattern->info();
-        return info.settings == request.settings && std::isfinite(info.thicknessMm) &&
+        const bool restoredCutoutsAllowed =
+            info.cutProfile ? !info.cutProfile->loops.empty() : request.allowCrossBendCutouts;
+        return (!info.ignoredCrossBendCutouts || restoredCutoutsAllowed) &&
+               info.settings == request.settings && std::isfinite(info.thicknessMm) &&
                info.thicknessMm > 0 && std::isfinite(info.bounds.maximum.x) &&
                info.bounds.maximum.x > 0 && std::isfinite(info.bounds.maximum.y) &&
                info.bounds.maximum.y > 0;
@@ -249,11 +392,24 @@ class ImportController::Impl {
             activeFlat.reset();
         }
     }
-    void invalidateFlat() {
+    void clearFlatPreview() {
         cancelFlatJob();
         flat.reset();
         flatError.reset();
         flatRequest.reset();
+    }
+    void invalidateFlat() {
+        clearFlatPreview();
+        crossBendCutError.reset();
+        allowCrossBendCutouts = false;
+        dxf = {};
+    }
+    void rememberCrossBendCutError(const FlatPatternError &error) {
+        if (error.code != FlatPatternErrorCode::UnsupportedGeometry || !error.crossBendCutouts)
+            return;
+        crossBendCutError = error;
+        if (!allowCrossBendCutouts)
+            flatError = error;
         dxf = {};
     }
     void invalidateDrawing() {
@@ -278,6 +434,139 @@ class ImportController::Impl {
         }
     }
 };
+
+void ImportController::Impl::dispatchRadius() {
+    if (stopping || running || !pendingRadius)
+        return;
+    auto job = std::move(*pendingRadius);
+    pendingRadius.reset();
+    if (!currentRadiusSource(job.source))
+        return;
+    const auto &key = job.key;
+    // Keep the original proof when applying a variant replaces the displayed flat.
+    if (session.document() == key.original && flatRequest == key.request)
+        rememberRadiusSource(key, flat);
+    FlatPatternPtr preparedSource;
+    if (radiusSourceFlat && radiusSourceFlat->document == key.original &&
+        radiusSourceFlat->request == key.request)
+        preparedSource = radiusSourceFlat->flat;
+    cancelPrefetch();
+    cancelFlatJob();
+    activeRadius = std::make_shared<RadiusJob>(std::move(job));
+    running = true;
+    QMetaObject::invokeMethod(
+        worker,
+        [this, work = activeRadius, preparedSource = std::move(preparedSource)] {
+            const auto token = work->stop.get_token();
+            const auto &key = work->key;
+            BendRadiusResult result =
+                ImportError{ImportErrorCode::Cancelled, "Radius change cancelled", {}};
+            try {
+                if (!token.stop_requested()) {
+                    result = key.relief
+                                 ? key.builder->buildWithAxialRelief(key.original, key.radii,
+                                                                     key.request, *key.relief,
+                                                                     token, preparedSource)
+                                 : key.builder->build(key.original, key.radii, key.request, token,
+                                                      preparedSource, true);
+                    if (const auto *variant = std::get_if<BendRadiusVariant>(&result)) {
+                        const auto &recipe = work->source.document->metadata().appliedBendRadius;
+                        const auto candidateRecipe =
+                            variant->document ? variant->document->metadata().appliedBendRadius
+                                              : nullptr;
+                        const auto *appliedRelief = candidateRecipe && candidateRecipe->axialRelief
+                                                        ? &*candidateRecipe->axialRelief
+                                                        : nullptr;
+                        const bool restoringOriginal = std::ranges::none_of(
+                            key.radii, [](const auto &r) { return r.has_value(); });
+                        const bool expectedDocument =
+                            variant->document && variant->document != work->source.document &&
+                            (restoringOriginal ? recipe && recipe->source == variant->document
+                                               : variant->document->metadata().bendRadiusVariant);
+                        const auto &corner = variant->cornerChange;
+                        const bool validCorner =
+                            !corner ||
+                            (!restoringOriginal && corner->sourceBendIndex < key.radii.size() &&
+                             key.radii[corner->sourceBendIndex] &&
+                             corner->adjacentBendIndex < key.radii.size() &&
+                             corner->sourceBendIndex != corner->adjacentBendIndex &&
+                             std::isfinite(corner->clearanceMm) && corner->clearanceMm > 0.);
+                        const bool validRelief =
+                            key.relief
+                                ? appliedRelief && candidateRecipe->source == key.original &&
+                                      candidateRecipe->radii == key.radii &&
+                                      candidateRecipe->mode ==
+                                          BendRadiusCutoutMode::PreserveContour &&
+                                      !appliedRelief->axialInsetsMm.empty() &&
+                                      finiteRelief(*appliedRelief, key.radii) &&
+                                      appliedRelief->clearanceMm == key.relief->clearanceMm &&
+                                      appliedRelief->supportMm == key.relief->supportMm &&
+                                      (key.relief->axialInsetsMm.empty() ||
+                                       *appliedRelief == *key.relief)
+                                : !appliedRelief;
+                        if (!expectedDocument || !validCorner || !validRelief ||
+                            variant->document->sourceStep().empty() ||
+                            !validFlat(variant->flat, key.request) ||
+                            !variant->flat->info().cutProfile ||
+                            variant->flat->info().cutProfile->loops.empty() ||
+                            variant->flat->info().cutProfile->blindOpenings)
+                            result = ImportError{ImportErrorCode::InvalidGeometry,
+                                                 "The variant has no confirmed cut contour",
+                                                 {}};
+                    }
+                }
+            } catch (const std::exception &error) {
+                result = ImportError{ImportErrorCode::UnexpectedFailure, error.what(), {}};
+            } catch (...) {
+                result = ImportError{
+                    ImportErrorCode::UnexpectedFailure, "Unexpected radius change failure", {}};
+            }
+            QMetaObject::invokeMethod(
+                owner,
+                [this, work, result = std::move(result)]() mutable {
+                    running = false;
+                    activeRadius.reset();
+                    if (stopping)
+                        return;
+                    QString error;
+                    const bool inputEdit = work->inputEdit.has_value();
+                    if (!work->stop.stop_requested() && currentRadiusSource(work->source)) {
+                        const auto *variant = std::get_if<BendRadiusVariant>(&result);
+                        if (variant)
+                            rememberRadiusSource(work->key, variant->verifiedSourceFlat);
+                        if (!inputEdit) {
+                            if (variant)
+                                rememberRadius(work->key, *variant);
+                            if (radiusDraft && radiusDraft->matches(*work))
+                                radiusDraft->result = std::move(result);
+                        } else if (variant) {
+                            auto updated = session;
+                            const auto &flat = work->key.request;
+                            if (updated.setPartInputs(work->source.revision,
+                                                      work->source.editRevision,
+                                                      flat.manualThicknessMm, flat.settings))
+                                error = publishRadiusVariant(*variant, std::move(updated));
+                            else
+                                error = QStringLiteral("Параметры детали изменились.");
+                        } else {
+                            error = QString::fromStdString(std::get<ImportError>(result).detail);
+                            if (error.isEmpty())
+                                error = QStringLiteral("Не удалось перестроить деталь.");
+                        }
+                    } else if (inputEdit) {
+                        error = QStringLiteral("Перестроение детали отменено.");
+                    }
+                    dispatch();
+                    dispatchRadius();
+                    dispatchPrefetch();
+                    emit owner->stateChanged();
+                    if (inputEdit && work->inputEdit->completion)
+                        work->inputEdit->completion(std::move(error));
+                },
+                Qt::QueuedConnection);
+        },
+        Qt::QueuedConnection);
+}
 
 void ImportController::Impl::dispatchPrefetch() {
     if (stopping || running || pending || pendingDraft || activePrefetch || activeFlat ||
@@ -483,6 +772,9 @@ void ImportController::open(std::filesystem::path path) {
         return;
     }
     impl_->stop.request_stop();
+    impl_->clearRadius();
+    impl_->radiusSourceFlat.reset();
+    impl_->readyRadii.clear();
     impl_->discardRouteCache();
     impl_->invalidateRoute();
     impl_->invalidateFlat();
@@ -490,12 +782,225 @@ void ImportController::open(std::filesystem::path path) {
     impl_->invalidateDrawing();
     ++impl_->saveId;
     impl_->writeError.clear();
+    impl_->profileRequestId.reset();
+    impl_->pendingProfile.reset();
     impl_->pending = impl_->session.beginImport(std::move(path));
     impl_->dispatch();
     emit stateChanged();
 }
 
+bool ImportController::prepareSheetProfile(std::shared_ptr<const SheetProfileBuilder> builder,
+                                           std::filesystem::path name, core::SheetProfile profile,
+                                           SheetProfilePublication publication) {
+    auto &state = *impl_;
+    const auto &current = state.session.document();
+    if (!builder || state.stopping || hasWork() || state.session.activeRequest() || name.empty() ||
+        (profile.radiusPolicy &&
+         !core::validSheetProfileRadiusPolicy(*profile.radiusPolicy, profile.bends)) ||
+        !core::validUnfoldSettings(publication.unfold) ||
+        !validSheetProfileOrientation(publication.sheetProfileOrientationRadians) ||
+        (publication.preferredDieGroove &&
+         !core::validPreferredDieGroove(*publication.preferredDieGroove)) ||
+        (!publication.unfold.manualK &&
+         publication.unfold.material == core::SheetMaterial::Unknown) ||
+        (publication.editExisting && (!current || !current->metadata().sheetProfile)))
+        return false;
+    state.clearRadius();
+    state.radiusSourceFlat.reset();
+    state.readyRadii.clear();
+    state.pending = state.session.beginImport(std::move(name));
+    state.profileRequestId = state.pending->id;
+    state.pendingProfile =
+        Impl::ProfileJob{std::move(builder), std::move(profile), std::move(publication)};
+    state.dispatch();
+    emit stateChanged();
+    return true;
+}
+
+bool ImportController::setBendRadiusDraft(std::shared_ptr<const BendRadiusBuilder> builder,
+                                          std::span<const std::optional<double>> radiusMm,
+                                          std::optional<BendRadiusAxialRelief> relief) {
+    auto &state = *impl_;
+    const auto &source = state.session.document();
+    if (!builder || state.stopping || !source || source->metadata().sheetProfile ||
+        state.session.activeRequest() || !state.session.hasPartInputs() ||
+        (state.activeRadius && state.activeRadius->inputEdit) ||
+        (relief && !finiteRelief(*relief, radiusMm)) ||
+        std::ranges::any_of(radiusMm, [](const auto &radius) {
+            return radius && (!std::isfinite(*radius) || *radius <= 0.);
+        }))
+        return false;
+    const auto &recipe = source->metadata().appliedBendRadius;
+    const auto &original = recipe ? recipe->source : source;
+    if (!original || radiusMm.empty() ||
+        radiusMm.size() != original->metadata().bendAnalysis.bends.size() ||
+        (!recipe && std::ranges::none_of(radiusMm, [](const auto &r) { return r.has_value(); })))
+        return false;
+
+    const auto snapshot = state.currentRadiusSource();
+    Impl::RadiusKey key{original,
+                        std::move(builder),
+                        snapshot.flat,
+                        {radiusMm.begin(), radiusMm.end()},
+                        std::move(relief)};
+    if (state.radiusDraft && state.radiusDraft->source == snapshot && state.radiusDraft->key == key)
+        return true;
+    auto &draft = state.radiusDraft.emplace(Impl::RadiusDraft{snapshot, std::move(key), {}});
+    if (state.pendingRadius && !draft.matches(*state.pendingRadius))
+        state.pendingRadius.reset();
+    const auto cached = std::ranges::find(state.readyRadii, draft.key, &Impl::ReadyRadius::key);
+    if (cached != state.readyRadii.end() && cached->variant.document != source) {
+        draft.result = cached->variant;
+        std::rotate(cached, cached + 1, state.readyRadii.end());
+        // A ready result needs no debounce. Stop work for the abandoned radii.
+        if (state.activeRadius && !draft.matches(*state.activeRadius))
+            state.activeRadius->stop.request_stop();
+    }
+    emit stateChanged();
+    return true;
+}
+
+bool ImportController::prepareBendRadiusVariant() {
+    auto &state = *impl_;
+    auto &draft = state.radiusDraft;
+    if (!draft || !state.currentRadiusSource(draft->source) ||
+        (hasWork() && (!state.activeRadius || state.activeRadius->inputEdit)))
+        return false;
+    if ((draft->result && std::holds_alternative<BendRadiusVariant>(*draft->result)) ||
+        (state.pendingRadius && draft->matches(*state.pendingRadius)) ||
+        (state.activeRadius && draft->matches(*state.activeRadius)))
+        return true;
+
+    if (state.activeRadius)
+        state.activeRadius->stop.request_stop();
+    draft->result.reset();
+    state.pendingRadius = Impl::RadiusJob{draft->source, draft->key, {}, {}};
+    state.dispatchRadius();
+    emit stateChanged();
+    return true;
+}
+
+void ImportController::setBendRadiusBuilder(std::shared_ptr<const BendRadiusBuilder> builder) {
+    impl_->radiusBuilder = std::move(builder);
+}
+
+bool ImportController::isPreparingBendRadiusVariant() const {
+    return impl_->pendingRadius ||
+           (impl_->activeRadius && !impl_->activeRadius->stop.stop_requested());
+}
+
+const std::optional<BendRadiusResult> &ImportController::bendRadiusProposal() const {
+    static const std::optional<BendRadiusResult> empty;
+    const auto &state = *impl_;
+    if (state.radiusDraft && state.currentRadiusSource(state.radiusDraft->source))
+        return state.radiusDraft->result;
+    return empty;
+}
+
+bool ImportController::applyBendRadiusVariant() {
+    auto &state = *impl_;
+    const auto &proposal = bendRadiusProposal();
+    const auto *variant = proposal ? std::get_if<BendRadiusVariant>(&*proposal) : nullptr;
+    if (hasWork() || !variant)
+        return false;
+
+    const auto error = state.publishRadiusVariant(*variant, state.session);
+    if (!error.isEmpty()) {
+        const auto &key = state.radiusDraft->key;
+        std::erase_if(state.readyRadii, [&](const auto &entry) { return entry.key == key; });
+        state.radiusDraft->result =
+            ImportError{ImportErrorCode::PresentationFailed, error.toStdString(), {}};
+    }
+    emit stateChanged();
+    return error.isEmpty();
+}
+
+QString ImportController::Impl::publishRadiusVariant(const BendRadiusVariant &variant,
+                                                     DocumentSession updated) {
+    if (!updated.applyBendRadiusVariant(updated.revision(), updated.editRevision(),
+                                        variant.document))
+        return QStringLiteral("Не удалось применить вариант детали.");
+    QString error;
+    try {
+        error = presenter(variant.document, updated.revision());
+    } catch (const std::exception &failure) {
+        error = QString::fromStdString(failure.what());
+    } catch (...) {
+        error = QStringLiteral("Не удалось показать изменённую деталь.");
+    }
+    if (!error.isEmpty())
+        return error;
+
+    auto computed = variant.flat;
+    session = std::move(updated);
+    clearRadius();
+    discardRouteCache();
+    invalidateRoute();
+    invalidatePreview();
+    invalidateDrawing();
+    invalidateFlat();
+    flat = std::move(computed);
+    flatRequest = currentFlatRequest();
+    writeError.clear();
+    return {};
+}
+
+void ImportController::cancelBendRadiusDraft() {
+    auto &state = *impl_;
+    if (state.stopping || !state.radiusDraft)
+        return;
+    state.clearRadius();
+    emit stateChanged();
+}
+
+bool ImportController::isBendRadiusEditing() const {
+    const auto &state = *impl_;
+    return state.radiusDraft || (state.activeRadius && state.activeRadius->inputEdit) ||
+           (state.pendingRadius && state.pendingRadius->inputEdit);
+}
+
+bool ImportController::setSheetProfileOrientationRadians(double radians) {
+    if (impl_->stopping || !impl_->session.setSheetProfileOrientationRadians(radians))
+        return false;
+    emit stateChanged();
+    return true;
+}
+
+bool ImportController::setSheetProfileRadiusPolicy(core::SheetProfileRadiusPolicy policy) {
+    if (impl_->stopping || hasWork() ||
+        !impl_->session.setSheetProfileRadiusPolicy(std::move(policy)))
+        return false;
+    emit stateChanged();
+    return true;
+}
+
+bool ImportController::setPreferredDieGroove(std::optional<core::PreferredDieGroove> preference) {
+    if (impl_->stopping || hasWork() ||
+        !impl_->session.setPreferredDieGroove(std::move(preference)))
+        return false;
+    emit stateChanged();
+    return true;
+}
+
 void ImportController::cancel() {
+    if (impl_->profileRequestId) {
+        impl_->stop.request_stop();
+        impl_->profileRequestId.reset();
+        impl_->pendingProfile.reset();
+        impl_->pending.reset();
+        impl_->session.cancel();
+        emit stateChanged();
+        return;
+    }
+    if (impl_->session.activeRequest()) {
+        cancelDocumentWork();
+        return;
+    }
+    if (impl_->activeRadius || (impl_->radiusDraft && !hasWork())) {
+        if (impl_->clearRadius())
+            emit stateChanged();
+        return;
+    }
     if (impl_->routeTask == Impl::RouteTask::CheckPlacement) {
         impl_->stop.request_stop();
         return;
@@ -505,6 +1010,7 @@ void ImportController::cancel() {
 
 void ImportController::cancelDocumentWork() {
     impl_->stop.request_stop();
+    impl_->clearRadius();
     impl_->discardRouteCache();
     impl_->invalidateRoute();
     impl_->invalidateFlat();
@@ -513,11 +1019,15 @@ void ImportController::cancelDocumentWork() {
     ++impl_->saveId;
     impl_->writeError.clear();
     impl_->pending.reset();
+    impl_->pendingProfile.reset();
+    impl_->profileRequestId.reset();
     impl_->session.cancel();
     emit stateChanged();
 }
 
 void ImportController::closeDocument() {
+    impl_->radiusSourceFlat.reset();
+    impl_->readyRadii.clear();
     impl_->invalidateFlat();
     cancelDocumentWork();
     impl_->presenter({}, impl_->session.revision() + 1);
@@ -530,10 +1040,15 @@ void ImportController::shutdown() {
         return;
     }
     impl_->stopping = true;
+    impl_->clearRadius();
+    impl_->radiusSourceFlat.reset();
+    impl_->readyRadii.clear();
     impl_->cancelPrefetch();
     impl_->cancelFlatJob();
     impl_->stop.request_stop();
     impl_->pending.reset();
+    impl_->pendingProfile.reset();
+    impl_->profileRequestId.reset();
     impl_->session.cancel();
     // No terminate(): a non-interruptible OCCT call must finish before its dependencies die.
     impl_->thread.quit();
@@ -600,9 +1115,22 @@ void ImportController::cancelToolProfile() {
 }
 
 ThicknessValidation ImportController::setManualThickness(double valueMm) {
+    const auto &session = impl_->session;
+    const auto &document = session.document();
+    if (document && document->metadata().appliedBendRadius &&
+        document->metadata().appliedBendRadius->mode == BendRadiusCutoutMode::NominalCircles) {
+        const auto validation = validateThickness(valueMm, document->metadata().thickness);
+        if (validation != ThicknessValidation::Invalid &&
+            validation != ThicknessValidation::ConflictsWithGeometry &&
+            !setPartInputs(session.revision(), session.editRevision(), valueMm,
+                           session.unfoldSettings()))
+            return ThicknessValidation::Invalid;
+        return validation;
+    }
     const auto before = impl_->session.editRevision();
     const auto result = impl_->session.setManualThickness(valueMm);
     if (before != impl_->session.editRevision()) {
+        impl_->clearRadius();
         impl_->invalidateRoute();
         impl_->invalidateFlat();
         impl_->invalidatePreview();
@@ -612,9 +1140,18 @@ ThicknessValidation ImportController::setManualThickness(double valueMm) {
     return result;
 }
 void ImportController::useAutomaticThickness() {
+    const auto &session = impl_->session;
+    const auto &document = session.document();
+    if (document && document->metadata().appliedBendRadius &&
+        document->metadata().appliedBendRadius->mode == BendRadiusCutoutMode::NominalCircles) {
+        setPartInputs(session.revision(), session.editRevision(), std::nullopt,
+                      session.unfoldSettings());
+        return;
+    }
     const auto before = impl_->session.editRevision();
     impl_->session.useAutomaticThickness();
     if (before != impl_->session.editRevision()) {
+        impl_->clearRadius();
         impl_->invalidateRoute();
         impl_->invalidateFlat();
         impl_->invalidatePreview();
@@ -778,7 +1315,8 @@ bool ImportController::setDrawingSettings(std::uint64_t revision, ProjectDrawing
 
 void ImportController::saveProject(std::filesystem::path path,
                                    std::shared_ptr<const ProjectWriter> writer) {
-    if (impl_->stopping || hasWork() || !impl_->session.document() || !writer) {
+    if (impl_->stopping || hasWork() || isBendRadiusEditing() || !impl_->session.document() ||
+        !writer) {
         return;
     }
     auto *state = impl_.get();
@@ -788,6 +1326,9 @@ void ImportController::saveProject(std::filesystem::path path,
     const auto bends = state->session.bends();
     const auto drawing = state->session.drawingSettings();
     const ProjectDxf dxf{dxfFlatPattern(), state->dxf.exported};
+    const auto sheetProfileOrientationRadians = state->session.sheetProfileOrientationRadians();
+    const auto sheetProfileRadiusPolicy = state->session.sheetProfileRadiusPolicy();
+    const auto preferredDieGroove = state->session.preferredDieGroove();
     const auto drawingRevision = state->session.drawingRevision();
     const auto revision = state->session.editRevision();
     const auto id = ++state->saveId;
@@ -798,11 +1339,14 @@ void ImportController::saveProject(std::filesystem::path path,
     state->writeError.clear();
     QMetaObject::invokeMethod(
         state->worker,
-        [state, document, manual, unfold, bends, drawing, dxf, drawingRevision, revision, id, stop,
+        [state, document, manual, unfold, bends, drawing, dxf, sheetProfileOrientationRadians,
+         preferredDieGroove, sheetProfileRadiusPolicy, drawingRevision, revision, id, stop,
          path = std::move(path), writer = std::move(writer)] {
             std::optional<std::string> error;
             try {
-                error = writer->save(path, *document, manual, bends, stop, unfold, drawing, dxf);
+                error = writer->save(path, *document, manual, bends, stop, unfold, drawing, dxf,
+                                     sheetProfileOrientationRadians, preferredDieGroove,
+                                     sheetProfileRadiusPolicy);
             } catch (const std::exception &failure) {
                 error = failure.what();
             } catch (...) {
@@ -810,7 +1354,7 @@ void ImportController::saveProject(std::filesystem::path path,
             }
             QMetaObject::invokeMethod(
                 state->owner,
-                [state, revision, drawingRevision, id, path, error] {
+                [state, revision, drawingRevision, sheetProfileRadiusPolicy, id, path, error] {
                     state->running = false;
                     state->saving = false;
                     if (state->stopping) {
@@ -819,7 +1363,9 @@ void ImportController::saveProject(std::filesystem::path path,
                     if (id == state->saveId) {
                         if (error) {
                             state->writeError = QString::fromStdString(*error);
-                        } else if (state->session.drawingRevision() == drawingRevision) {
+                        } else if (state->session.drawingRevision() == drawingRevision &&
+                                   state->session.sheetProfileRadiusPolicy() ==
+                                       sheetProfileRadiusPolicy) {
                             state->session.markSaved(revision, path);
                         }
                     }
@@ -1315,7 +1861,7 @@ namespace bending::ui {
 bool ImportController::canPrepareDrawing() const {
     const auto &s = *impl_;
     return !s.stopping && !s.running && !s.preparingDrawing && !s.pending && !s.pendingDraft &&
-           s.session.document() && !s.session.activeRequest();
+           !s.radiusDraft && s.session.document() && !s.session.activeRequest();
 }
 
 bool ImportController::prepareDrawing(
@@ -1328,8 +1874,10 @@ bool ImportController::prepareDrawing(
     request.unfoldSettings = state->session.unfoldSettings();
     const auto document = state->session.document();
     const bool tube = document->metadata().confirmedTubeProfile;
-    request.preparedFlatPattern = tube ? nullptr : state->flat;
-    request.preparedFlatError.reset();
+    request.preparedFlatPattern =
+        !tube && Impl::shareableWithDrawing(state->flat) ? state->flat : nullptr;
+    request.preparedFlatError =
+        !tube && !request.preparedFlatPattern ? state->crossBendCutError : std::nullopt;
     if (state->drawing && state->drawingRequest == request &&
         (!request.preparedFlatPattern ||
          state->drawing->preparedFlatPattern == request.preparedFlatPattern) &&
@@ -1344,20 +1892,24 @@ bool ImportController::prepareDrawing(
     const auto revision = state->session.revision();
     const auto editRevision = state->session.editRevision();
     auto flatJob = state->activeFlat;
+    const bool keepApproximatePreview = flatJob && flatJob->request.allowCrossBendCutouts;
     if (flatJob &&
-        ((tube && !flatJob->show) || flatJob->document != document ||
+        (keepApproximatePreview || (tube && !flatJob->show) || flatJob->document != document ||
          flatJob->revision != revision || flatJob->request != state->currentFlatRequest() ||
          flatJob->stop.stop_requested()))
         flatJob.reset();
-    state->beginForeground(nullptr, bool(flatJob));
+    state->beginForeground(nullptr, bool(flatJob) || keepApproximatePreview);
     const auto stop = state->stop.get_token();
     state->preparingDrawing = true;
     auto submit = [state, builder = std::move(builder), request = std::move(request), id, document,
                    revision, editRevision, stop, tube](const FlatPatternResult *prepared) mutable {
         if (prepared && !tube) {
-            if (const auto *flat = std::get_if<FlatPatternPtr>(prepared))
-                request.preparedFlatPattern = *flat;
-            else
+            if (const auto *flat = std::get_if<FlatPatternPtr>(prepared)) {
+                if (Impl::shareableWithDrawing(*flat)) {
+                    request.preparedFlatPattern = *flat;
+                    request.preparedFlatError.reset();
+                }
+            } else
                 request.preparedFlatError = std::get<FlatPatternError>(*prepared);
         }
         state->running = true;
@@ -1391,11 +1943,17 @@ bool ImportController::prepareDrawing(
                                 if (*drawing && application::drawingScale(**drawing)) {
                                     state->drawing = *drawing;
                                     const auto inputs = state->currentFlatRequest();
-                                    if (!state->flat &&
+                                    if (!state->flat && !inputs.allowCrossBendCutouts &&
+                                        Impl::shareableWithDrawing(
+                                            (*drawing)->preparedFlatPattern) &&
                                         Impl::validFlat((*drawing)->preparedFlatPattern, inputs)) {
                                         state->flat = (*drawing)->preparedFlatPattern;
                                         state->flatRequest = inputs;
                                         state->flatError.reset();
+                                        state->crossBendCutError.reset();
+                                    } else if (const auto &error = (*drawing)->flatPatternError;
+                                               !state->flat && error) {
+                                        state->rememberCrossBendCutError(*error);
                                     }
                                 } else
                                     state->drawingError =
@@ -1436,36 +1994,99 @@ void ImportController::cancelDrawing() {
 namespace bending::ui {
 bool ImportController::setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
                                      std::optional<double> manualThicknessMm,
-                                     core::UnfoldSettings settings) {
-    if (impl_->stopping || hasWork())
+                                     core::UnfoldSettings settings,
+                                     std::function<void(QString)> completion) {
+    auto &state = *impl_;
+    if (state.stopping || hasWork())
         return false;
-    const auto before = impl_->session.editRevision();
-    const auto oldThickness = impl_->session.manualThicknessMm();
-    const bool accepted =
-        impl_->session.setPartInputs(revision, editRevision, manualThicknessMm, settings);
-    if (before != impl_->session.editRevision()) {
-        impl_->invalidateRoute();
-        impl_->invalidateFlat();
-        impl_->invalidateDrawing();
-        if (oldThickness != impl_->session.manualThicknessMm())
-            impl_->invalidatePreview();
+    auto updated = state.session;
+    if (!updated.setPartInputs(revision, editRevision, manualThicknessMm, settings))
+        return false;
+    if (editRevision != updated.editRevision()) {
+        const auto &metadata = state.session.document()->metadata();
+        const auto &recipe = metadata.appliedBendRadius;
+        const auto oldManual = state.session.manualThicknessMm();
+        if (recipe && recipe->mode == BendRadiusCutoutMode::NominalCircles) {
+            const auto measured = suggestThickness(metadata.thickness);
+            const auto oldThickness = oldManual ? oldManual : measured;
+            const auto thickness = manualThicknessMm ? manualThicknessMm : measured;
+            if (!oldThickness || !thickness)
+                return false;
+            const bool compensationChanged =
+                *oldThickness != *thickness ||
+                std::any_of(recipe->radii.begin(), recipe->radii.end(), [&](const auto radius) {
+                    return radius &&
+                           core::unfoldK(state.session.unfoldSettings(), *radius, *oldThickness) !=
+                               core::unfoldK(settings, *radius, *thickness);
+                });
+            if (compensationChanged) {
+                if (!state.radiusBuilder || !recipe->source)
+                    return false;
+                state.clearRadius();
+                state.pendingRadius =
+                    Impl::RadiusJob{state.currentRadiusSource(),
+                                    {recipe->source,
+                                     state.radiusBuilder,
+                                     {std::move(settings), manualThicknessMm, false},
+                                     recipe->radii},
+                                    {},
+                                    Impl::RadiusInputEdit{std::move(completion)}};
+                state.dispatchRadius();
+                emit stateChanged();
+                return true;
+            }
+        }
+        state.clearRadius();
+        state.session = std::move(updated);
+        state.invalidateRoute();
+        state.invalidateFlat();
+        state.invalidateDrawing();
+        if (oldManual != state.session.manualThicknessMm())
+            state.invalidatePreview();
     }
     emit stateChanged();
-    return accepted;
+    if (completion)
+        completion({});
+    return true;
 }
 
 bool ImportController::setUnfoldSettings(core::UnfoldSettings settings) {
     if (impl_->stopping || hasWork())
         return false;
-    const auto before = impl_->session.editRevision();
+    const auto &session = impl_->session;
+    const auto &document = session.document();
+    if (document && document->metadata().appliedBendRadius &&
+        document->metadata().appliedBendRadius->mode == BendRadiusCutoutMode::NominalCircles)
+        return setPartInputs(session.revision(), session.editRevision(),
+                             session.manualThicknessMm(), std::move(settings));
+    const auto before = session.editRevision();
     const bool changed = impl_->session.setUnfoldSettings(settings);
     if (before != impl_->session.editRevision()) {
+        impl_->clearRadius();
         impl_->invalidateRoute();
         impl_->invalidateFlat();
         impl_->invalidateDrawing();
     }
     emit stateChanged();
     return changed;
+}
+std::size_t ImportController::crossBendCutouts() const {
+    const auto &error = impl_->crossBendCutError;
+    return error ? error->crossBendCutouts : 0;
+}
+bool ImportController::allowCrossBendCutouts() const {
+    return impl_->allowCrossBendCutouts;
+}
+bool ImportController::setAllowCrossBendCutouts(bool allow) {
+    auto &state = *impl_;
+    if (state.stopping || hasWork() || state.session.activeRequest() ||
+        !state.session.hasPartInputs() || allow == state.allowCrossBendCutouts ||
+        (allow && !state.crossBendCutError))
+        return false;
+    state.clearFlatPreview();
+    state.allowCrossBendCutouts = allow;
+    emit stateChanged();
+    return true;
 }
 void ImportController::Impl::startFlat(std::shared_ptr<const FlatPatternBuilder> builder,
                                        bool show) {
@@ -1504,10 +2125,20 @@ void ImportController::Impl::startFlat(std::shared_ptr<const FlatPatternBuilder>
                     if (!token.stop_requested() && job->document == session.document() &&
                         job->revision == session.revision() &&
                         job->request == currentFlatRequest() && !session.activeRequest()) {
-                        if (const auto *pattern = std::get_if<FlatPatternPtr>(&result))
+                        if (const auto *pattern = std::get_if<FlatPatternPtr>(&result)) {
                             flat = *pattern;
-                        else if (job->show)
-                            flatError = std::get<FlatPatternError>(result);
+                            if (flat->info().cutProfile || !flat->info().ignoredCrossBendCutouts) {
+                                crossBendCutError.reset();
+                                allowCrossBendCutouts = false;
+                            }
+                            flatRequest = currentFlatRequest();
+                        } else {
+                            const auto &error = std::get<FlatPatternError>(result);
+                            if (job->show)
+                                flatError = error;
+                            if (!job->request.allowCrossBendCutouts)
+                                rememberCrossBendCutError(error);
+                        }
                         if (auto submit = std::exchange(drawingAfterFlat, {}))
                             submit(&result);
                     } else if (drawingAfterFlat) {
@@ -1549,9 +2180,9 @@ bool ImportController::prepareFlatPattern(std::shared_ptr<const FlatPatternBuild
 
 bool ImportController::prefetchFlatPattern(std::shared_ptr<const FlatPatternBuilder> builder) {
     auto *s = impl_.get();
-    if (s->stopping || hasWork() || !builder || !s->session.hasPartInputs() ||
-        s->session.activeRequest() || s->activeFlat || s->activePrefetch || s->pendingPrefetch ||
-        s->flatRequest == s->currentFlatRequest())
+    if (s->stopping || hasWork() || !builder || s->allowCrossBendCutouts ||
+        !s->session.hasPartInputs() || s->session.activeRequest() || s->activeFlat ||
+        s->activePrefetch || s->pendingPrefetch || s->flatRequest == s->currentFlatRequest())
         return false;
     const auto &metadata = s->session.document()->metadata();
     const auto &analysis = metadata.bendAnalysis;
@@ -1566,6 +2197,10 @@ application::FlatPatternPtr ImportController::flatPattern() const {
 }
 application::FlatPatternPtr ImportController::dxfFlatPattern() const {
     const auto &state = *impl_;
+    if (state.crossBendCutError)
+        return {};
+    if (state.flat && state.flat->info().ignoredCrossBendCutouts)
+        return state.flat->info().cutProfile ? state.flat : nullptr;
     if (state.dxf.flat)
         return state.dxf.flat;
     if (state.flat && state.flat->info().cutProfile)

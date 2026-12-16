@@ -31,6 +31,7 @@ struct RouteToolVariant {
     // Null: common pair for the whole part; otherwise primary + additional zones only.
     std::optional<std::size_t> bendIndex;
     std::vector<std::size_t> additionalBendIndices = {};
+    bool preferredFirst = false; // Initial trial priority within the shared search budget.
 };
 [[nodiscard]] inline bool routeToolVariantApplies(const RouteToolVariant &variant,
                                                   std::size_t index) {

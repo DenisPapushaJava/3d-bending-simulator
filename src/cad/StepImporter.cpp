@@ -1,11 +1,13 @@
 #include "bending/cad/StepImporter.h"
 #include "ModelMeasurements.h"
 
+#include "BendRadiusBindings.h"
 #include "BendRecognizer.h"
 #include "CadDocumentData.h"
 #include "ClosedCutouts.h"
 #include "DrawingTubeProfile.h"
 #include "SheetOrientation.h"
+#include "StepExchange.h"
 #include "ThicknessRecognizer.h"
 #include "ToolShapeHints.h"
 #include "bending/application/BendPreparation.h"
@@ -23,12 +25,15 @@
 #include <Interface_CheckIterator.hxx>
 #include <STEPConstruct_UnitContext.hxx>
 #include <STEPControl_Reader.hxx>
+#include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
 #include <StepBasic_ConversionBasedUnitAndLengthUnit.hxx>
 #include <StepBasic_MeasureWithUnit.hxx>
 #include <StepBasic_SiUnit.hxx>
 #include <StepBasic_SiUnitAndLengthUnit.hxx>
+#include <StepData_Protocol.hxx>
 #include <StepData_StepModel.hxx>
+#include <StepData_StepWriter.hxx>
 #include <StepGeom_GeomRepContextAndGlobUnitAssCtxAndGlobUncertaintyAssCtx.hxx>
 #include <StepGeom_GeometricRepresentationContext.hxx>
 #include <StepGeom_GeometricRepresentationContextAndGlobalUnitAssignedContext.hxx>
@@ -43,6 +48,7 @@
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <XSControl_Controller.hxx>
 #include <XSControl_TransferReader.hxx>
 #include <XSControl_WorkSession.hxx>
 
@@ -51,13 +57,93 @@
 #include <cmath>
 #include <fstream>
 #include <mutex>
+#include <numbers>
 #include <sstream>
 #include <string_view>
 #include <utility>
 
 namespace bending::cad {
+std::mutex &stepExchangeMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::string writeStepSolid(const TopoDS_Shape &solid, std::stop_token stop) {
+    if (stop.stop_requested())
+        return {};
+    std::lock_guard lock(stepExchangeMutex());
+    if (stop.stop_requested())
+        return {};
+    STEPControl_Writer writer;
+    const auto model = writer.Model();
+    model->SetLocalLengthUnit(1.);
+    model->SetWriteLengthUnit(1.);
+    if (writer.Transfer(solid, STEPControl_ManifoldSolidBrep) != IFSelect_RetDone ||
+        stop.stop_requested())
+        return {};
+    const auto protocol =
+        Handle(StepData_Protocol)::DownCast(writer.WS()->NormAdaptor()->Protocol());
+    if (protocol.IsNull())
+        return {};
+    StepData_StepWriter serializer(model);
+    serializer.SendModel(protocol);
+    std::ostringstream stream;
+    if (!serializer.Print(stream))
+        return {};
+    return std::move(stream).str();
+}
+
 namespace {
-std::mutex importMutex;
+
+bool matchSheetProfile(const core::SheetProfile &profile,
+                       const core::SheetProfileGeometry &geometry,
+                       application::DocumentMetadata &metadata) {
+    auto &analysis = metadata.bendAnalysis;
+    const auto &bends = analysis.bends;
+    const double tolerance = analysis.lengthToleranceMm;
+    const auto close = [&](double a, double b) { return std::abs(a - b) <= tolerance; };
+    const double volume = geometry.areaMm2 * profile.lengthMm;
+    if (analysis.status != application::BendRecognitionStatus::Completed ||
+        !analysis.interiorContourDiagnostics.empty() || bends.size() != profile.bends.size() ||
+        metadata.faceCount != geometry.boundary.size() + 2 ||
+        !close(metadata.bounds.minimum.z, 0.) ||
+        !close(metadata.bounds.maximum.z, profile.lengthMm) ||
+        std::abs(metadata.volumeMm3 - volume) > std::max(1.e-6, volume * 1.e-7))
+        return false;
+
+    std::vector<application::RecognizedBend> ordered;
+    ordered.reserve(bends.size());
+    std::vector<bool> matched(bends.size(), false);
+    for (std::size_t i = 0; i < profile.bends.size(); ++i) {
+        const auto centre = geometry.bendCentres[i];
+        const auto &requested = profile.bends[i];
+        const auto sweep = (180. - requested.angleDeg) * (std::numbers::pi / 180.);
+        const auto onAxis = [&](application::PointMm point) {
+            return std::hypot(point.x - centre.x, point.y - centre.y) <= tolerance;
+        };
+        std::optional<std::size_t> match;
+        for (std::size_t candidate = 0; candidate < bends.size(); ++candidate) {
+            const auto &bend = bends[candidate];
+            if (!close(bend.innerRadiusMm, requested.insideRadiusMm) ||
+                !close(bend.thicknessMm, profile.thicknessMm) ||
+                !close(bend.lengthMm, profile.lengthMm) ||
+                std::abs(bend.angleRadians - sweep) > analysis.angleToleranceRadians ||
+                !onAxis(bend.axisStart) || !onAxis(bend.axisEnd) ||
+                !close(std::min(bend.axisStart.z, bend.axisEnd.z), 0.) ||
+                !close(std::max(bend.axisStart.z, bend.axisEnd.z), profile.lengthMm))
+                continue;
+            if (match || matched[candidate])
+                return false;
+            match = candidate;
+        }
+        if (!match)
+            return false;
+        matched[*match] = true;
+        ordered.push_back(bends[*match]);
+    }
+    analysis.bends = std::move(ordered);
+    return true;
+}
 
 // Only fields of presentation entities which this geometry-only importer does not use.
 // Do not infer safety from an error message alone (e.g. CARTESIAN_POINT also has a name).
@@ -327,7 +413,23 @@ StepImportResult StepImporter::read(const std::filesystem::path &path, std::stop
 
 StepImportResult StepImporter::readBytes(std::string source, const std::filesystem::path &path,
                                          std::stop_token stop,
-                                         const application::ImportProgress &progress) const {
+                                         const application::ImportProgress &progress,
+                                         std::optional<core::SheetProfile> profile) const {
+    return readSnapshot(std::move(source), path, stop, progress, std::move(profile), false);
+}
+
+StepImportResult StepImporter::readBendRadiusVariant(
+    std::string source, const std::filesystem::path &path, std::stop_token stop,
+    const application::ImportProgress &progress,
+    std::shared_ptr<const application::AppliedBendRadius> recipe) const {
+    return readSnapshot(std::move(source), path, stop, progress, {}, true, std::move(recipe));
+}
+
+StepImportResult
+StepImporter::readSnapshot(std::string source, const std::filesystem::path &path,
+                           std::stop_token stop, const application::ImportProgress &progress,
+                           std::optional<core::SheetProfile> profile, bool bendRadiusVariant,
+                           std::shared_ptr<const application::AppliedBendRadius> recipe) const {
     std::vector<ImportDiagnostic> diagnostics;
     const auto fail = [&](StepImportErrorCode code, std::string detail) -> StepImportResult {
         return StepImportError{code, std::move(detail), std::move(diagnostics)};
@@ -341,8 +443,16 @@ StepImportResult StepImporter::readBytes(std::string source, const std::filesyst
     if (source.empty() || source.size() > maximumSourceBytes) {
         return fail(StepImportErrorCode::ReadFailed, "Empty or oversized STEP source");
     }
+    std::optional<core::SheetProfileGeometry> section;
+    if (profile) {
+        auto result = core::buildSheetProfile(*profile);
+        auto *geometry = std::get_if<core::SheetProfileGeometry>(&result);
+        if (!geometry)
+            return fail(StepImportErrorCode::InvalidGeometry, "Геометрия профиля не подтверждена.");
+        section = std::move(*geometry);
+    }
     try {
-        std::lock_guard lock(importMutex);
+        std::lock_guard lock(stepExchangeMutex());
         if (report(application::ImportPhase::Reading)) {
             return fail(StepImportErrorCode::Cancelled, "Import cancelled");
         }
@@ -464,6 +574,14 @@ StepImportResult StepImporter::readBytes(std::string source, const std::filesyst
                         "Import cancelled before thickness analysis");
         }
         data->metadata.bendAnalysis = recognizeBends(data->shape, tolerance, stop);
+        if (stop.stop_requested())
+            return fail(StepImportErrorCode::Cancelled, "Import cancelled during bend analysis");
+        if (section) {
+            if (!matchSheetProfile(*profile, *section, data->metadata))
+                return fail(StepImportErrorCode::InvalidGeometry,
+                            "Не удалось подтвердить, что 3D-модель соответствует эскизу.");
+            data->metadata.sheetProfile = std::move(profile);
+        }
         if (tolerance > .001 &&
             data->metadata.bendAnalysis.status == application::BendRecognitionStatus::Completed &&
             (!data->metadata.bendAnalysis.bends.empty() ||
@@ -538,6 +656,17 @@ StepImportResult StepImporter::readBytes(std::string source, const std::filesyst
             // Optional drawing classification must leave a valid solid usable.
         }
         data->metadata.confirmedTubeProfile = data->tubeProfile.has_value();
+        if (bendRadiusVariant) {
+            if (!hasBendCandidates || data->metadata.confirmedTubeProfile) {
+                return fail(StepImportErrorCode::InvalidGeometry,
+                            "STEP варианта должен содержать листовую деталь с гибами.");
+            }
+            data->metadata.bendRadiusVariant = true;
+            if (recipe)
+                data->metadata.radiusSourceBends =
+                    bindRadiusVariantBends(*recipe, data->metadata, faces, stop);
+            data->metadata.appliedBendRadius = std::move(recipe);
+        }
         for (int i = 1; i <= faces.Extent(); ++i) {
             if (stop.stop_requested()) {
                 return fail(StepImportErrorCode::Cancelled, "Import cancelled during preparation");

@@ -8,6 +8,7 @@
 #include "bending/ui/Preferences.h"
 
 #include <QButtonGroup>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
@@ -191,6 +192,17 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     auto *size = size_ = new QLabel(this);
     size->setWordWrap(true);
     layout->addRow(size);
+    auto *nominalCircleHoles =
+        new QCheckBox(QStringLiteral("Круглые отверстия на заготовке"), sidebar);
+    nominalCircleHoles->setObjectName(QStringLiteral("flatDxfNominalCircleHoles"));
+    nominalCircleHoles->setToolTip(QStringLiteral(
+        "Для отверстий, проходящих через гиб. Диаметры и центры взяты с плоских полок STEP."));
+    nominalCircleHoles->hide();
+    layout->addRow(nominalCircleHoles);
+    auto *nominalCircleHint = new QLabel(sidebar);
+    nominalCircleHint->setWordWrap(true);
+    nominalCircleHint->hide();
+    layout->addRow(nominalCircleHint);
 
     const auto settings = preferences();
     auto *bendMode = new QComboBox(this);
@@ -354,10 +366,13 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     };
     const auto options = [=] {
         const auto mode = marking();
-        return FlatDxfOptions{
-            mode == BendMarking::Full || mode == BendMarking::Marks, layer->text().trimmed(),
-            colors->checkedId(), mode == BendMarking::Marks ? markCount->value() : 0,
-            mode == BendMarking::Notches ? std::optional{notchDiameter->value()} : std::nullopt};
+        return FlatDxfOptions{mode == BendMarking::Full || mode == BendMarking::Marks,
+                              layer->text().trimmed(),
+                              colors->checkedId(),
+                              mode == BendMarking::Marks ? markCount->value() : 0,
+                              mode == BendMarking::Notches ? std::optional{notchDiameter->value()}
+                                                           : std::nullopt,
+                              nominalCircleHoles->isChecked()};
     };
     const auto setParameter = [=](BendMarking mode) {
         QWidget *wanted = mode == BendMarking::Marks     ? static_cast<QWidget *>(markCount)
@@ -400,7 +415,26 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     const auto refresh = [=, &controller, this] {
         const auto flat = current();
         const auto profile = flat ? flat->info().cutProfile : nullptr;
-        preview->setPattern(profile ? flat : nullptr);
+        const auto candidateCount =
+            profile ? std::count_if(profile->nominalCircles.begin(), profile->nominalCircles.end(),
+                                    [&](const auto &circle) {
+                                        return circle.loopIndex < profile->loops.size() &&
+                                               profile->loops[circle.loopIndex].radiusMm == 0;
+                                    })
+                    : 0;
+        nominalCircleHoles->setVisible(candidateCount != 0);
+        if (!candidateCount) {
+            const QSignalBlocker blocker(nominalCircleHoles);
+            nominalCircleHoles->setChecked(false);
+        }
+        const bool roundHoles = nominalCircleHoles->isChecked();
+        preview->setPattern(profile ? flat : nullptr, roundHoles);
+        const bool validHoles = !roundHoles || preview->usesNominalCircleHoles();
+        nominalCircleHint->setVisible(roundHoles && validHoles);
+        if (roundHoles && validHoles)
+            nominalCircleHint->setText(QStringLiteral("Круглых контуров на гибах — %1.\n"
+                                                      "Форма после гибки может отличаться.")
+                                           .arg(candidateCount));
         const auto mode = marking();
         const bool useMarks = mode == BendMarking::Marks;
         const bool useNotches = mode == BendMarking::Notches;
@@ -419,16 +453,28 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
         const auto &saved = controller.dxfExport();
         const bool useBends = selected.includeBends;
         const bool validLayer = !useBends || validBendLayer(selected.bendLayer);
-        const bool canSave = profile && validLayer && validMarks && validNotches;
-        const bool showExport =
-            canSave && saved && saved->includeBends == useBends &&
+        const bool editingRadius = controller.isBendRadiusEditing();
+        const bool canSave =
+            !editingRadius && profile && validHoles && validLayer && validMarks && validNotches;
+        const bool matchesMarking =
+            saved && saved->includeBends == useBends &&
             saved->bendNotchDiameterMm == selected.bendNotchDiameterMm &&
             (!useBends || (saved->bendLayer == selected.bendLayer.toStdString() &&
                            saved->bendColor == selected.bendColor &&
                            saved->bendMarkCount == selected.bendMarkCount));
-        openFolder->setVisible(showExport);
-        if (showExport)
-            openFolder->setToolTip(QDir::toNativeSeparators(QFileInfo(saved->path).filePath()));
+        const bool matchesHoles = saved && saved->nominalCircleHoles == roundHoles;
+        const bool showExport = canSave && matchesMarking && matchesHoles;
+        const bool showLastExport = candidateCount && matchesMarking && !matchesHoles;
+        openFolder->setVisible(showExport || showLastExport);
+        if (showExport || showLastExport) {
+            openFolder->setText(showLastExport ? QStringLiteral("Папка последнего DXF")
+                                               : QStringLiteral("Открыть папку"));
+            auto path = QDir::toNativeSeparators(QFileInfo(saved->path).filePath());
+            if (showLastExport)
+                path.prepend(saved->nominalCircleHoles ? QStringLiteral("Круглые отверстия\n")
+                                                       : QStringLiteral("Расчётный контур\n"));
+            openFolder->setToolTip(path);
+        }
         preview->setBends(useBends && validMarks,
                           QColor::fromRgb(bendColor(selected.bendColor).rgb),
                           selected.bendMarkCount);
@@ -440,7 +486,9 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
         save->setEnabled(canSave);
         layer->setEnabled(useBends);
         color->setEnabled(useBends);
-        if (!inputsCurrent())
+        if (editingRadius)
+            status->setText(QStringLiteral("Примените или отмените правку радиуса для экспорта."));
+        else if (!inputsCurrent())
             status->setText(controller.session().activeRequest()
                                 ? QStringLiteral("Загружаем деталь…")
                                 : QStringLiteral("Задайте материал и толщину."));
@@ -452,6 +500,8 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                                    : QStringLiteral("Развёртка недоступна для этой детали."));
         else if (!profile)
             status->setText(QStringLiteral("Не удалось подтвердить контуры сквозной резки."));
+        else if (!validHoles)
+            status->setText(QStringLiteral("Вариант с круглыми отверстиями недоступен."));
         else if (!validLayer)
             status->setText(QStringLiteral("Укажите допустимое имя слоя гибов."));
         else if (!validMarks) {
@@ -492,7 +542,7 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                                    .arg(selected.bendMarkCount);
                 if (useNotches)
                     message += QStringLiteral("\nМетки-вырезы входят в контур резки");
-                if (profile->midThickness)
+                if (profile->midThickness && !roundHoles)
                     message += QStringLiteral("\nРасчётный контур по середине толщины");
                 if (profile->blindOpenings)
                     message += QStringLiteral("\nГлухих вырезов исключено: %1")
@@ -519,7 +569,7 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
         } else if (!QDesktopServices::openUrl(QUrl::fromLocalFile(file.absolutePath()))) {
             setExportStatus(QStringLiteral("Не удалось открыть папку сохранения."), marks);
         } else {
-            setExportStatus(QStringLiteral("DXF сохранён."), marks);
+            refresh();
         }
     });
     auto *rebuildTimer = new QTimer(this);
@@ -556,25 +606,30 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                     rebuildTimer->start(0);
             });
     connect(bendMode, &QComboBox::currentIndexChanged, this, refresh);
+    connect(nominalCircleHoles, &QCheckBox::toggled, this, refresh);
     connect(markCount, &QSpinBox::valueChanged, this, refresh);
     connect(notchDiameter, &QDoubleSpinBox::valueChanged, this, refresh);
     connect(layer, &QLineEdit::textChanged, this, refresh);
     connect(colors, &QButtonGroup::idClicked, this, refresh);
     connect(save, &QPushButton::clicked, this, [=, this, &controller] {
         const auto flat = current();
-        if (!flat || !flat->info().cutProfile)
+        if (!flat || !flat->info().cutProfile || controller.isBendRadiusEditing())
             return;
+        const auto selected = options();
         chooseExportFile(
             this, saveDialogName, QStringLiteral("Сохранить развёртку для резки"),
             suggestedFlatDxfPath(modelPath), QStringLiteral("DXF (*.dxf)"), QStringLiteral("dxf"),
             [=, this, &controller](const QString &path) {
                 if (!isVisible())
                     return;
-                if (flat != current()) {
+                if (flat != current() || controller.isBendRadiusEditing()) {
                     status->setText(QStringLiteral("Развёртка изменилась. Повторите сохранение."));
                     return;
                 }
-                const auto selected = options();
+                if (selected != options()) {
+                    status->setText(QStringLiteral("Настройки изменились. Повторите сохранение."));
+                    return;
+                }
                 const auto error = writeFlatDxf(path, flat->info(), selected);
                 if (!error.isEmpty()) {
                     status->setText(error);
@@ -593,10 +648,10 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                         saved->setValue(notchDiameterKey, *selected.bendNotchDiameterMm);
                     saved->sync();
                 }
-                controller.recordDxfExport({QFileInfo(path).filesystemAbsoluteFilePath(),
-                                            selected.includeBends, selected.bendLayer.toStdString(),
-                                            selected.bendColor, selected.bendMarkCount,
-                                            selected.bendNotchDiameterMm});
+                controller.recordDxfExport(
+                    {QFileInfo(path).filesystemAbsoluteFilePath(), selected.includeBends,
+                     selected.bendLayer.toStdString(), selected.bendColor, selected.bendMarkCount,
+                     selected.bendNotchDiameterMm, selected.nominalCircleHoles});
                 refresh();
             });
     });

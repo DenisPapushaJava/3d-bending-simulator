@@ -12,6 +12,7 @@
 #include <BRepFill.hxx>
 #include <BRepLib.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_ReShape.hxx>
 #include <BRepTools_WireExplorer.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -31,6 +32,7 @@
 #include <TopExp_Explorer.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <TopoDS_Solid.hxx>
 #include <TopoDS_Wire.hxx>
 #include <algorithm>
@@ -141,6 +143,141 @@ TopoDS_Shape repairIdentitySolid(const TopoDS_Solid &solid, const BRepCheck_Anal
     return fixed;
 }
 
+TopoDS_Shape repairFlatOuterSkin(const TopoDS_Solid &solid, const TopoDS_Shape &skin,
+                                 const BRepCheck_Analyzer &check, std::stop_token stop) {
+    for (TopExp_Explorer ex(solid, TopAbs_FACE); ex.More(); ex.Next()) {
+        const auto &face = ex.Current();
+        if (!face.IsSame(skin))
+            continue;
+        const auto &status = check.Result(face)->Status();
+        if (stop.stop_requested() || status.Extent() != 1 ||
+            status.First() != BRepCheck_BadOrientationOfSubshape)
+            return {};
+        const auto forward = face.Oriented(TopAbs_FORWARD);
+        TopoDS_Iterator bounds(forward);
+        if (!bounds.More() || bounds.Value().ShapeType() != TopAbs_WIRE)
+            return {};
+        const auto wire = bounds.Value();
+        bounds.Next();
+        if (bounds.More())
+            return {};
+
+        // Keep the support, the wire and all its edges. Reversing the face use
+        // together with its wire preserves the directed edges in the shell.
+        auto repairedFace = forward.EmptyCopied();
+        BRep_Builder{}.Add(repairedFace, wire.Reversed());
+        repairedFace.Orientation(face.Orientation());
+        repairedFace.Reverse();
+        BRepTools_ReShape replace;
+        replace.Replace(face, repairedFace);
+        const auto replaced = replace.Apply(solid);
+        if (replaced.IsNull() || replaced.ShapeType() != TopAbs_SOLID || stop.stop_requested())
+            return {};
+        auto repaired = TopoDS::Solid(replaced);
+        if (BRepLib::OrientClosedSolid(repaired) && BRepCheck_Analyzer(repaired).IsValid() &&
+            !stop.stop_requested())
+            return repaired;
+        return {};
+    }
+    return {};
+}
+
+struct MappedCylinder {
+    Handle(Geom_Surface) surface;
+    double startAngle = 0., scale = 0.;
+};
+
+std::vector<TopoDS_Face> splitRuledCap(const std::vector<int> &edges,
+                                       const std::vector<Handle(Geom2d_BSplineCurve)> &angularEdges,
+                                       const std::vector<std::size_t> &owners,
+                                       const std::array<MappedCylinder, 2> &maps, double tolerance,
+                                       std::stop_token stop) {
+    constexpr std::size_t maximumCapEdges = 12;
+    constexpr double angleTolerance = 1.e-8;
+    if (edges.size() < 3 || edges.size() > maximumCapEdges)
+        return {};
+    std::array<std::vector<Handle(Geom2d_BSplineCurve)>, 2> chains;
+    for (const int edge : edges) {
+        const auto index = static_cast<std::size_t>(edge);
+        const auto &curve = angularEdges[index];
+        if (owners[index] >= chains.size() || curve.IsNull() ||
+            !std::isfinite(curve->FirstParameter()) || !std::isfinite(curve->LastParameter()))
+            return {};
+        chains[owners[index]].push_back(curve);
+    }
+
+    // The two skin boundaries may have different STEP edge splits. Both
+    // must describe the same continuous angular interval, without gaps.
+    std::vector<double> cuts;
+    for (auto &chain : chains) {
+        if (chain.empty())
+            return {};
+        std::ranges::sort(chain, {}, [](const auto &curve) { return curve->FirstParameter(); });
+        auto end = chain.front()->FirstParameter();
+        cuts.push_back(end);
+        for (const auto &curve : chain) {
+            if (std::abs(curve->FirstParameter() - end) > angleTolerance ||
+                curve->LastParameter() - curve->FirstParameter() <= angleTolerance)
+                return {};
+            end = curve->LastParameter();
+            cuts.push_back(end);
+        }
+    }
+    if (std::abs(chains[0].front()->FirstParameter() - chains[1].front()->FirstParameter()) >
+            angleTolerance ||
+        std::abs(chains[0].back()->LastParameter() - chains[1].back()->LastParameter()) >
+            angleTolerance)
+        return {};
+    std::ranges::sort(cuts);
+    std::vector<double> angles;
+    for (const auto cut : cuts)
+        if (angles.empty() || cut - angles.back() > angleTolerance)
+            angles.push_back(cut);
+    if (angles.size() < 2)
+        return {};
+
+    // Use the two original angular pcurves clipped to the same subinterval.
+    // Sewing shares their edges with the skins; the caller checks both
+    // directed differences on the reconstructed folded sector.
+    std::vector<TopoDS_Face> parts;
+    parts.reserve(angles.size() - 1);
+    try {
+        for (std::size_t i = 1; i < angles.size(); ++i) {
+            require(!stop.stop_requested(), "Trimmed bend cancelled");
+            const auto low = angles[i - 1], high = angles[i];
+            std::array<TopoDS_Edge, 2> edgesAtAngle;
+            for (std::size_t skin = 0; skin < chains.size(); ++skin) {
+                const auto curve = std::ranges::find_if(chains[skin], [&](const auto &part) {
+                    return part->FirstParameter() <= low + angleTolerance &&
+                           part->LastParameter() >= high - angleTolerance;
+                });
+                if (curve == chains[skin].end())
+                    return {};
+                const auto pc = Handle(Geom2d_BSplineCurve)::DownCast((*curve)->Copy());
+                pc->Segment(std::max(low, pc->FirstParameter()),
+                            std::min(high, pc->LastParameter()));
+                const auto &map = maps[skin];
+                for (int j = 1; j <= pc->NbPoles(); ++j) {
+                    auto pole = pc->Pole(j);
+                    pole.SetX((pole.X() - map.startAngle) * map.scale);
+                    pc->SetPole(j, pole);
+                }
+                BRepBuilderAPI_MakeEdge make(pc, map.surface);
+                if (!make.IsDone())
+                    return {};
+                auto edge = make.Edge();
+                if (!BRepLib::BuildCurves3d(edge, std::min(1.e-7, tolerance / 100)))
+                    return {};
+                edgesAtAngle[skin] = edge;
+            }
+            parts.push_back(BRepFill::Face(edgesAtAngle[0], edgesAtAngle[1]));
+        }
+    } catch (const Standard_Failure &) {
+        return {};
+    }
+    return parts;
+}
+
 TopoDS_Shape mapBend(const TopoDS_Shape &solid, const std::function<gp_Pnt(gp_Pnt)> &map,
                      double scale, double tolerance, TopoDS_Face *inner, std::stop_token stop,
                      bool *nonRadialEnd, const TopoDS_Face *skinOnly, bool repairCheck = false) {
@@ -151,8 +288,12 @@ TopoDS_Shape mapBend(const TopoDS_Shape &solid, const std::function<gp_Pnt(gp_Pn
     TopExp::MapShapes(solid, TopAbs_EDGE, edges);
     std::vector<TopoDS_Edge> mapped(static_cast<std::size_t>(edges.Extent()) + 1);
     std::vector<Handle(Geom2d_BSplineCurve)> angularEdges(mapped.size());
+    std::array<MappedCylinder, 2> maps;
+    std::vector<std::size_t> owners(mapped.size(), maps.size());
     BRepBuilderAPI_Sewing sewing(tolerance, true, true, true, false);
-    for (const auto &face : source) {
+    TopoDS_Face flatOuter;
+    for (std::size_t owner = 0; owner < source.size(); ++owner) {
+        const auto &face = source[owner];
         require(!stop.stop_requested(), "Trimmed bend cancelled");
         BRepAdaptor_Surface surface(face);
         double u0, u1, v0, v1;
@@ -177,6 +318,7 @@ TopoDS_Shape mapBend(const TopoDS_Shape &solid, const std::function<gp_Pnt(gp_Pn
             target = new Geom_CylindricalSurface(
                 gp_Ax3(center, axis, gp_Dir(gp_Vec(center, first))), circle.Value()->Radius());
         }
+        maps[owner] = {target, u0, uScale};
         BRepBuilderAPI_MakeWire wire;
         std::vector<std::array<TopoDS_Edge, 2>> boundaryEdges;
         bool joined = true;
@@ -221,7 +363,9 @@ TopoDS_Shape mapBend(const TopoDS_Shape &solid, const std::function<gp_Pnt(gp_Pn
                     "Cannot build a mapped trimmed bend edge");
             if (reversed)
                 result.Reverse();
-            mapped[static_cast<std::size_t>(edges.FindIndex(edge))] = result;
+            const auto index = static_cast<std::size_t>(edges.FindIndex(edge));
+            mapped[index] = result;
+            owners[index] = owner;
             if (edge.Orientation() == TopAbs_REVERSED)
                 result.Reverse();
             boundaryEdges.push_back({edge, result});
@@ -258,6 +402,8 @@ TopoDS_Shape mapBend(const TopoDS_Shape &solid, const std::function<gp_Pnt(gp_Pn
         }
         if (inner && face.IsSame(source[0]))
             *inner = result;
+        else if (scale == 0 && inner)
+            flatOuter = result;
         sewing.Add(result);
     }
     for (TopExp_Explorer f(solid, TopAbs_FACE); f.More(); f.Next()) {
@@ -273,6 +419,16 @@ TopoDS_Shape mapBend(const TopoDS_Shape &solid, const std::function<gp_Pnt(gp_Pn
         if (boundary.size() != 2) {
             if (nonRadialEnd)
                 *nonRadialEnd = true;
+            const auto cap = TopoDS::Face(f.Current());
+            if (BRepAdaptor_Surface(cap).GetType() == GeomAbs_BSplineSurface) {
+                const auto parts =
+                    splitRuledCap(boundary, angularEdges, owners, maps, tolerance, stop);
+                if (!parts.empty()) {
+                    for (const auto &part : parts)
+                        sewing.Add(part);
+                    continue;
+                }
+            }
             sewing.Add(mapObliqueBendEnd(TopoDS::Face(f.Current()), edges, mapped, source, map,
                                          tolerance, stop));
             continue;
@@ -319,7 +475,13 @@ TopoDS_Shape mapBend(const TopoDS_Shape &solid, const std::function<gp_Pnt(gp_Pn
     const BRepCheck_Analyzer check(result);
     if (check.IsValid())
         return result;
-    if (repairCheck) {
+    if (!flatOuter.IsNull()) {
+        const auto &sewnOuter =
+            sewing.IsModified(flatOuter) ? sewing.Modified(flatOuter) : flatOuter;
+        const auto fixed = repairFlatOuterSkin(result, sewnOuter, check, stop);
+        if (!fixed.IsNull())
+            return fixed;
+    } else if (repairCheck) {
         const auto fixed = repairIdentitySolid(result, check, tolerance, stop);
         if (!fixed.IsNull())
             return fixed;

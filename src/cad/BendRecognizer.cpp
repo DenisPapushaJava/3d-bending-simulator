@@ -354,15 +354,62 @@ std::optional<Patch> inspectPatch(const TopoDS_Face &face, std::size_t index,
                  std::move(boundaryFaces)};
 }
 
-std::optional<RecognizedBend> match(const Patch &inner, const Patch &outer, double tolerance) {
+bool sharePlanarEnds(const Patch &inner, const Patch &outer,
+                     const TopTools_IndexedMapOfShape &faces, double tolerance) {
+    const auto planeFor = [&](int id) -> std::optional<gp_Pln> {
+        if (id <= 0 || id > faces.Extent())
+            return {};
+        const BRepAdaptor_Surface surface(TopoDS::Face(faces(id)), false);
+        if (surface.GetType() != GeomAbs_Plane)
+            return {};
+        const auto plane = surface.Plane();
+        if (!parallel(plane.Axis().Direction(), inner.cylinder.Axis().Direction()))
+            return {};
+        return plane;
+    };
+    // Both skins must already touch a common real face at each end. A new plane
+    // inferred from a split edge is not enough to establish the connection.
+    std::array<std::optional<gp_Pln>, 2> shared;
+    for (const int id : inner.caps) {
+        if (!std::binary_search(outer.caps.begin(), outer.caps.end(), id))
+            continue;
+        const auto plane = planeFor(id);
+        if (!plane)
+            return false;
+        if (plane->Distance(inner.start) <= tolerance)
+            shared[0] = plane;
+        else if (plane->Distance(inner.end) <= tolerance)
+            shared[1] = plane;
+        else
+            return false;
+    }
+    if (!shared[0] || !shared[1])
+        return false;
+    const auto belongsToEnd = [&](int id) {
+        const auto plane = planeFor(id);
+        return plane && std::ranges::any_of(shared, [&](const auto &end) {
+                   return parallel(plane->Axis().Direction(), end->Axis().Direction()) &&
+                          end->Distance(plane->Location()) <= tolerance &&
+                          plane->Distance(end->Location()) <= tolerance;
+               });
+    };
+    return std::ranges::all_of(inner.caps, belongsToEnd) &&
+           std::ranges::all_of(outer.caps, belongsToEnd);
+}
+
+std::optional<RecognizedBend> match(const Patch &inner, const Patch &outer,
+                                    const TopTools_IndexedMapOfShape &faces, double tolerance,
+                                    bool allowPlanarEnds = false) {
     const double thickness = outer.cylinder.Radius() - inner.cylinder.Radius();
     if (inner.outward || !outer.outward || thickness <= 20.0 * tolerance ||
         !parallel(inner.cylinder.Axis().Direction(), outer.cylinder.Axis().Direction()) ||
         gp_Lin(inner.cylinder.Axis()).Distance(outer.cylinder.Location()) > tolerance ||
-        inner.caps != outer.caps ||
         !inner.middleRadial.IsEqual(outer.middleRadial, angularTolerance)) {
         return {};
     }
+    const bool sameCaps = inner.caps == outer.caps;
+    if (!sameCaps && !allowPlanarEnds)
+        return {};
     const bool sameEnds = inner.start.Distance(outer.start) <= tolerance &&
                           inner.end.Distance(outer.end) <= tolerance;
     const bool reversedEnds = inner.start.Distance(outer.end) <= tolerance &&
@@ -380,6 +427,9 @@ std::optional<RecognizedBend> match(const Patch &inner, const Patch &outer, doub
     const double straightLength = coreTo - coreFrom;
     const bool sameSpan =
         (sameEnds || reversedEnds) && std::abs(inner.length - outer.length) <= tolerance;
+    if (!sameCaps && (!sameSpan || inner.trimmedEnds || outer.trimmedEnds ||
+                      !sharePlanarEnds(inner, outer, faces, tolerance)))
+        return {};
     if ((!sameSpan && !inner.trimmedEnds && !outer.trimmedEnds) ||
         straightLength <= 20.0 * tolerance) {
         return {};
@@ -724,9 +774,33 @@ BendAnalysis recognizeBends(const TopoDS_Shape &shape, double maximumToleranceMm
                 return BendAnalysis{};
             }
             for (std::size_t j = 0; j < patches.size(); ++j) {
-                if (match(patches[i], patches[j], result.lengthToleranceMm)) {
+                if (match(patches[i], patches[j], faces, result.lengthToleranceMm)) {
                     partners[i].push_back(j);
                     partners[j].push_back(i);
+                }
+            }
+        }
+        // Keep the original face-ID matches. Try split planar ends only between
+        // skins left out of that pass, and record every match to reject ambiguity.
+        if (std::ranges::any_of(patches, [](const auto &patch) {
+                return !patch.trimmedEnds && patch.caps.size() > 2;
+            })) {
+            std::vector<std::size_t> unmatched;
+            for (std::size_t i = 0; i < patches.size(); ++i)
+                if (partners[i].empty() && !patches[i].trimmedEnds)
+                    unmatched.push_back(i);
+            for (const auto i : unmatched) {
+                if (stop.stop_requested())
+                    return {};
+                if (patches[i].outward)
+                    continue;
+                for (const auto j : unmatched) {
+                    if (patches[j].outward &&
+                        (patches[i].caps.size() > 2 || patches[j].caps.size() > 2) &&
+                        match(patches[i], patches[j], faces, result.lengthToleranceMm, true)) {
+                        partners[i].push_back(j);
+                        partners[j].push_back(i);
+                    }
                 }
             }
         }
@@ -738,7 +812,8 @@ BendAnalysis recognizeBends(const TopoDS_Shape &shape, double maximumToleranceMm
             }
             const auto j = partners[i].front();
             if (partners[j].size() == 1) {
-                auto candidate = *match(patches[i], patches[j], result.lengthToleranceMm);
+                auto candidate =
+                    *match(patches[i], patches[j], faces, result.lengthToleranceMm, true);
                 if (!drawing)
                     candidate.preferWorkpieceReversed = preferWorkpieceReversed(
                         candidate, patches[i], faces, result.lengthToleranceMm);

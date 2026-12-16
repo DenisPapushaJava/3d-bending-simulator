@@ -14,6 +14,13 @@ struct ImportRequest {
     std::filesystem::path source;
 };
 
+struct SheetProfilePublication {
+    core::UnfoldSettings unfold;
+    bool editExisting = false;
+    double sheetProfileOrientationRadians = 0.;
+    std::optional<core::PreferredDieGroove> preferredDieGroove = {};
+};
+
 struct BendToolUpdate {
     std::size_t bendIndex;
     std::optional<core::PressTools> tools;
@@ -32,12 +39,29 @@ class DocumentSession final {
     [[nodiscard]] ImportRequest beginImport(std::filesystem::path source);
     [[nodiscard]] bool isCurrent(const ImportRequest &request) const noexcept;
     bool updateProgress(const ImportRequest &request, ImportPhase phase);
-    bool complete(const ImportRequest &request, ImportResult result);
+    bool complete(const ImportRequest &request, ImportResult result,
+                  std::optional<SheetProfilePublication> profile = {});
+    // Publishes a checked shape for the current imported part while retaining its project.
+    bool applyBendRadiusVariant(std::uint64_t revision, std::uint64_t editRevision,
+                                DocumentPtr document);
     void cancel();
     void close();
     [[nodiscard]] ThicknessValidation setManualThickness(double valueMm);
     void useAutomaticThickness();
     bool setUnfoldSettings(core::UnfoldSettings);
+    bool setSheetProfileOrientationRadians(double radians);
+    [[nodiscard]] double sheetProfileOrientationRadians() const {
+        return sheetProfileOrientationRadians_;
+    }
+    bool setSheetProfileRadiusPolicy(core::SheetProfileRadiusPolicy);
+    [[nodiscard]] const std::optional<core::SheetProfileRadiusPolicy> &
+    sheetProfileRadiusPolicy() const {
+        return sheetProfileRadiusPolicy_;
+    }
+    bool setPreferredDieGroove(std::optional<core::PreferredDieGroove>);
+    [[nodiscard]] const std::optional<core::PreferredDieGroove> &preferredDieGroove() const {
+        return preferredDieGroove_;
+    }
     // One revision-checked transaction for the part-input form. nullopt preserves auto origin.
     bool setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
                        std::optional<double> manualThicknessMm, core::UnfoldSettings);
@@ -121,6 +145,9 @@ class DocumentSession final {
     std::vector<BendPreparation> bends_;
     BendBindings bendBindings_;
     core::UnfoldSettings unfold_;
+    double sheetProfileOrientationRadians_ = 0.;
+    std::optional<core::SheetProfileRadiusPolicy> sheetProfileRadiusPolicy_;
+    std::optional<core::PreferredDieGroove> preferredDieGroove_;
     std::optional<ProjectDrawingSettings> drawing_;
     std::uint64_t drawingRevision_ = 0;
 };

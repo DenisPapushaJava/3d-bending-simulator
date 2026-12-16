@@ -40,6 +40,21 @@ inline QIcon fit() {
     });
 }
 
+inline QIcon bendDirection(bool turnLeft) {
+    return detail::make([turnLeft](QPainter &painter) {
+        const double y = turnLeft ? 18. : 6.;
+        const QPointF corner(17., y);
+        auto pen = painter.pen();
+        pen.setWidthF(2.2);
+        pen.setColor(QColor("#64748B"));
+        painter.setPen(pen);
+        painter.drawLine(QPointF(4., y), corner);
+        pen.setColor(QColor("#087F83"));
+        painter.setPen(pen);
+        painter.drawLine(corner, QPointF(corner.x(), 24. - y));
+    });
+}
+
 inline QIcon paper(const QString &label) {
     return detail::make([label](QPainter &painter) {
         const QRectF sheet(2, 4, 20, 16);

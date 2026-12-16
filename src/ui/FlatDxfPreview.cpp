@@ -131,10 +131,18 @@ FlatDxfPreview::Curve FlatDxfPreview::curve(const application::FlatCutVertex &st
     return result;
 }
 
-void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern) {
-    if (pattern_ == pattern)
+const application::FlatPatternInfo &FlatDxfPreview::patternInfo() const {
+    return nominalPattern_ ? *nominalPattern_ : pattern_->info();
+}
+
+void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern, bool nominalCircleHoles) {
+    const bool samePattern = pattern_ == pattern;
+    if (samePattern && nominalCircleHoles_ == nominalCircleHoles)
         return;
     pattern_ = std::move(pattern);
+    nominalCircleHoles_ = nominalCircleHoles;
+    nominalPattern_ = pattern_ && nominalCircleHoles_ ? flatDxfNominalHolePattern(pattern_->info())
+                                                      : std::nullopt;
     scene()->clear();
     cut_ = bends_ = nullptr;
     outline_.clear();
@@ -149,16 +157,17 @@ void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern) {
     drawingBounds_ = {};
     axesIndicator_->hide();
     clearMeasurement();
-    if (!pattern_ || !pattern_->info().cutProfile)
+    if (!pattern_ || !patternInfo().cutProfile)
         return;
 
-    frame_ = flatDxfFrame(pattern_->info());
+    frame_ = flatDxfFrame(patternInfo());
     cut_ = scene()->addPath(QPainterPath{}, cosmeticPen(palette().text().color(), 1.4));
     updateCutGeometry(nullptr);
     bends_ = scene()->addPath(QPainterPath{});
-    fullBendLines_ = dxfBendLines(pattern_->info());
+    fullBendLines_ = dxfBendLines(patternInfo());
     updateBendLines(fullBendLines_);
-    fitDrawing();
+    if (!samePattern)
+        fitDrawing();
 }
 
 const DxfBendNotchLayout *FlatDxfPreview::setBendNotches(std::optional<double> diameterMm) {
@@ -167,8 +176,8 @@ const DxfBendNotchLayout *FlatDxfPreview::setBendNotches(std::optional<double> d
     if (notchDiameterMm_ != diameterMm) {
         const bool hadNotches = notchLayout_.exterior.has_value();
         notchDiameterMm_ = diameterMm;
-        notchLayout_ = diameterMm ? prepareDxfBendNotches(pattern_->info(), *diameterMm)
-                                  : DxfBendNotchLayout{};
+        notchLayout_ =
+            diameterMm ? prepareDxfBendNotches(patternInfo(), *diameterMm) : DxfBendNotchLayout{};
         const auto *exterior = notchLayout_.exterior ? &*notchLayout_.exterior : nullptr;
         if (exterior || hadNotches) {
             updateCutGeometry(exterior);
@@ -184,7 +193,7 @@ bool FlatDxfPreview::canFitBendNotches(double diameterMm) {
     if (notchDiameterMm_ == diameterMm)
         return notchLayout_.exterior.has_value();
     if (!notchFit_ || notchFit_->first != diameterMm) {
-        const auto fits = prepareDxfBendNotches(pattern_->info(), diameterMm).exterior.has_value();
+        const auto fits = prepareDxfBendNotches(patternInfo(), diameterMm).exterior.has_value();
         notchFit_ = std::pair{diameterMm, fits};
     }
     return notchFit_->second;
@@ -202,7 +211,7 @@ void FlatDxfPreview::updateCutGeometry(const application::FlatCutLoop *exterior)
             bounds->setCoords(std::min(bounds->left(), p.x()), std::min(bounds->top(), p.y()),
                               std::max(bounds->right(), p.x()), std::max(bounds->bottom(), p.y()));
     };
-    const auto &loops = pattern_->info().cutProfile->loops;
+    const auto &loops = patternInfo().cutProfile->loops;
     for (std::size_t loopIndex = 0; loopIndex < loops.size(); ++loopIndex) {
         const auto &loop = loopIndex == 0 && exterior ? *exterior : loops[loopIndex];
         if (loop.radiusMm > 0) {
@@ -243,7 +252,7 @@ void FlatDxfPreview::updateCutGeometry(const application::FlatCutLoop *exterior)
 
 const DxfBendMarkLayout &FlatDxfPreview::bendMarkLayout() {
     if (!markLayout_)
-        markLayout_ = pattern_ ? prepareDxfBendMarks(pattern_->info()) : DxfBendMarkLayout{};
+        markLayout_ = pattern_ ? prepareDxfBendMarks(patternInfo()) : DxfBendMarkLayout{};
     return *markLayout_;
 }
 

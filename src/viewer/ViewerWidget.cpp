@@ -604,15 +604,19 @@ class OcctCanvas final : public QWidget {
     }
 
     QString present(const TopoDS_Shape &shape, application::DocumentPtr document, quint64 revision,
-                    bool diagnostic = false) {
+                    bool diagnostic = false, bool keepPartViews = false) {
         setBendPlacement(false);
         finishReposition();
         const bool sameSource = document && document == document_ && revision == revision_;
         const bool wasDerived = preview_ || flat_;
-        if (sameSource)
+        if (sameSource || keepPartViews)
             rememberSceneCamera();
         else
             sceneCameras_ = {};
+        if (keepPartViews && !sameSource) {
+            sceneCameras_[static_cast<std::size_t>(CameraSpace::Kinematic)].Nullify();
+            sceneCameras_[static_cast<std::size_t>(CameraSpace::Press)].Nullify();
+        }
         TopTools_IndexedMapOfShape faces, edges;
         TopExp::MapShapes(shape, TopAbs_FACE, faces);
         TopExp::MapShapes(shape, TopAbs_EDGE, edges);
@@ -2952,15 +2956,17 @@ void ViewerWidget::setOrientation(Orientation orientation) {
     }
 }
 
-QString ViewerWidget::presentDocument(application::DocumentPtr document, quint64 revision) {
+QString ViewerWidget::presentDocument(application::DocumentPtr document, quint64 revision,
+                                      bool keepPartViews) {
     try {
         const auto native = std::dynamic_pointer_cast<const cad::CadDocument>(document);
         if (!native) {
             return QStringLiteral("Просмотрщик не поддерживает этот тип CAD-документа");
         }
-        return impl_->canvas ? impl_->canvas->present(cad::OcctDocumentAccess::shape(*native),
-                                                      std::move(document), revision)
-                             : QString{};
+        return impl_->canvas
+                   ? impl_->canvas->present(cad::OcctDocumentAccess::shape(*native),
+                                            std::move(document), revision, false, keepPartViews)
+                   : QString{};
     } catch (const Standard_Failure &error) {
         return failureText(error);
     } catch (const std::exception &error) {

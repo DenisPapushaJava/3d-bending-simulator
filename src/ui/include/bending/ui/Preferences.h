@@ -15,4 +15,6 @@ QString suggestedDrawingPdfPath(const QString &modelPath);
 void rememberDrawingPdfDirectory(const QString &savedPdfPath);
 QString suggestedFlatDxfPath(const QString &modelPath);
 void rememberFlatDxfDirectory(const QString &savedDxfPath);
+QString suggestedStepModelPath(const QString &modelPath, const QString &projectPath);
+void rememberStepModelDirectory(const QString &savedPath);
 } // namespace bending::ui

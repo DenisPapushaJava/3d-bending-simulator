@@ -58,6 +58,10 @@ void ProcessNavigationBar::setCurrentStage(int stage) {
     if (auto *button = group_->button(stage))
         button->setChecked(true);
 }
+void ProcessNavigationBar::setStageEnabled(int stage, bool enabled) {
+    if (auto *button = group_->button(stage))
+        button->setEnabled(enabled);
+}
 void ProcessNavigationBar::setStageStatus(int stage, const QString &status) {
     if (stage >= 0 && static_cast<std::size_t>(stage) < steps_.size())
         steps_[static_cast<std::size_t>(stage)]->setStatus(status);

@@ -32,6 +32,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -2011,17 +2012,31 @@ void testGuidedWorkflow(bool graphics) {
                     QStringLiteral("/bend-zone-hole-6mm.step"));
     waitUntil(finished);
     window.findChild<QCheckBox *>("demoMachine")->setChecked(false);
+    auto *bendList = window.findChild<QListView *>(QStringLiteral("bendList"));
+    require(bendList && bendList->isVisible() && bendList->model()->rowCount() == 1,
+            "The single bend was not directly visible on the part panel");
     require(controller.session().bend(0)->review == BendReview::Automatic &&
                 !controller.session().bend(0)->target && controller.session().bendTarget(0) &&
-                !controller.session().modified() &&
-                window.findChild<QListView *>(QStringLiteral("bendList"))->currentIndex().row() ==
-                    0,
+                !controller.session().modified() && bendList->currentIndex().row() == 0,
             "Import required manual preparation");
     require(toggle->isChecked() && toggle->isVisible() && stage(0)->isChecked(),
             "Import did not retain detail stage/automatic cutouts");
+    const auto *cutoutNotice = window.findChild<QLabel *>(QStringLiteral("cutoutNotice"));
+    const auto *diagnostics =
+        window.findChild<QPlainTextEdit *>(QStringLiteral("importDiagnostics"));
+    auto *diagnosticsToggle = window.findChild<QToolButton *>(QStringLiteral("measurementsToggle"));
+    require(cutoutNotice && !cutoutNotice->isVisible() && diagnostics &&
+                !diagnostics->isVisible() && diagnosticsToggle && diagnosticsToggle->isVisible() &&
+                !diagnosticsToggle->isChecked(),
+            "The confirmed cutout approximation should be in collapsed diagnostics");
+    diagnosticsToggle->click();
+    require(diagnostics->isVisible() &&
+                diagnostics->toPlainText().contains(QStringLiteral(
+                    "Для проверки гибки используется копия с заполненными вырезами.")),
+            "Diagnostics did not explain how the bend check treats filled cutouts");
+    diagnosticsToggle->click();
     require(!stage(3) && !window.findChild<QDockWidget *>(QStringLiteral("projectDock")) &&
-                !window.findChild<QWidget *>(QStringLiteral("playbackControls"))->isVisible() &&
-                !window.findChild<QListView *>(QStringLiteral("bendList"))->isVisible(),
+                !window.findChild<QWidget *>(QStringLiteral("playbackControls"))->isVisible(),
             "Single-bend task retained unnecessary panels/stages");
     for (int i = 0; i < 3; ++i) {
         require(stage(i) && stage(i)->height() >= 64 && stage(i)->width() >= 180 &&

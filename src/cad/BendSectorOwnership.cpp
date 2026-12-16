@@ -151,7 +151,10 @@ TopoDS_Shape sectorFromSourceCaps(const TopTools_IndexedDataMapOfShapeListOfShap
     for (int i = 1; i <= inner.Extent(); ++i)
         if (outer.Contains(inner(i)))
             caps.push_back(TopoDS::Face(inner(i)));
-    if (caps.size() != 2 || std::none_of(caps.begin(), caps.end(), [](const auto &cap) {
+    // A cut can be split into several original faces even though both
+    // wall interfaces remain the same four-edge planar closures.
+    if (caps.size() < 2 || caps.size() > 4 ||
+        std::none_of(caps.begin(), caps.end(), [](const auto &cap) {
             return BRepAdaptor_Surface(cap, false).GetType() == GeomAbs_BSplineSurface;
         }))
         return {};

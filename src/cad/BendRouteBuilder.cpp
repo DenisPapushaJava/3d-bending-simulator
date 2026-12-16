@@ -2470,6 +2470,11 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
                                                 std::chrono::steady_clock::now() - rankStarted)
                                                 .count())
                                       : 0;
+            if (std::any_of(request.toolVariants.begin(), request.toolVariants.end(),
+                            [](const auto &variant) { return variant.preferredFirst; }))
+                std::stable_partition(toolOrder.begin(), toolOrder.end(), [&](std::size_t index) {
+                    return request.toolVariants[index].preferredFirst;
+                });
             const auto add = [&](const BendRouteStatistics &s) {
                 totals.builtStates += s.builtStates;
                 totals.reusedStates += s.reusedStates;

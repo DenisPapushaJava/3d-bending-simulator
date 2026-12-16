@@ -16,7 +16,10 @@ class FlatDxfPreview final : public QGraphicsView {
     Q_OBJECT
   public:
     explicit FlatDxfPreview(QWidget *parent = nullptr);
-    void setPattern(application::FlatPatternPtr pattern);
+    void setPattern(application::FlatPatternPtr pattern, bool nominalCircleHoles = false);
+    bool usesNominalCircleHoles() const noexcept {
+        return nominalPattern_.has_value();
+    }
     const DxfBendMarkLayout &bendMarkLayout();
     const DxfBendNotchLayout *setBendNotches(std::optional<double> diameterMm);
     bool canFitBendNotches(double diameterMm);
@@ -80,8 +83,11 @@ class FlatDxfPreview final : public QGraphicsView {
     void drawQuickDimensions(QPainter &painter) const;
     void drawDimensionLabel(QPainter &painter, const Dimension &dimension, QPointF anchor,
                             const QRectF &arcBounds) const;
+    const application::FlatPatternInfo &patternInfo() const;
 
     application::FlatPatternPtr pattern_;
+    std::optional<application::FlatPatternInfo> nominalPattern_;
+    bool nominalCircleHoles_ = false;
     QGraphicsPathItem *cut_ = nullptr, *bends_ = nullptr;
     QWidget *axesIndicator_ = nullptr;
     std::vector<Curve> outline_;

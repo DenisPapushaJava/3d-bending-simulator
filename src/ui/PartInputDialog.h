@@ -9,7 +9,7 @@ class QLineEdit;
 class QPushButton;
 namespace bending::ui {
 class ImportController;
-QString partInputsSummary(const application::DocumentSession &session);
+[[nodiscard]] QString partInputsSummary(const application::DocumentSession &session, bool includeK);
 class PartInputDialog final : public QDialog {
   public:
     PartInputDialog(ImportController &controller, QWidget *parent);

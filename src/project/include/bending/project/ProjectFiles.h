@@ -17,7 +17,10 @@ class ProjectFiles final : public application::DocumentImporter, public applicat
          const std::vector<application::BendPreparation> &bends, std::stop_token stop,
          core::UnfoldSettings unfold = {},
          const std::optional<application::ProjectDrawingSettings> &drawing = {},
-         const application::ProjectDxf &dxf = {}) const override;
+         const application::ProjectDxf &dxf = {}, double sheetProfileOrientationRadians = 0.,
+         const std::optional<core::PreferredDieGroove> &preferredDieGroove = {},
+         const std::optional<core::SheetProfileRadiusPolicy> &sheetProfileRadiusPolicy = {})
+        const override;
 
   private:
     cad::StepImporter importer_;

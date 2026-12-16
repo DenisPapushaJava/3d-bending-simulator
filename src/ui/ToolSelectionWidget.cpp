@@ -1087,7 +1087,8 @@ void ToolSelectionWidget::setCheckedSearchState(bool busy, const QString &status
     }
     recommend_->setEnabled(busy || (usesCatalog() && selectionRequest_.has_value()));
 }
-std::vector<core::ToolAssignment> ToolSelectionWidget::checkedCandidates() const {
+std::vector<core::ToolAssignment> ToolSelectionWidget::checkedCandidates(
+    const std::optional<core::PreferredDieGroove> &preferred) const {
     std::vector<core::ToolAssignment> candidates;
     if (!selectionRequest_)
         return candidates;
@@ -1096,7 +1097,8 @@ std::vector<core::ToolAssignment> ToolSelectionWidget::checkedCandidates() const
     request.maximumSegmentGapMm = segmentGap_->value();
     const auto result = core::selectTools(workshop, request);
     const auto current = selectedTool(core::ToolKind::Punch);
-    for (const auto &c : result.candidates) {
+    const auto assignmentFor =
+        [&](const core::ToolCandidate &c) -> std::optional<core::ToolAssignment> {
         core::ToolAssignment a{workshop[c.punch],
                                workshop[c.die],
                                c.groove,
@@ -1111,23 +1113,61 @@ std::vector<core::ToolAssignment> ToolSelectionWidget::checkedCandidates() const
                               ? punchReversed_
                               : core::defaultPunchOrientation(a.punch).value_or(false);
         if (!core::hasCompleteDrawingToolGeometry(a))
-            continue;
+            return {};
+        return a;
+    };
+    const auto append = [&](core::ToolAssignment a) {
         candidates.push_back(a);
         a.punchReversed = !a.punchReversed;
         candidates.push_back(std::move(a));
+    };
+    auto promoted = result.candidates.end();
+    const auto die =
+        preferred ? std::find_if(workshop.begin(), workshop.end(),
+                                 [&](const auto &tool) { return tool.id == preferred->dieId; })
+                  : workshop.end();
+    const auto groove =
+        die != workshop.end() ? core::preferredDieGrooveIndex(*die, *preferred) : std::nullopt;
+    if (groove) {
+        const auto dieIndex = static_cast<std::size_t>(die - workshop.begin());
+        for (auto it = result.candidates.begin(); it != result.candidates.end(); ++it) {
+            if (it->die != dieIndex || it->groove != *groove)
+                continue;
+            if (auto assignment = assignmentFor(*it)) {
+                append(std::move(*assignment));
+                promoted = it;
+                break;
+            }
+        }
+    }
+    for (auto it = result.candidates.begin(); it != result.candidates.end(); ++it) {
+        if (it == promoted)
+            continue;
+        if (auto assignment = assignmentFor(*it))
+            append(std::move(*assignment));
         if (candidates.size() >= 64)
             break;
     }
     return candidates;
 }
-void ToolSelectionWidget::suggestForNewPart() {
-    auto candidates = checkedCandidates();
+void ToolSelectionWidget::suggestForNewPart(
+    const std::optional<core::PreferredDieGroove> &preferred) {
+    auto candidates = checkedCandidates(preferred);
     if (!candidates.empty()) {
         auto a = std::move(candidates.front());
         a.punchReversed = core::defaultPunchOrientation(a.punch).value_or(false);
         setChoice(core::toolParameters(a), a);
         changed(Change::Pair);
-        setCheckedSearchState(false, QStringLiteral("Предварительный подбор"));
+        QString message = QStringLiteral("Предварительный подбор");
+        if (preferred) {
+            const auto v = measurementText(preferred->openingMm);
+            message =
+                core::preferredDieGrooveIndex(a.die, *preferred) == a.groove
+                    ? QStringLiteral("Предварительный подбор с ручьём V %1 мм").arg(v)
+                    : QStringLiteral("Для ручья V %1 мм нет подходящей пары. Предложена другая.")
+                          .arg(v);
+        }
+        setCheckedSearchState(false, message);
         return;
     }
     updating_ = true;
