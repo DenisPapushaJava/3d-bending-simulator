@@ -14,6 +14,7 @@
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepAlgoAPI_Splitter.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
+#include <BRepBuilderAPI_NurbsConvert.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
@@ -22,9 +23,13 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <GProp_GProps.hxx>
+#include <GeomConvert.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <Geom_BezierCurve.hxx>
 #include <Geom_Line.hxx>
 #include <STEPControl_Writer.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
+#include <TColgp_Array1OfPnt.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
@@ -34,6 +39,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <gp_Elips.hxx>
 #include <iostream>
 #include <numbers>
 #include <numeric>
@@ -457,6 +463,11 @@ void cyclicReliefPattern(const std::filesystem::path &folder) {
     check(std::abs(std::abs(properties.Mass()) -
                    2 * (80 * developedWidth - 20 * (28 + 4 + 2 * allowance))) < 1.e-4,
           "Unfolding the cycle added or removed material");
+    const auto motion = cad::prepareRouteFlatPattern(document, {}, {});
+    const auto *error = std::get_if<application::FlatPatternError>(&motion);
+    check(error && error->code == application::FlatPatternErrorCode::UnsupportedGeometry &&
+              error->detail == "Bend route requires a tree of wall links",
+          "A cycle valid in the flat stock was accepted for independent bend motion");
 }
 
 void coplanarWallPattern(const std::filesystem::path &folder) {
@@ -481,6 +492,11 @@ void coplanarWallPattern(const std::filesystem::path &folder) {
               std::abs(info.bounds.maximum.x - reference->info().bounds.maximum.x) < 1.e-5 &&
               std::abs(info.bounds.maximum.y - reference->info().bounds.maximum.y) < 1.e-5,
           "Joining coplanar wall faces lost the through hole or changed the developed stock");
+    const auto motion = cad::prepareRouteFlatPattern(document, {}, {});
+    const auto *error = std::get_if<application::FlatPatternError>(&motion);
+    check(error && error->code == application::FlatPatternErrorCode::UnsupportedGeometry &&
+              error->detail == "Bend route requires the original wall topology",
+          "A wall join valid in the flat stock was attempted for independent bend motion");
 }
 
 void splitLinkPattern(const std::filesystem::path &folder) {
@@ -682,6 +698,52 @@ void linearCutJoin() {
           "An excessive cut join gap was accepted");
 }
 
+void ellipticalCutArc() {
+    const auto contour = [](double gap, cad::CutJoinPolicy joinPolicy) {
+        const gp_Ax2 axes(gp_Pnt(), gp_Dir(0, 0, 1));
+        const auto arc = BRepBuilderAPI_MakeEdge(gp_Elips(axes, 8, 3), 0, std::numbers::pi).Edge();
+        const auto before = TopExp::LastVertex(arc);
+        const auto after = TopExp::FirstVertex(arc);
+        const TopoDS_Vertex join = BRepBuilderAPI_MakeVertex(gp_Pnt());
+        BRep_Builder{}.UpdateVertex(join, .01);
+        const auto span = [](gp_Pnt start, gp_Pnt middle, gp_Pnt end, const auto &from,
+                             const auto &to) {
+            TColgp_Array1OfPnt poles(1, 3);
+            poles.SetValue(1, start);
+            poles.SetValue(2, middle);
+            poles.SetValue(3, end);
+            const auto spline = GeomConvert::CurveToBSplineCurve(new Geom_BezierCurve(poles));
+            return BRepBuilderAPI_MakeEdge(spline, from, to).Edge();
+        };
+        const auto left = span(BRep_Tool::Pnt(before), gp_Pnt(-4, -1, 0), gp_Pnt(), before, join);
+        const auto right =
+            span(gp_Pnt(gap, 0, 0), gp_Pnt(4, -1, 0), BRep_Tool::Pnt(after), join, after);
+        const auto wire = BRepBuilderAPI_MakeWire(arc, left, right).Wire();
+        const auto face = BRepBuilderAPI_MakeFace(gp_Pln(axes), wire).Face();
+        const BRepAdaptor_Curve curve(right);
+        check(BRepCheck_Analyzer(face).IsValid() &&
+                  std::abs(curve.Value(curve.FirstParameter()).X() - gap) < 1.e-9,
+              "Elliptical cut fixture did not preserve the source curve gap");
+        return cad::buildFlatCutProfile(face, {}, {}, {}, {}, {}, 1, .01, {}, false, joinPolicy);
+    };
+    const auto cut = contour(.0006, cad::CutJoinPolicy::LinearAndSpline);
+    check(cut && cut->loops.size() == 1 && cut->loops.front().radiusMm == 0,
+          "Planar elliptical arc or bounded spline join was lost from the cutting profile");
+    int ellipseSamples = 0;
+    for (const auto &vertex : cut->loops.front().vertices) {
+        const auto &point = vertex.point;
+        if (point.y <= 1.e-6)
+            continue;
+        ++ellipseSamples;
+        check(std::abs(point.x * point.x / 64 + point.y * point.y / 9 - 1) < 1.e-9,
+              "Sampling changed the source ellipse");
+    }
+    check(ellipseSamples > 8, "The elliptical edge lost its sampled cutting path");
+    check(!contour(.0006, cad::CutJoinPolicy::LinearOnly) &&
+              !contour(.006, cad::CutJoinPolicy::LinearAndSpline),
+          "A spline join bypassed the selected policy or maximum cut error");
+}
+
 void planarCutStock(const std::filesystem::path &folder) {
     const auto blank = BRepPrimAPI_MakeBox(120, 70, 2).Shape();
     const auto hole = [](double depth) {
@@ -761,6 +823,38 @@ void planarCutStock(const std::filesystem::path &folder) {
                                 folder / "short-formed-profile.step");
     check(shortBend->metadata().bendAnalysis.bends.size() == 1,
           "A genuine short bend was classified as a cutting contour");
+}
+
+void splineThroughCut(const std::filesystem::path &folder) {
+    // Two cubic lips form a genuine curved through cut on a planar flange.
+    const auto lip = [](double direction) {
+        TColgp_Array1OfPnt poles(1, 4);
+        poles.SetValue(1, gp_Pnt(8., -16. - 3. * direction, 25.));
+        poles.SetValue(2, gp_Pnt(8., -16. - direction, 25. + 1.5 * direction));
+        poles.SetValue(3, gp_Pnt(8., -16. + direction, 25. + 1.5 * direction));
+        poles.SetValue(4, gp_Pnt(8., -16. + 3. * direction, 25.));
+        return BRepBuilderAPI_MakeEdge(new Geom_BezierCurve(poles)).Edge();
+    };
+    const auto outline = BRepBuilderAPI_MakeWire(lip(1.), lip(-1.)).Wire();
+    const auto base = BRepBuilderAPI_MakeFace(outline).Face();
+    for (double offset : {0., 1.}) {
+        const auto tool = BRepBuilderAPI_NurbsConvert(
+                              BRepPrimAPI_MakePrism(base, gp_Vec(6., 0., offset)).Shape(), true)
+                              .Shape();
+        const auto file = folder / (offset == 0. ? "spline-cut.step" : "offset-spline-cut.step");
+        const auto part = load(BRepAlgoAPI_Cut(fixtures::profiledBend(false), tool).Shape(), file);
+        const auto flat = build(part);
+        const auto &cut = flat->info().cutProfile;
+        if (offset > 0.) {
+            check(!cut, "A spline opening with shifted mouths was exported as a through cut");
+            continue;
+        }
+        check(cut && cut->loops.size() == 2 && cut->blindOpenings == 0 &&
+                  cut->loops.back().radiusMm == 0. && cut->loops.back().vertices.size() > 8,
+              "The prismatic spline lost its through-cut profile");
+        check(cad::OcctFlatPatternAccess::openingContours(*flat).size() == 1,
+              "Sampling the cut changed its displayed opening");
+    }
 }
 
 void ignoredCutouts(const std::filesystem::path &folder) {
@@ -1100,8 +1194,10 @@ int main(int argc, char **argv) {
         coplanarWallPattern(folder);
         splitLinkPattern(folder);
         linearCutJoin();
+        ellipticalCutArc();
         planarCutStock(folder);
         ignoredCutouts(folder);
+        splineThroughCut(folder);
         crossBendCutouts(folder);
         densePerforation(folder);
         auto channel = load(fixtures::channel(), folder / "channel.step");

@@ -97,6 +97,33 @@ inline QIcon rotate90(bool clockwise) {
     });
 }
 
+inline QIcon mirror(bool verticalAxis) {
+    return detail::make([verticalAxis](QPainter &painter) {
+        painter.translate(12, 12);
+        if (verticalAxis)
+            painter.rotate(90.);
+
+        QPainterPath silhouette;
+        silhouette.moveTo(-7., -8.5);
+        silhouette.quadTo(-8.5, -9., -8.1, -7.5);
+        silhouette.lineTo(-7.3, -4.5);
+        silhouette.quadTo(-7., -3.2, -5.7, -3.2);
+        silhouette.lineTo(6.7, -3.2);
+        silhouette.quadTo(8.7, -3.2, 7.5, -4.6);
+        silhouette.lineTo(-7., -8.5);
+        silhouette.closeSubpath();
+
+        const auto color = painter.pen().color();
+        auto lighter = color;
+        lighter.setAlpha(133);
+        painter.fillPath(silhouette, lighter);
+        painter.scale(1., -1.);
+        painter.fillPath(silhouette, color);
+        for (const int x : {-10, -4, 2, 8})
+            painter.drawLine(QPointF(x, 0), QPointF(x + 2.5, 0));
+    });
+}
+
 inline QIcon ruler() {
     return detail::make([](QPainter &painter) {
         painter.translate(12, 12);

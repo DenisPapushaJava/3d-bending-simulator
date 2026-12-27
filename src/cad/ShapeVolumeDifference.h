@@ -12,7 +12,7 @@ namespace bending::cad {
 // Validate each directed difference using the same intersection data.
 template <class Check>
 bool checkDirectedVolumeDifferences(const TopoDS_Shape &a, const TopoDS_Shape &b, double tolerance,
-                                    std::stop_token stop, Check check) {
+                                    std::stop_token stop, Check check, bool runParallel = false) {
     if (stop.stop_requested())
         return false;
     TopTools_ListOfShape operands;
@@ -21,6 +21,7 @@ bool checkDirectedVolumeDifferences(const TopoDS_Shape &a, const TopoDS_Shape &b
     BOPAlgo_PaveFiller filler;
     filler.SetArguments(operands);
     filler.SetNonDestructive(true);
+    filler.SetRunParallel(runParallel);
     filler.SetFuzzyValue(tolerance);
     filler.Perform();
     if (stop.stop_requested() || filler.HasErrors())
@@ -48,8 +49,9 @@ bool checkDirectedVolumeDifferences(const TopoDS_Shape &a, const TopoDS_Shape &b
 }
 
 inline bool sameVolumeWithin(const TopoDS_Shape &a, const TopoDS_Shape &b, double tolerance,
-                             double budget, std::stop_token stop) {
+                             double budget, std::stop_token stop, bool runParallel = false) {
     return checkDirectedVolumeDifferences(
-        a, b, tolerance, stop, [budget](bool, double residual) { return !(residual > budget); });
+        a, b, tolerance, stop, [budget](bool, double residual) { return !(residual > budget); },
+        runParallel);
 }
 } // namespace bending::cad

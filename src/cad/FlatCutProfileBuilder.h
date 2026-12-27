@@ -9,7 +9,7 @@
 #include <span>
 
 namespace bending::cad {
-enum class CutJoinPolicy { LinearOnly, SplineLine };
+enum class CutJoinPolicy { LinearOnly, LinearAndSpline };
 
 struct NominalCircleSource {
     TopoDS_Wire opening;

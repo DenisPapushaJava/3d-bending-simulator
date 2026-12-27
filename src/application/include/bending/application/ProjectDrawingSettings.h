@@ -37,6 +37,12 @@ struct ProjectDrawingView {
     bool operator==(const ProjectDrawingView &) const = default;
 };
 
+inline constexpr std::size_t maximumPartMaterialBytes = 240;
+inline constexpr int maximumPartQuantity = 1'000'000;
+[[nodiscard]] inline constexpr bool validPartQuantity(int value) noexcept {
+    return value >= 0 && value <= maximumPartQuantity;
+}
+
 struct ProjectDrawingSettings {
     std::optional<std::string> name;
     std::string designation, material, execution;

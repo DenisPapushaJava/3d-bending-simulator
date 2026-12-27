@@ -1,9 +1,11 @@
 #include "bending/ui/Preferences.h"
 #include "ToolSegmentColorPreferences.h"
 #include "bending/application/MeasurementDisplay.h"
+#include "bending/application/ProjectDrawingSettings.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
+#include <cmath>
 #include <optional>
 namespace bending::ui {
 namespace {
@@ -65,22 +67,34 @@ namespace {
 constexpr auto pdfDirectory = "drawing/lastPdfDirectory";
 constexpr auto dxfDirectory = "flatDxf/lastDirectory";
 constexpr auto stepDirectory = "stepModel/lastDirectory";
-QString suggestedExportPath(const QString &modelPath, const QString &label,
-                            const QString &extension, const char *directoryKey,
-                            const QString &sourceDirectory, const QString &projectDirectory = {}) {
-    const QFileInfo source(modelPath);
-    auto name = source.completeBaseName().trimmed();
-    for (auto &c : name)
+void sanitizeFilenameText(QString &text) {
+    for (auto &c : text)
         if (c.unicode() < 32 || QStringLiteral("<>:\"/\\|?*").contains(c))
             c = QLatin1Char('_');
+}
+QString suggestedExportPath(const QString &modelPath, const QString &label,
+                            const QString &extension, const char *directoryKey,
+                            const QString &sourceDirectory, const QString &projectDirectory = {},
+                            bool keepLabel = false) {
+    const QFileInfo source(modelPath);
+    auto name = source.completeBaseName().trimmed();
+    sanitizeFilenameText(name);
     while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' ')))
         name.chop(1);
     if (name.isEmpty())
         name = QStringLiteral("Модель");
-    auto filename =
-        label.isEmpty() ? name + extension : name + QStringLiteral(" — ") + label + extension;
-    if (filename.size() > 255 || filename.toUtf8().size() > 255)
-        filename = name + extension;
+    const auto suffix = label.isEmpty() ? extension : QStringLiteral(" — ") + label + extension;
+    auto filename = name + suffix;
+    if (filename.size() > 255 || filename.toUtf8().size() > 255) {
+        const auto bytesForName = 255 - suffix.toUtf8().size();
+        if (keepLabel && bytesForName > 0) {
+            while (name.toUtf8().size() > bytesForName)
+                name.chop(name.size() > 1 && name.at(name.size() - 1).isLowSurrogate() ? 2 : 1);
+            filename = name.trimmed() + suffix;
+        } else {
+            filename = name + extension;
+        }
+    }
     const auto available = [](const QString &path) {
         const QFileInfo folder(path);
         return !path.isEmpty() && folder.isAbsolute() && folder.isDir() && folder.isReadable() &&
@@ -94,12 +108,25 @@ QString suggestedExportPath(const QString &modelPath, const QString &label,
             return QDir(folder).filePath(filename);
     return QDir(QDir::homePath()).filePath(filename);
 }
-void rememberExportDirectory(const QString &path, const char *directoryKey) {
+QString flatDxfThicknessLabel(std::optional<double> thicknessMm) {
+    if (!thicknessMm || !std::isfinite(*thicknessMm) || *thicknessMm <= 0)
+        return {};
+    const auto value = application::formatMeasurement(*thicknessMm, 3);
+    return value == "0" ? QString{} : QString::fromStdString(value) + QStringLiteral(" мм");
+}
+QString flatDxfGradeSuffix(const QString &materialGrade) {
+    auto grade = materialGrade.trimmed();
+    sanitizeFilenameText(grade);
+    return grade.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(grade);
+}
+void rememberExportDirectory(const QString &path, const char *directoryKey,
+                             bool useParent = false) {
     const QFileInfo saved(path);
     if (!saved.isAbsolute() || !saved.isFile())
         return;
+    const auto folder = saved.absolutePath();
     auto settings = preferences();
-    settings->setValue(directoryKey, saved.absolutePath());
+    settings->setValue(directoryKey, useParent ? QFileInfo(folder).absolutePath() : folder);
     settings->sync();
 }
 } // namespace
@@ -111,13 +138,29 @@ QString suggestedDrawingPdfPath(const QString &modelPath) {
 void rememberDrawingPdfDirectory(const QString &savedPdfPath) {
     rememberExportDirectory(savedPdfPath, pdfDirectory);
 }
-QString suggestedFlatDxfPath(const QString &modelPath) {
-    return suggestedExportPath(
-        modelPath, QStringLiteral("развёртка"), QStringLiteral(".dxf"), dxfDirectory,
-        modelPath.isEmpty() ? QString{} : QFileInfo(modelPath).absolutePath());
+QString suggestedFlatDxfPath(const QString &modelPath, std::optional<double> recognizedThicknessMm,
+                             int quantity, const QString &materialGrade) {
+    auto label = QStringLiteral("развёртка");
+    const auto thickness = flatDxfThicknessLabel(recognizedThicknessMm);
+    if (!thickness.isEmpty())
+        label += QLatin1Char(' ') + thickness;
+    const auto gradeSuffix = flatDxfGradeSuffix(materialGrade);
+    label += gradeSuffix;
+    const bool includeQuantity = quantity > 0 && application::validPartQuantity(quantity);
+    if (includeQuantity)
+        label += QStringLiteral(" — %1 шт").arg(quantity);
+    return suggestedExportPath(modelPath, label, QStringLiteral(".dxf"), dxfDirectory,
+                               modelPath.isEmpty() ? QString{}
+                                                   : QFileInfo(modelPath).absolutePath(),
+                               {}, includeQuantity || !gradeSuffix.isEmpty());
 }
-void rememberFlatDxfDirectory(const QString &savedDxfPath) {
-    rememberExportDirectory(savedDxfPath, dxfDirectory);
+QString flatDxfSubdirectory(std::optional<double> recognizedThicknessMm,
+                            const QString &materialGrade) {
+    const auto thickness = flatDxfThicknessLabel(recognizedThicknessMm);
+    return thickness.isEmpty() ? QString{} : thickness + flatDxfGradeSuffix(materialGrade);
+}
+void rememberFlatDxfDirectory(const QString &savedDxfPath, bool groupedByThickness) {
+    rememberExportDirectory(savedDxfPath, dxfDirectory, groupedByThickness);
 }
 QString suggestedStepModelPath(const QString &modelPath, const QString &projectPath) {
     const QFileInfo source(modelPath);

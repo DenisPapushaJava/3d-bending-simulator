@@ -832,6 +832,7 @@ class MainWindow::Impl {
         request.manualExtraction = withTools;
         request.toolVariants = std::move(variants);
         const bool checkedTooling = !request.toolVariants.empty();
+        request.continueAfterProgress = checkedTooling && !request.toolVariants.front().bendIndex;
         request.allowPartialEndSupport = withTools;
         if (withTools)
             request.maximumEndSupportLossMm = toolSelection->maximumEndSupportLossMm();
@@ -1644,9 +1645,11 @@ class MainWindow::Impl {
         partName->setText(document ? partDisplayName(document->metadata())
                                    : QStringLiteral("Перетащите STEP/STP или .bend в окно"));
         partReadiness->setText(checkBlocker);
-        partReadiness->setVisible(
-            document && !checkBlocker.isEmpty() &&
-            (!singleBendSupported || !matchingBendThickness || !entry || !included(entry->review)));
+        partReadiness->setVisible(document && !document->metadata().confirmedTubeProfile &&
+                                  !isPlanarCutCandidate(document->metadata().bendAnalysis) &&
+                                  !checkBlocker.isEmpty() &&
+                                  (!bendGeometryCheckable || !matchingBendThickness || !entry ||
+                                   !included(entry->review)));
         projectState->setVisible(document &&
                                  (session.modified() || !session.projectPath().empty()));
         const bool hasBendDetails =
@@ -1681,8 +1684,8 @@ class MainWindow::Impl {
             const auto assigned =
                 std::count_if(bendRows.begin(), bendRows.end(), [&](const auto &stroke) {
                     return std::all_of(stroke.begin(), stroke.end(), [&](auto index) {
-                        const auto *entry = session.bend(index);
-                        return entry && entry->tools.has_value();
+                        const auto *strokeBend = session.bend(index);
+                        return strokeBend && strokeBend->tools.has_value();
                     });
                 });
             processNavigation->setStageStatus(
@@ -1703,9 +1706,10 @@ class MainWindow::Impl {
                 ? QStringLiteral("Порядок: %1 шагов").arg(controller->bendRoute()->steps.size())
             : controller->isPreparingPreview() ? QStringLiteral("Проверяем…")
             : !document                        ? QStringLiteral("Нужна деталь")
-            : !singleBendSupported ? QStringLiteral("Пока не поддерживается")
-            : !matchingBendThickness || !entry || !included(entry->review)
-                ? QStringLiteral("Нужно уточнение")
+            : document->metadata().bendAnalysis.bends.empty() ? QStringLiteral("Нет гибов")
+            : !entry                 ? QStringLiteral("Выберите гиб")
+            : !bendGeometryCheckable ? QStringLiteral("Проверка недоступна")
+            : !matchingBendThickness || !included(entry->review) ? QStringLiteral("Нужно уточнение")
             : controller->bendPreviewError() || controller->bendRouteError() ||
                     !previewDisplayError.isEmpty()
                 ? QStringLiteral("Есть проблема")
@@ -1716,8 +1720,8 @@ class MainWindow::Impl {
         const auto activeBends =
             std::count_if(bendRows.begin(), bendRows.end(), [&](const auto &stroke) {
                 return std::all_of(stroke.begin(), stroke.end(), [&](auto index) {
-                    const auto *entry = session.bend(index);
-                    return entry && included(entry->review);
+                    const auto *strokeBend = session.bend(index);
+                    return strokeBend && included(strokeBend->review);
                 });
             });
         processNavigation->setStageStatus(
@@ -2401,12 +2405,14 @@ class MainWindow::Impl {
                 supportDetail = unsupported.join(QStringLiteral(" · "));
                 addSummary(QStringLiteral("Без оснастки по линии гиба: %1.").arg(supportDetail));
             }
-            if (preview->backgauge()) {
-                const auto status = preview->backgauge()->status;
-                if (status == application::BackgaugeStatus::NoReference)
+            if (const auto *gauge = preview->backgauge()) {
+                if (gauge->status == application::BackgaugeStatus::NoReference)
                     addSummary(QStringLiteral("База заднего упора не найдена."));
-                else if (status == application::BackgaugeStatus::Collision && !collision)
+                else if (gauge->status == application::BackgaugeStatus::Collision && !collision)
                     addSummary(QStringLiteral("Столкновение с задним упором."));
+                else if (gauge->appliedRetractionMm > gauge->setup.retractMm)
+                    addSummary(QStringLiteral("Отвод упора увеличен до %1 мм.")
+                                   .arg(nonzeroMeasurementText(gauge->appliedRetractionMm)));
             }
             if ((preview->machineModel() == core::MachineModel::DemoPressV2 ||
                  preview->machineModel() == core::MachineModel::DemoPressV3) &&
@@ -2892,21 +2898,35 @@ class MainWindow::Impl {
         const bool hasInteriorContours =
             document && !document->metadata().bendAnalysis.interiorContourDiagnostics.empty() &&
             document->metadata().closedCutouts.status != ClosedCutoutStatus::Filled;
-        bool supported =
-            document && !hasInteriorContours && row >= 0 &&
-            static_cast<std::size_t>(row) < document->metadata().bendAnalysis.bends.size() &&
-            !document->metadata().bendAnalysis.bends[static_cast<std::size_t>(row)].trimmedEnds;
-        bool matchingThickness = true;
-        if (supported && session.manualThicknessMm()) {
-            matchingThickness =
-                std::abs(*session.manualThicknessMm() -
-                         document->metadata()
-                             .bendAnalysis.bends[static_cast<std::size_t>(row)]
-                             .thicknessMm) <= document->metadata().bendAnalysis.lengthToleranceMm;
-        }
-        preparePreview->setEnabled(
-            previewBuilder && supported && matchingThickness && entry && included(entry->review) &&
-            session.bendTarget(static_cast<std::size_t>(row)) && !controller->hasWork());
+        const auto *selectedBend =
+            document && row >= 0 &&
+                    static_cast<std::size_t>(row) < document->metadata().bendAnalysis.bends.size()
+                ? &document->metadata().bendAnalysis.bends[static_cast<std::size_t>(row)]
+                : nullptr;
+        const bool canPreviewSingleBend =
+            selectedBend && !hasInteriorContours && !selectedBend->trimmedEnds;
+        const bool canCheckBends =
+            selectedBend && !hasInteriorContours && (multiple || canPreviewSingleBend);
+        const bool matchingThickness =
+            !canCheckBends || !session.manualThicknessMm() ||
+            std::abs(*session.manualThicknessMm() - selectedBend->thicknessMm) <=
+                document->metadata().bendAnalysis.lengthToleranceMm;
+        const auto geometryBlocker =
+            !document ? QStringLiteral("Откройте STEP, чтобы проверить гибку.")
+            : hasInteriorContours
+                ? QStringLiteral("Вырез прерывает зону сгиба. Проверка гибки для неё пока "
+                                 "недоступна.")
+            : document->metadata().bendAnalysis.bends.empty()
+                ? QStringLiteral("На детали нет распознанных гибов.")
+            : !selectedBend ? QStringLiteral("Выберите гиб в списке.")
+            : !canCheckBends
+                ? QStringLiteral("Проверка движения этого гиба с подрезанными торцами пока "
+                                 "недоступна.")
+                : QString{};
+        preparePreview->setEnabled(previewBuilder && canPreviewSingleBend && matchingThickness &&
+                                   entry && included(entry->review) &&
+                                   session.bendTarget(static_cast<std::size_t>(row)) &&
+                                   !controller->hasWork());
         fixedSide->setEnabled(document && !controller->hasWork());
         toolMode->setEnabled(document && !controller->hasWork());
         const bool toolEditable = entry && included(entry->review) && !controller->hasWork();
@@ -3030,9 +3050,9 @@ class MainWindow::Impl {
         }
         toolSelection->setEnabled(!controller->hasWork() || checkedToolJob);
         toolWorkspace->setEnabled(!controller->hasWork() || checkedToolJob);
-        applyTools->setEnabled(toolEditable && previewBuilder && supported && matchingThickness &&
+        applyTools->setEnabled(toolEditable && previewBuilder && canCheckBends &&
+                               matchingThickness &&
                                session.bendTarget(static_cast<std::size_t>(row)).has_value());
-        checkBend->setEnabled(applyTools->isEnabled());
         assignBendTool->setText(QStringLiteral("Применить выбор"));
         clearTools->setEnabled(toolEditable && entry->tools.has_value());
         const auto context = toolContextIndex();
@@ -3080,8 +3100,12 @@ class MainWindow::Impl {
                     routeError && routeError->code == application::BendRouteErrorCode::SearchLimit;
                 if (!resumable)
                     checkedToolVariants.clear();
+                const bool sheetPreparationFailed =
+                    routeError && routeError->sheetPreparationFailed;
                 status =
-                    resumable
+                    sheetPreparationFailed
+                        ? QStringLiteral("Не удалось подготовить деталь для гибки.")
+                    : resumable
                         ? QStringLiteral("Проверка не завершена. Продолжите подбор или выберите "
                                          "инструмент вручную.")
                     : routeError && routeError->code == application::BendRouteErrorCode::Unsupported
@@ -3091,7 +3115,8 @@ class MainWindow::Impl {
                               "Проверенный вариант не найден. Доступен быстрый и ручной выбор.");
                 checkedToolDialog->finish(routeError ? routeError->code
                                                      : application::BendRouteErrorCode::Failed,
-                                          routeError ? routeFailureReason(*routeError) : QString{});
+                                          routeError ? routeFailureReason(*routeError) : QString{},
+                                          sheetPreparationFailed);
             }
             toolSelection->setCheckedSearchState(false, status, resumable);
         } else if (checkedToolJob) {
@@ -3320,35 +3345,20 @@ class MainWindow::Impl {
             previewStatus->setToolTip({});
         } else {
             previewStatus->setText(
-                !document ? QStringLiteral("Откройте учебную деталь bend-90-6mm.step.")
-                : hasInteriorContours
-                    ? QStringLiteral("В зоне сгиба обнаружен внутренний вырез. Выберите "
-                                     "диагностику D слева. Отверстия и карманы внутри самой "
-                                     "зоны пока не поддерживаются для движения.")
-                : !supported ? QStringLiteral(
-                                   "Выберите полный прямой сгиб. Остальная геометрия сохраняется "
-                                   "и участвует в проверке; подрезанные торцы пока не поддержаны.")
+                !geometryBlocker.isEmpty() ? geometryBlocker
                 : entry && !included(entry->review)
                     ? QStringLiteral("Зона исключена или ожидает решения из сохранённого проекта. "
                                      "Откройте параметры выбранного сгиба и выберите участие.")
                 : !matchingThickness
                     ? QStringLiteral("Ручная толщина отличается от геометрии. Для просмотра "
                                      "используйте толщину из STEP.")
-                    : QStringLiteral("Параметры сгиба взяты из CAD. Выберите инструмент и нажмите "
-                                     "«Проверить и показать гибку»."));
+                    : QStringLiteral("Выберите инструмент и запустите проверку гибки."));
             setFrameText(QStringLiteral("Исходная CAD-форма"));
         }
-        singleBendSupported = supported;
+        bendGeometryCheckable = canCheckBends;
         matchingBendThickness = matchingThickness;
         checkBlocker =
-            !document ? QStringLiteral("Откройте STEP, чтобы проверить гибку.")
-            : hasInteriorContours
-                ? QStringLiteral("Вырез прерывает зону сгиба. Для этой геометрии движение "
-                                 "пока не поддерживается. Выберите зону для подсветки.")
-            : !supported
-                ? QStringLiteral("Сейчас проверяется одна полная прямая зона с двумя "
-                                 "плоскими полками. Маршрут нескольких гибов и подрезанные "
-                                 "торцы пока не поддерживаются.")
+            !geometryBlocker.isEmpty() ? geometryBlocker
             : !entry ? QStringLiteral("Не удалось привязать сгиб. Откройте параметры детали.")
             : !included(entry->review)
                 ? QStringLiteral("Сгиб исключён или ожидает решения из проекта. "
@@ -3416,7 +3426,7 @@ class MainWindow::Impl {
                                 ? QStringLiteral("Выбор изменён. Нужна новая проверка.")
                                 : QString{});
         toolStatus->setVisible(!toolStatus->text().isEmpty());
-        checkAction = !supported                           ? CheckAction::Part
+        checkAction = !canCheckBends                       ? CheckAction::Part
                       : !matchingThickness                 ? CheckAction::Thickness
                       : !entry || !included(entry->review) ? CheckAction::Bend
                                                            : CheckAction::Tools;
@@ -4050,8 +4060,10 @@ class MainWindow::Impl {
                         QStringLiteral("Завершите текущую правку и повторите экспорт STEP."), 6000);
                     return;
                 }
-                if (const auto error = writeStepModel(path, *document); !error.isEmpty()) {
-                    QMessageBox::warning(window, QStringLiteral("Ошибка экспорта STEP"), error);
+                if (const auto exportError = writeStepModel(path, *document);
+                    !exportError.isEmpty()) {
+                    QMessageBox::warning(window, QStringLiteral("Ошибка экспорта STEP"),
+                                         exportError);
                     return;
                 }
                 rememberStepModelDirectory(path);
@@ -4183,7 +4195,7 @@ class MainWindow::Impl {
     bool toolDraftChanged = false;
     bool toolDraftSuggested = false;
     bool toolDraftPunchSelected = false, toolDraftDieSelected = false;
-    bool singleBendSupported = false;
+    bool bendGeometryCheckable = false;
     bool matchingBendThickness = true;
     enum class CheckAction { Part, Tools, Bend, Thickness };
     CheckAction checkAction = CheckAction::Part;
@@ -4993,9 +5005,9 @@ MainWindow::MainWindow(RuntimeInfo runtime,
     reportLayout->addWidget(impl_->previewStatus);
     reportLayout->addWidget(impl_->routePanel->reportWidget());
     report->hide();
-    connect(reportToggle, &QToolButton::toggled, report, [report, reportToggle](bool open) {
-        reportToggle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
-        report->setVisible(open);
+    connect(reportToggle, &QToolButton::toggled, report, [report, reportToggle](bool expanded) {
+        reportToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        report->setVisible(expanded);
     });
     impl_->firstBend = new QPushButton(QStringLiteral("Показать первый гиб"), operationPanel);
     impl_->firstBend->setObjectName(QStringLiteral("openFirstBend"));

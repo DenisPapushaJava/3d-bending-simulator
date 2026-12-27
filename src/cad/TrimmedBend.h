@@ -3,6 +3,7 @@
 #include <TopoDS_Shape.hxx>
 #include <functional>
 #include <gp_Pnt.hxx>
+#include <memory>
 #include <stdexcept>
 #include <stop_token>
 
@@ -10,6 +11,19 @@ namespace bending::cad {
 class TrimmedBendError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
+};
+// Preparation for repeated simulation frames on the same verified source sector.
+class TrimmedBendMotion {
+  public:
+    TrimmedBendMotion(const TopoDS_Shape &, double tolerance, std::stop_token);
+    [[nodiscard]] TopoDS_Shape map(const std::function<gp_Pnt(gp_Pnt)> &, double scale,
+                                   TopoDS_Face *inner = nullptr, std::stop_token stop = {},
+                                   bool *nonRadialEnd = nullptr) const;
+    [[nodiscard]] TopoDS_Shape rebuildForUnfoldCheck(std::stop_token, bool &nonRadialEnd) const;
+
+  private:
+    struct Data;
+    std::shared_ptr<const Data> data_;
 };
 // Rebuild ruled/planar compound ends from their actual cylindrical boundaries.
 // The caller verifies the original reconstruction before publishing any motion.

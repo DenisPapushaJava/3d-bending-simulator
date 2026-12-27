@@ -1,6 +1,7 @@
 #include "FlatDxfExport.h"
 #include "FlatDxfGeometry.h"
 
+#include <QCryptographicHash>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <algorithm>
@@ -151,7 +152,7 @@ class Dxf {
         section("ENTITIES");
     }
 
-    bool writeTo(QIODevice &file) {
+    bool writeTo(QIODevice &file, std::string *sha256) {
         tag(0, "ENDSEC");
         section("OBJECTS");
         dictionary("DICTIONARY", root_, "0");
@@ -209,8 +210,16 @@ class Dxf {
         header.tag(9, "$HANDSEED");
         header.tag(5, nextHandle());
         header.tag(0, "ENDSEC");
-        return file.write(header.bytes_) == header.bytes_.size() &&
-               file.write(bytes_) == bytes_.size();
+        if (file.write(header.bytes_) != header.bytes_.size() ||
+            file.write(bytes_) != bytes_.size())
+            return false;
+        if (sha256) {
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(header.bytes_);
+            hash.addData(bytes_);
+            *sha256 = hash.result().toHex().toStdString();
+        }
+        return true;
     }
 
   private:
@@ -739,6 +748,49 @@ std::optional<double> nearestMarkStart(const std::vector<AxisInterval> &starts, 
     }
     return best;
 }
+struct CutBounds {
+    double left, bottom, right, top;
+};
+
+std::optional<CutBounds> cutBounds(const application::FlatCutLoop &outer,
+                                   const FlatDxfFrame &frame) {
+    double left = std::numeric_limits<double>::infinity(), bottom = left;
+    double right = -left, top = -left;
+    const auto include = [&](PointMm p) {
+        left = std::min(left, p.x);
+        bottom = std::min(bottom, p.y);
+        right = std::max(right, p.x);
+        top = std::max(top, p.y);
+    };
+    if (outer.radiusMm > 0) {
+        const auto centre = frame.map(outer.centre);
+        include({centre.x - outer.radiusMm, centre.y - outer.radiusMm, 0});
+        include({centre.x + outer.radiusMm, centre.y + outer.radiusMm, 0});
+    }
+    for (std::size_t i = 0; i < outer.vertices.size(); ++i) {
+        const auto &v = outer.vertices[i];
+        const auto a = frame.map(v.point);
+        include(a);
+        if (v.bulge == 0)
+            continue;
+        const auto b = frame.map(outer.vertices[(i + 1) % outer.vertices.size()].point);
+        const auto arc = cutArc(a, b, v.bulge);
+        const double start = std::atan2(a.y - arc.centre.y, a.x - arc.centre.x);
+        for (int j = 0; j < 4; ++j) {
+            const double angle = j * std::numbers::pi / 2;
+            double delta = std::fmod((angle - start) * std::copysign(1., arc.sweep), fullTurn);
+            if (delta < 0)
+                delta += fullTurn;
+            if (delta <= std::abs(arc.sweep))
+                include({arc.centre.x + arc.radius * std::cos(angle),
+                         arc.centre.y + arc.radius * std::sin(angle), 0});
+        }
+    }
+    if (!std::isfinite(left) || !std::isfinite(bottom) || !std::isfinite(right) ||
+        !std::isfinite(top))
+        return {};
+    return CutBounds{left, bottom, right, top};
+}
 } // namespace
 
 FlatDxfFrame flatDxfFrame(const application::FlatPatternInfo &flat) {
@@ -799,41 +851,51 @@ FlatDxfFrame flatDxfFrame(const application::FlatPatternInfo &flat) {
     const auto &outer = flat.cutProfile->loops.front();
     if (outer.vertices.empty())
         return {};
-    double left = std::numeric_limits<double>::infinity(), bottom = left;
-    double right = -left, top = -left;
-    const auto include = [&](PointMm p) {
-        left = std::min(left, p.x);
-        bottom = std::min(bottom, p.y);
-        right = std::max(right, p.x);
-        top = std::max(top, p.y);
-    };
-    for (std::size_t i = 0; i < outer.vertices.size(); ++i) {
-        const auto &v = outer.vertices[i];
-        const auto a = frame.map(v.point);
-        include(a);
-        if (v.bulge == 0)
-            continue;
-        const auto b = frame.map(outer.vertices[(i + 1) % outer.vertices.size()].point);
-        const auto arc = cutArc(a, b, v.bulge);
-        const double start = std::atan2(a.y - arc.centre.y, a.x - arc.centre.x);
-        for (int j = 0; j < 4; ++j) {
-            const double angle = j * std::numbers::pi / 2;
-            double delta = std::fmod((angle - start) * std::copysign(1., arc.sweep), fullTurn);
-            if (delta < 0)
-                delta += fullTurn;
-            if (delta <= std::abs(arc.sweep))
-                include({arc.centre.x + arc.radius * std::cos(angle),
-                         arc.centre.y + arc.radius * std::sin(angle), 0});
-        }
-    }
-    if (!std::isfinite(left) || !std::isfinite(bottom) || !std::isfinite(right) ||
-        !std::isfinite(top))
+    const auto bounds = cutBounds(outer, frame);
+    if (!bounds)
         return {};
     const double datum = frame.map({bestOrigin.x(), bestOrigin.y(), 0}).y;
     // Put the larger extent of the stock above the datum, without mirroring.
-    if (datum - bottom > top - datum + join)
-        return {-frame.cosine, -frame.sine, right, top};
-    return {frame.cosine, frame.sine, -left, -bottom};
+    if (datum - bounds->bottom > bounds->top - datum + join)
+        return {-frame.cosine, -frame.sine, bounds->right, bounds->top};
+    return {frame.cosine, frame.sine, -bounds->left, -bounds->bottom};
+}
+
+std::optional<FlatDxfFrame> orientedDxfFrame(FlatDxfFrame frame,
+                                             const application::FlatCutLoop &outer,
+                                             int clockwiseQuarterTurns, bool mirrorX,
+                                             bool mirrorY) {
+    if (clockwiseQuarterTurns == 0 && !mirrorX && !mirrorY)
+        return frame;
+    if (clockwiseQuarterTurns < 0 || clockwiseQuarterTurns > 3)
+        return {};
+    const auto bounds = cutBounds(outer, frame);
+    if (!bounds)
+        return {};
+    const auto [left, bottom, right, top] = *bounds;
+    // Keep the stock's lower-left anchor after each exact axis swap.
+    switch (clockwiseQuarterTurns) {
+    case 1:
+        frame = {-frame.sine, frame.cosine, left + (frame.y - bottom), bottom + (right - frame.x)};
+        break;
+    case 2:
+        frame = {-frame.cosine, -frame.sine, left + (right - frame.x), bottom + (top - frame.y)};
+        break;
+    case 3:
+        frame = {frame.sine, -frame.cosine, left + (top - frame.y), bottom + (frame.x - left)};
+        break;
+    default:
+        break;
+    }
+    if (mirrorX || mirrorY) {
+        const bool axesSwapped = clockwiseQuarterTurns % 2 != 0;
+        frame.mirrorCentre = {std::midpoint(left, axesSwapped ? left + (top - bottom) : right),
+                              std::midpoint(bottom, axesSwapped ? bottom + (right - left) : top),
+                              0};
+        frame.mirrorX = mirrorX;
+        frame.mirrorY = mirrorY;
+    }
+    return frame;
 }
 
 std::vector<QLineF> dxfBendLines(const application::FlatPatternInfo &flat) {
@@ -969,7 +1031,7 @@ flatDxfNominalHolePattern(const application::FlatPatternInfo &flat) {
 }
 
 QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &source,
-                     const FlatDxfOptions &options) {
+                     const FlatDxfOptions &options, std::string *sha256) {
     const auto selected =
         options.nominalCircleHoles ? flatDxfNominalHolePattern(source) : std::nullopt;
     if (options.nominalCircleHoles && !selected)
@@ -991,13 +1053,17 @@ QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &so
     if (includeBends &&
         (!validBendLayer(options.bendLayer) || options.bendColor < 1 || options.bendColor > 255))
         return QStringLiteral("Проверьте имя и цвет слоя линий гиба.");
+    const auto &outer = notches.exterior ? *notches.exterior : flat.cutProfile->loops.front();
+    const auto orientation = orientedDxfFrame(
+        flatDxfFrame(flat), outer, options.clockwiseQuarterTurns, options.mirrorX, options.mirrorY);
+    if (!orientation)
+        return QStringLiteral("Не удалось определить ориентацию DXF.");
+    const auto &frame = *orientation;
     const auto bendLayer = options.bendLayer.toLatin1();
     Dxf dxf;
     dxf.begin(includeBends ? bendLayer : QByteArray{}, options.bendColor);
-    const auto frame = flatDxfFrame(flat);
     for (std::size_t loopIndex = 0; loopIndex < flat.cutProfile->loops.size(); ++loopIndex) {
-        const auto &loop = loopIndex == 0 && notches.exterior ? *notches.exterior
-                                                              : flat.cutProfile->loops[loopIndex];
+        const auto &loop = loopIndex == 0 ? outer : flat.cutProfile->loops[loopIndex];
         if (loop.radiusMm > 0 && std::isfinite(loop.radiusMm) && finite(loop.centre)) {
             const auto centre = frame.map(loop.centre);
             const auto radius = loop.radiusMm;
@@ -1016,7 +1082,7 @@ QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &so
         for (std::size_t i = 0; i < loop.vertices.size(); ++i) {
             const auto &next = loop.vertices[(i + 1) % loop.vertices.size()].point;
             const auto &v = loop.vertices[i];
-            if (!writeCutEdge(dxf, {frame.map(v.point), v.bulge}, frame.map(next)))
+            if (!writeCutEdge(dxf, frame.mapVertex(v), frame.map(next)))
                 return QStringLiteral("Некорректный участок контура резки.");
         }
     }
@@ -1037,8 +1103,12 @@ QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &so
                      frame.map({line.x2(), line.y2(), 0}));
     }
     QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly) || !dxf.writeTo(file) || !file.commit())
+    std::string digest;
+    if (!file.open(QIODevice::WriteOnly) || !dxf.writeTo(file, sha256 ? &digest : nullptr) ||
+        !file.commit())
         return QStringLiteral("Не удалось сохранить DXF. %1").arg(file.errorString());
+    if (sha256)
+        *sha256 = std::move(digest);
     return {};
 }
 } // namespace bending::ui

@@ -19,6 +19,7 @@ include(GNUInstallDirs)
 option(BENDING_BUILD_APP "Build the Qt Widgets application" ON)
 option(BENDING_BUILD_CAD "Build the OCCT adapter and its integration test" ON)
 option(BENDING_WARNINGS_AS_ERRORS "Treat project compiler warnings as errors" OFF)
+option(BENDING_ENABLE_SANITIZERS "Instrument project code with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 if(BENDING_BUILD_APP AND NOT BENDING_BUILD_CAD)
     message(FATAL_ERROR "BENDING_BUILD_APP requires BENDING_BUILD_CAD=ON")

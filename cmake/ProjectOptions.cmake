@@ -10,3 +10,12 @@ else()
         target_compile_options(bending_options INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-Werror>")
     endif()
 endif()
+
+if(BENDING_ENABLE_SANITIZERS)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+        message(FATAL_ERROR "BENDING_ENABLE_SANITIZERS requires GNU or Clang on Linux")
+    endif()
+    target_compile_options(bending_options INTERFACE
+        -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+    target_link_options(bending_options INTERFACE -fsanitize=address,undefined)
+endif()

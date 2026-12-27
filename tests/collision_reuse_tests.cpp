@@ -31,6 +31,15 @@ int main() {
         check(!boundedDisjoint(a, touch, .001) && !boundedDisjoint(a, thinHit, .001),
               "Contact/penetration was certified from bounds");
         check(!boundedDisjoint({}, b, .001), "Missing bounds certified clearance");
+        const auto thinBound = boundedOverlapVolume(a, thinHit, .0005);
+        const double thinVolume = volume(BRepAlgoAPI_Common(a, thinHit).Shape());
+        check(thinBound && thinVolume > 0 && thinVolume <= *thinBound && *thinBound < .2,
+              "Tight overlap bound did not enclose a real thin intersection");
+        const auto deepHit = BRepPrimAPI_MakeBox(gp_Pnt(9, 0, 0), 10, 10, 10).Shape();
+        const auto deepBound = boundedOverlapVolume(a, deepHit, .0005);
+        check(deepBound && *deepBound >= volume(BRepAlgoAPI_Common(a, deepHit).Shape()) &&
+                  *deepBound > .2 && !boundedOverlapVolume({}, b, .0005),
+              "Deep or unknown overlap lost the exact collision fallback");
         const auto loose = BRepPrimAPI_MakeBox(gp_Pnt(10.5, 0, 0), 10, 10, 10).Shape();
         BRep_Builder builder;
         for (TopExp_Explorer v(loose, TopAbs_VERTEX); v.More(); v.Next())

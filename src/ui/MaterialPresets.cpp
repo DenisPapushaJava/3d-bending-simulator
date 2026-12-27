@@ -159,6 +159,15 @@ QString materialName(const core::UnfoldSettings &settings) {
     return {};
 }
 
+QStringList materialGrades(const core::UnfoldSettings &settings) {
+    for (const auto &preset : materialPresets())
+        if (preset.material == settings.material &&
+            (preset.material != SheetMaterial::Unknown ||
+             preset.name.toStdString() == settings.customMaterialName))
+            return preset.grades;
+    return {};
+}
+
 void editMaterialPresets(QWidget *parent) {
     QDialog dialog(parent);
     dialog.setWindowTitle(QStringLiteral("Материалы"));

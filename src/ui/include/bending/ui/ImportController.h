@@ -64,6 +64,8 @@ class ImportController final : public QObject {
     bool setBendTarget(std::size_t recognizedIndex, std::optional<core::BendTarget> target);
     bool setBendTarget(std::span<const std::size_t> zones, std::optional<core::BendTarget> target);
     bool setDrawingSettings(std::uint64_t revision, application::ProjectDrawingSettings);
+    bool setPartQuantity(std::uint64_t revision, int quantity);
+    bool setPartMaterialGrade(std::uint64_t revision, std::string grade);
     void saveProject(std::filesystem::path path,
                      std::shared_ptr<const application::ProjectWriter> writer);
     [[nodiscard]] bool isSaving() const;
@@ -120,7 +122,9 @@ class ImportController final : public QObject {
     bool setUnfoldSettings(core::UnfoldSettings);
     bool setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
                        std::optional<double> manualThicknessMm, core::UnfoldSettings,
-                       std::function<void(QString)> completion = {});
+                       std::function<void(QString)> completion = {},
+                       std::optional<int> partQuantity = {},
+                       std::optional<std::string> partMaterialGrade = {});
     [[nodiscard]] std::size_t crossBendCutouts() const;
     [[nodiscard]] bool allowCrossBendCutouts() const;
     bool setAllowCrossBendCutouts(bool allow);

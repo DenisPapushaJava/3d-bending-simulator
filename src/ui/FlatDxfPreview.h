@@ -17,6 +17,7 @@ class FlatDxfPreview final : public QGraphicsView {
   public:
     explicit FlatDxfPreview(QWidget *parent = nullptr);
     void setPattern(application::FlatPatternPtr pattern, bool nominalCircleHoles = false);
+    void setOrientation(int clockwiseQuarterTurns, bool mirrorX, bool mirrorY);
     bool usesNominalCircleHoles() const noexcept {
         return nominalPattern_.has_value();
     }
@@ -75,7 +76,7 @@ class FlatDxfPreview final : public QGraphicsView {
     void updateHover(const QPoint &position, Qt::KeyboardModifiers modifiers);
     Dimension between(const Pick &first, const Pick &second) const;
     void clearMeasurement();
-    void updateBendLines(const std::vector<QLineF> &);
+    void updateBendLines();
     void updateCutGeometry(const application::FlatCutLoop *exterior);
     void selectAt(const QPoint &position, Qt::KeyboardModifiers modifiers);
     [[nodiscard]] std::array<QString, 3> dimensionText(const Dimension &) const;
@@ -92,8 +93,8 @@ class FlatDxfPreview final : public QGraphicsView {
     QWidget *axesIndicator_ = nullptr;
     std::vector<Curve> outline_;
     std::vector<QRectF> circles_;
-    std::vector<QLineF> fullBendLines_, bendLines_;
-    FlatDxfFrame frame_;
+    std::vector<QLineF> fullBendLines_, shortBendLines_, bendLines_;
+    FlatDxfFrame baseFrame_, frame_;
     std::optional<DxfBendMarkLayout> markLayout_;
     std::optional<double> notchDiameterMm_;
     DxfBendNotchLayout notchLayout_;
@@ -109,5 +110,7 @@ class FlatDxfPreview final : public QGraphicsView {
     int dimensionDecimals_ = application::defaultDimensionDecimalPlaces;
     bool fitted_ = true;
     bool measuring_ = false;
+    int clockwiseQuarterTurns_ = 0;
+    bool mirrorX_ = false, mirrorY_ = false;
 };
 } // namespace bending::ui

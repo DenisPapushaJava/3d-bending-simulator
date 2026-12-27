@@ -13,9 +13,9 @@ bool validGroup(const std::vector<std::size_t> &ids) {
 } // namespace
 
 bool validProjectDrawingSettings(const ProjectDrawingSettings &s) {
-    if ((s.name && s.name->size() > 240) || s.designation.size() > 192 || s.material.size() > 240 ||
-        s.execution.size() > 240 || s.quantity < 0 || s.quantity > 1000000 || s.quarterTurns < -1 ||
-        s.quarterTurns > 3 ||
+    if ((s.name && s.name->size() > 240) || s.designation.size() > 192 ||
+        s.material.size() > maximumPartMaterialBytes || s.execution.size() > 240 ||
+        !validPartQuantity(s.quantity) || s.quarterTurns < -1 || s.quarterTurns > 3 ||
         (s.baseFace && (*s.baseFace == 0 || *s.baseFace > std::numeric_limits<int>::max())) ||
         s.flatSide < DrawingFlatSide::Automatic || s.flatSide > DrawingFlatSide::Opposite ||
         (s.paperFormat != DrawingPaperFormat::A4 && s.paperFormat != DrawingPaperFormat::A3) ||

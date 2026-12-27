@@ -2,7 +2,7 @@ add_library(bending_cad STATIC Kernel.cpp CadDocument.cpp StepImporter.cpp Thick
 add_library(Bending::Cad ALIAS bending_cad)
 target_sources(bending_cad PRIVATE Backgauge.cpp ModelMeasurements.cpp FlatCutProfileBuilder.cpp
                                   DrawingIsometricFill.cpp DrawingTubeEndReliefs.cpp)
-target_sources(bending_cad PRIVATE RouteDraftCache.cpp RouteSheetFeatures.cpp)
+target_sources(bending_cad PRIVATE RouteDraftCache.cpp RouteSheetFeatures.cpp RouteState.cpp)
 target_sources(bending_cad PRIVATE ObliqueBendEnd.cpp)
 target_sources(bending_cad PRIVATE FlatWallRegions.cpp)
 target_sources(bending_cad PRIVATE CrossBendCutouts.cpp CrossBendOpeningProfile.cpp)

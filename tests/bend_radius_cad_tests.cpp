@@ -616,7 +616,7 @@ void real4405(const std::filesystem::path &path) {
     }
     require(confirmedLongBends == 2, "The local radius fixture did not verify both mirrored bends");
     const auto checkGroup = [&](const std::vector<std::optional<double>> &requested,
-                                const std::array<double, 2> &sides,
+                                const std::array<double, 2> &expectedSides,
                                 const std::filesystem::path &stepName) {
         const auto revised = change(document, requested, catalogue, prepared);
         equalBounds(*document, *revised.document);
@@ -630,7 +630,7 @@ void real4405(const std::filesystem::path &path) {
                     "The joint edit did not preserve the requested radii");
         }
         const auto actual = flatSides(*revised.flat);
-        require(equal(actual[0], sides[0]) && equal(actual[1], sides[1]) &&
+        require(equal(actual[0], expectedSides[0]) && equal(actual[1], expectedSides[1]) &&
                     revised.flat->info().cutProfile &&
                     revised.flat->info().cutProfile->loops.size() == 10,
                 "The joint edit did not preserve the checked flat and its cuts");
@@ -881,7 +881,7 @@ void checkHanRadius(const application::DocumentPtr &source, const std::filesyste
     require(!layout.hasPresentationOnlyBends && layout.bends.size() == bends.size(),
             "The grouped trimmed bend edit must retain all physical sectors");
     for (const auto &region : layout.bends) {
-        const auto middle = region.solidAtProgress(.5);
+        const auto middle = region.solidAtProgress(.5, {});
         require(!middle.IsNull() && BRepCheck_Analyzer(middle).IsValid(),
                 "The grouped trimmed bend must have valid intermediate geometry");
     }

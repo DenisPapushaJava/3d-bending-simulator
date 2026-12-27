@@ -180,6 +180,38 @@ RouteDraftRequest request(const ui::ImportController &controller, std::size_t st
     }
     return result;
 }
+void reuseForegroundDraft() {
+    auto builder = std::make_shared<Builder>();
+    ui::ImportController controller(std::make_shared<Importer>(),
+                                    [](DocumentPtr, std::uint64_t) { return QString{}; });
+    Release release{builder};
+    controller.open("source.step");
+    wait([&] { return !controller.hasWork(); });
+    builder->gate();
+    require(controller.prepareRouteDraft(request(controller, 1), builder), "Draft refused");
+    wait([&] { return builder->entered.load(); });
+    const auto heavy = builder->heavy.load();
+    require(controller.prepareRouteDraft(request(controller, 1), builder), "Same draft refused");
+    builder->release();
+    wait([&] { return !controller.hasWork(); });
+    require(controller.routeDraft() && controller.routeDraft()->request.step == 1,
+            "Same draft was lost");
+    require(!builder->cancelled && builder->heavy == heavy,
+            "Repeated current click cancelled and rebuilt the same draft");
+
+    builder->gate();
+    require(controller.prepareRouteDraft(request(controller, 2), builder), "Second draft refused");
+    wait([&] { return builder->entered.load(); });
+    controller.cancel();
+    wait([&] { return !controller.hasWork(); });
+    require(builder->cancelled && !controller.routeDraft(), "Cancelled draft was published");
+    const auto afterCancellation = builder->heavy.load();
+    require(controller.prepareRouteDraft(request(controller, 1), builder), "Cached draft refused");
+    wait([&] { return !controller.hasWork(); });
+    require(controller.routeDraft() && controller.routeDraft()->request.step == 1 &&
+                builder->heavy == afterCancellation,
+            "Cancelling a draft evicted another completed draft");
+}
 void run() {
     auto builder = std::make_shared<Builder>();
     ui::ImportController controller(std::make_shared<Importer>(),
@@ -322,6 +354,7 @@ void run() {
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     try {
+        reuseForegroundDraft();
         run();
         std::cout << "Prefetch cache warming, priority, stale edits/imports, validation and "
                      "shutdown: OK\n";

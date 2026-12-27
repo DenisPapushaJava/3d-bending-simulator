@@ -28,6 +28,7 @@ class FlatDxfDialog final : public QDialog {
     FlatDxfPreview *preview_ = nullptr;
     QLabel *size_ = nullptr;
     int dimensionDecimals_;
+    int clockwiseQuarterTurns_ = 0;
     bool rebuildPending_ = false;
 };
 } // namespace bending::ui

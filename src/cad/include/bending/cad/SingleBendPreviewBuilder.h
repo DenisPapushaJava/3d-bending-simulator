@@ -45,10 +45,11 @@ class SingleBendPreviewBuilder final : public application::SingleBendPreviewBuil
                                                        std::stop_token stop) const override;
 
   private:
-    application::BendRouteResult buildRouteImpl(application::DocumentPtr,
-                                                application::BendRouteRequest, std::stop_token,
-                                                unsigned pairedContinuationTimeMs,
-                                                bool earlyAssemblyOnly = false) const;
+    struct RouteContinuation;
+    application::BendRouteResult
+    buildRouteImpl(application::DocumentPtr, application::BendRouteRequest, std::stop_token,
+                   unsigned pairedContinuationTimeMs, bool earlyAssemblyOnly = false,
+                   bool rewardProgress = false, RouteContinuation *checkpoint = nullptr) const;
     application::BendPreviewResult cachedOperation(application::DocumentPtr, std::size_t,
                                                    core::BendTarget, bool reversed, std::stop_token,
                                                    core::PressTools, bool motion,

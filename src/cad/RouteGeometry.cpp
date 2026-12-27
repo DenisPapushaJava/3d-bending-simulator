@@ -57,6 +57,17 @@ SkinBoundaryLookup::SkinBoundaryLookup(const std::array<TopoDS_Shape, 3> &bodies
             box.Enlarge(tolerance + Precision::Confusion() + native);
     }
 }
+std::optional<bool> SkinBoundaryLookup::withinTolerance(std::size_t region, const gp_Pnt &point,
+                                                        const TopoDS_Shape &vertex) {
+    const auto &box = boxes_[region];
+    if (!box.IsVoid() && !box.IsOpen() && box.IsOut(point))
+        return false;
+    auto &distance = distances_[region];
+    distance.LoadS1(vertex);
+    if (!distance.Perform() || !distance.IsDone() || !std::isfinite(distance.Value()))
+        return {};
+    return distance.Value() <= tolerance_;
+}
 unsigned SkinBoundaryLookup::membership(const gp_Pnt &point, std::stop_token stop) {
     if (stop.stop_requested())
         return 0;
@@ -65,16 +76,35 @@ unsigned SkinBoundaryLookup::membership(const gp_Pnt &point, std::stop_token sto
     for (std::size_t r = 0; r < distances_.size(); ++r) {
         if (stop.stop_requested())
             return 0;
-        const auto &box = boxes_[r];
-        if (!box.IsVoid() && !box.IsOpen() && box.IsOut(point))
-            continue;
-        auto &distance = distances_[r];
-        distance.LoadS1(vertex);
-        if (distance.Perform() && distance.IsDone() && std::isfinite(distance.Value()) &&
-            distance.Value() <= tolerance_)
+        if (withinTolerance(r, point, vertex).value_or(false))
             regions |= 1u << r;
     }
     return regions;
+}
+unsigned SkinBoundaryLookup::excludeDistant(const gp_Pnt &point, unsigned candidates,
+                                            std::stop_token stop) {
+    if (stop.stop_requested())
+        return 0;
+    try {
+        const auto vertex = BRepBuilderAPI_MakeVertex(point).Vertex();
+        auto retained = candidates;
+        for (std::size_t r = 0; r < distances_.size(); ++r) {
+            if (stop.stop_requested())
+                return 0;
+            const unsigned bit = 1u << r;
+            if (!(candidates & bit))
+                continue;
+            const auto nearby = withinTolerance(r, point, vertex);
+            // An uncomputed distance cannot disprove membership.
+            if (!nearby)
+                return candidates;
+            if (!*nearby)
+                retained &= ~bit;
+        }
+        return retained;
+    } catch (const Standard_Failure &) {
+        return candidates;
+    }
 }
 RoutePlacement routePlacement(const SheetLayout &layout, const std::vector<double> &progress) {
     RoutePlacement result;

@@ -1,4 +1,5 @@
 #include "BendFixtures.h"
+#include "BendRailFixture.h"
 #include "BendRecognizer.h"
 #include "bending/cad/StepImporter.h"
 
@@ -16,6 +17,7 @@
 #include <STEPControl_Controller.hxx>
 #include <STEPControl_Writer.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
 
 #include <chrono>
 #include <cstdlib>
@@ -215,6 +217,54 @@ void testInteriorContours(const std::filesystem::path &directory) {
                 mixed->metadata().bendAnalysis.interiorContourDiagnostics.size() == 1,
             "An interrupted zone hid the separate complete bend");
 }
+void testSplineRails() {
+    const auto source = fixtures::bentStrip();
+    const auto straight = fixtures::splineRails(source);
+    require(BRepCheck_Analyzer(straight).IsValid(), "Straight spline-rail fixture is invalid");
+    const auto result = cad::recognizeBends(straight, 1.e-7, {});
+    require(result.status == application::BendRecognitionStatus::Completed &&
+                result.bends.size() == 1,
+            "Straight spline rails hid the analytic bend");
+    requireNear(result.bends.front().lengthMm, 80., 1.e-5, "Wrong spline-rail bend length");
+    // Keep the original pcurves and endpoints, but deliberately bow the 3D edges
+    // on a separate copy. A matching pair of endpoints does not prove
+    // straightness.
+    const auto bowed = fixtures::splineRails(source, .05);
+    require(cad::recognizeBends(bowed, 1.e-7, {}).bends.empty(),
+            "Bowed spline rails were accepted from their aligned endpoints");
+    // The displaced cubic pole gives a peak of 4/9 of its offset, below the local
+    // tolerance.
+    const auto marginal = fixtures::splineRails(source, .0015, .001);
+    require(BRepCheck_Analyzer(marginal).IsValid(), "Marginal spline-rail fixture is invalid");
+    const auto refined = cad::recognizeBends(marginal, .0001, {});
+    require(refined.status == application::BendRecognitionStatus::Completed &&
+                refined.bends.size() == 1,
+            "The original control hull hid a straight rail within its local "
+            "tolerance");
+    requireNear(refined.bends.front().lengthMm, 80., 1.e-5, "Refinement changed the bend length");
+    require(cad::recognizeBends(marginal, 1.e-7, {}).bends.empty(),
+            "Spline refinement ignored the comparison tolerance");
+    const auto tooFar = fixtures::splineRails(source, .0025, .001);
+    require(cad::recognizeBends(tooFar, .001, {}).bends.empty(),
+            "Spline refinement accepted a real deviation beyond its local tolerance");
+}
+
+void testSteppedEnd() {
+    // Trim half of the cylindrical sector to leave an axial edge between
+    // the two transverse caps. The radial cut face crosses the bend axis.
+    const gp_Ax2 cutterAxes(gp_Pnt(0, 0, -1), gp_Dir(0, 0, 1), gp_Dir(1, 1, 0));
+    const auto cutter = BRepPrimAPI_MakeBox(cutterAxes, 45, 45, 7).Shape();
+    const auto shape = BRepAlgoAPI_Cut(fixtures::bentStrip(), cutter).Shape();
+    require(BRepCheck_Analyzer(shape).IsValid(), "Stepped-end fixture is invalid");
+    const auto analysis = cad::recognizeBends(shape, 1.e-7, {});
+    require(analysis.bends.size() == 1, "The axial step hid the complete bend");
+    const auto &bend = analysis.bends.front();
+    require(bend.trimmedEnds, "The stepped end was categorized as a normal end");
+    requireNear(bend.angleRadians, std::numbers::pi / 2, 1.e-5, "Wrong stepped bend angle");
+    requireNear(bend.lengthMm, 80., 1.e-5, "Wrong stepped bend length");
+    requireNear(bend.minimumStraightLengthMm, 74., 1.e-5, "Wrong stepped bend core length");
+}
+
 void testToleranceBounds() {
     // A tolerant BRep must not widen the analytic matching or the downstream
     // collision budget beyond the already supported 0.01 mm comparisons.
@@ -270,6 +320,8 @@ int main() {
         Temporary temporary;
         test(temporary.path);
         testInteriorContours(temporary.path);
+        testSplineRails();
+        testSteppedEnd();
         testToleranceBounds();
         if (const auto *path = std::getenv("BENDING_RECOGNITION_STEP")) {
             const auto document = read(path);

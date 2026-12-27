@@ -4,6 +4,7 @@
 #include <QLineF>
 #include <QString>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,9 @@ struct FlatDxfOptions {
     int bendMarkCount = 0; // Requested maximum per bend. 0 keeps full bend lines.
     std::optional<double> bendNotchDiameterMm = std::nullopt;
     bool nominalCircleHoles = false;
+    bool mirrorX = false; // Reflect across the horizontal axis.
+    bool mirrorY = false;
+    int clockwiseQuarterTurns = 0;
     bool operator==(const FlatDxfOptions &) const = default;
 };
 
@@ -46,7 +50,7 @@ struct DxfBendNotchLayout {
 };
 [[nodiscard]] DxfBendNotchLayout prepareDxfBendNotches(const application::FlatPatternInfo &flat,
                                                        double diameterMm);
-// Empty message indicates successful atomic publication.
+// Empty message indicates successful atomic publication. The optional digest describes that file.
 QString writeFlatDxf(const QString &path, const application::FlatPatternInfo &flat,
-                     const FlatDxfOptions &options);
+                     const FlatDxfOptions &options, std::string *sha256 = nullptr);
 } // namespace bending::ui

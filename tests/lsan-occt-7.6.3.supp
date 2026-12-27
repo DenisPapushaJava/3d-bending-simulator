@@ -1,0 +1,3 @@
+# OCCT 7.6.3 STEP allocations reproduced in an SDK-only test (docs/development.md).
+leak:STEPControl_Controller::Init()
+leak:STEPConstruct_ContextTool::GetDefaultAxis()

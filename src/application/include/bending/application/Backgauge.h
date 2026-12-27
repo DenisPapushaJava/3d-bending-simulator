@@ -33,5 +33,6 @@ struct BackgaugeReport {
     std::size_t checkedPositions = 0;
     std::size_t addedRetractionPositions = 0;
     std::string detail = {};
+    double appliedRetractionMm = 0;
 };
 } // namespace bending::application

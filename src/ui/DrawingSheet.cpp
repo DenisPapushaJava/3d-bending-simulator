@@ -964,10 +964,10 @@ void view(QPainter &p, const BendingDrawing &drawing, const DrawingView &v, QPoi
                                     static_cast<std::size_t>(std::max(0, active) + (chains > 0)));
                 }
             }
-            const auto laneCapacity = [](double gap, double first) -> std::size_t {
-                return gap + 1e-7 < first
-                           ? 0
-                           : 1 + static_cast<std::size_t>(std::floor((gap - first + 1e-7) / 7));
+            const auto laneCapacity = [](double availableGap, double first) -> std::size_t {
+                return availableGap + 1e-7 < first ? 0
+                                                   : 1 + static_cast<std::size_t>(std::floor(
+                                                             (availableGap - first + 1e-7) / 7));
             };
             // Necessary row bound (interval overlap in compact mode): labels
             // above need 15 mm, extension lines below need 12 mm. This only skips
@@ -1231,12 +1231,13 @@ void view(QPainter &p, const BendingDrawing &drawing, const DrawingView &v, QPoi
                            second->entrance->includedAngleDegrees)));
         };
         const auto diameterNote = [&](std::size_t index, std::size_t count, bool opposed = false) {
-            const auto &[center, diameter] = v.holeDiameters.at(index);
+            const auto &[holeCenter, diameter] = v.holeDiameters.at(index);
             const auto *shape = boreShapes[index];
             const bool standard = opposed || (shape && (shape->throughWall || shape->blindDepthMm));
             // ГОСТ 2.318-81, types 1, 2, 4.
             const double rim = shape && shape->entrance ? shape->entrance->diameterMm : diameter;
-            const auto anchor = standard ? center : DrawingPoint{center.x, center.y + rim / 2};
+            const auto anchor =
+                standard ? holeCenter : DrawingPoint{holeCenter.x, holeCenter.y + rim / 2};
             leaderNote(p, map(anchor), bounds,
                        drawing::holeLeaderText(diameter, shape, count, standard, decimals),
                        annotationArea, occupied, true, openingLeaders, nullptr, standard);
@@ -3249,7 +3250,7 @@ QImage DrawingSheet::preview(const BendingDrawing &d, const DrawingTitle &t, int
 }
 QString DrawingSheet::writePdf(const QString &path, const BendingDrawing &d,
                                const DrawingTitle &t) {
-    if ((t.quantity && (*t.quantity < 1 || *t.quantity > 1000000)) || !drawingScale(d))
+    if ((t.quantity && (*t.quantity == 0 || !validPartQuantity(*t.quantity))) || !drawingScale(d))
         return QStringLiteral("Некорректное количество или размеры листа");
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly))

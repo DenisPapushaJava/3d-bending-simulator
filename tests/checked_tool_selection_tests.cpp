@@ -174,6 +174,8 @@ int main(int argc, char **argv) {
             throw std::runtime_error("Checked selection: " + e->detail);
         check(builder->last.assemblySearch && builder->last.assemblySearch->bendIndices.size() == 2,
               "Checked tool selection did not authorize coupled assembly search");
+        check(builder->last.continueAfterProgress,
+              "Whole-part tool selection did not allow continuing exact checks");
         const auto route = c.bendRoute();
         check(route && route->steps.size() == 2 && route->selectedToolVariant &&
                   *route->selectedToolVariant < builder->last.toolVariants.size() &&
@@ -209,8 +211,10 @@ int main(int argc, char **argv) {
         auto limited = builder->last;
         limited.maximumChecks = 1;
         const auto limit = builder->impl.buildRoute(document, limited, {});
-        check(std::get<BendRouteError>(limit).code == BendRouteErrorCode::SearchLimit,
-              "Incomplete tooling search became a rejected tool");
+        const auto *limitError = std::get_if<BendRouteError>(&limit);
+        check(limitError && limitError->code == BendRouteErrorCode::SearchLimit &&
+                  limitError->evaluatedOperations == 1,
+              "Continuation exceeded the check limit or rejected an incomplete route");
         auto narrow = builder->last;
         narrow.toolVariants = {{tool_fixture::pair(4), {}}};
         check(std::get<BendRouteError>(builder->impl.buildRoute(document, narrow, {})).code ==
@@ -252,7 +256,8 @@ int main(int argc, char **argv) {
         auto *title = progress->findChild<QLabel *>("checkedToolTitle");
         auto *detail = progress->findChild<QLabel *>("checkedToolDetail");
         auto *action = progress->findChild<QPushButton *>("checkedToolProgressAction");
-        check(title && detail && action, "No checked-result fields");
+        auto *ways = progress->findChild<QToolButton *>("checkedToolWays");
+        check(title && detail && action && ways, "No checked-result fields");
         builder->mode = Builder::Mode::Error;
         for (const auto code : {BendRouteErrorCode::Unsupported, BendRouteErrorCode::NoRoute,
                                 BendRouteErrorCode::SearchLimit}) {
@@ -274,6 +279,7 @@ int main(int argc, char **argv) {
                                              ? QStringLiteral("Продолжить")
                                              : QStringLiteral("Закрыть")),
                   "Unknown, limited and exhausted searches became the same result");
+            check(ways->isVisible(), "Selectable tooling alternatives were hidden");
             check((progress->frameGeometry().center() - window.frameGeometry().center())
                           .manhattanLength() <= 4,
                   "Result message resizing moved the dialog off centre");
@@ -281,9 +287,22 @@ int main(int argc, char **argv) {
                       progress->rect().contains(detail->geometry()),
                   "Localized result reason was clipped");
         }
+        builder->error = {.code = BendRouteErrorCode::Unsupported,
+                          .detail = "A compound bend end must be planar",
+                          .sheetPreparationFailed = true};
+        recommend->click();
+        wait([&] { return !c.hasWork(); });
+        check(progress->isVisible() &&
+                  title->text() == QStringLiteral("Не удалось подготовить деталь") &&
+                  detail->text().contains(QStringLiteral("Проверка установок не началась")) &&
+                  !detail->text().contains(QStringLiteral("compound bend")) &&
+                  action->text() == QStringLiteral("Закрыть") && !ways->isVisible() &&
+                  c.session().bend(0)->catalogTools == saved && !c.bendRoute(),
+              "Sheet preparation failure suggested changing the tool or starting another search");
         builder->mode = Builder::Mode::Wait;
         recommend->click();
         wait([&] { return builder->entered.load(); });
+        check(ways->isVisible(), "Tooling alternatives did not return on a new search");
         auto *indicator = window.findChild<QProgressBar *>("checkedToolBusy");
         check(progress && progress->isVisible() && progress->windowModality() == Qt::WindowModal &&
                   QApplication::activeModalWidget() == progress && indicator &&
