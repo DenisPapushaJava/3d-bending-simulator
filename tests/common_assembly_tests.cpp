@@ -1,8 +1,10 @@
+#include "BendFixtures.h"
 #include "ToolFixtures.h"
 #include "TrayFixtures.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/cad/StepImporter.h"
 #include "bending/cad/occt/PreviewAccess.h"
+#include "bending/core/ToolSelection.h"
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
@@ -85,6 +87,58 @@ void unchanged(const application::BendRoutePtr &p) {
     for (const auto &s : p->steps)
         check(!s.assemblyAssignment, "Common pass changed a captured assembly");
 }
+void verifyCatalogueLengthTolerance(const std::filesystem::path &folder) {
+    constexpr double stockLengthMm = 100;
+    const auto path = folder / "catalogue-length-tolerance.step";
+    STEPControl_Writer writer;
+    check(writer.Transfer(
+              fixtures::bentStrip(4, 2, std::numbers::pi / 2, stockLengthMm + .000004, true, 35),
+              STEPControl_AsIs) == IFSelect_RetDone &&
+              writer.Write(path.string().c_str()) == IFSelect_RetDone,
+          "Catalogue length tolerance fixture write failed");
+    const auto doc = application::resultDocument(cad::StepImporter{}.load(path, {}, {}));
+    check(doc && doc->metadata().bendAnalysis.bends.size() == 1, "Expected one STEP bend");
+    const auto &analysis = doc->metadata().bendAnalysis;
+    const auto &bend = analysis.bends.front();
+    check(bend.lengthMm > stockLengthMm &&
+              bend.lengthMm - stockLengthMm < analysis.lengthToleranceMm,
+          "Expected a positive deficit within the CAD comparison tolerance");
+
+    auto assignment = tool_fixture::explicitPair(
+        {16, std::numbers::pi / 3, std::numbers::pi / 6, .8, stockLengthMm, 10});
+    assignment.punch.segments = assignment.die.segments = {{stockLengthMm, 1}};
+    const core::ToolCatalog catalog{assignment.punch, assignment.die};
+    core::ToolSelectionRequest selection{bend.thicknessMm, bend.angleRadians, bend.innerRadiusMm,
+                                         bend.lengthMm};
+    selection.lengthToleranceMm = analysis.lengthToleranceMm;
+    const auto candidates = core::selectTools(catalog, selection).candidates;
+    check(candidates.size() == 1 && candidates.front().punchAssembly &&
+              candidates.front().dieAssembly,
+          "Catalogue lost a stocked pair within CAD tolerance");
+    const auto &candidate = candidates.front();
+    assignment.punch = catalog[candidate.punch];
+    assignment.die = catalog[candidate.die];
+    assignment.groove = candidate.groove;
+    assignment.punchAssembly = *candidate.punchAssembly;
+    assignment.dieAssembly = *candidate.dieAssembly;
+    const auto tools = core::toolParameters(assignment);
+    check(tools && core::punchLengthMm(*tools) == stockLengthMm && tools->lengthMm == stockLengthMm,
+          "Catalogue changed the physical stock length");
+
+    application::BendRouteRequest route;
+    route.automatic = route.withTools = true;
+    route.operations.push_back(
+        {"B1", 0, {bend.angleRadians, bend.innerRadiusMm}, tools, assignment});
+    const auto checked = success(cad::SingleBendPreviewBuilder{}.buildRoute(doc, route, {}));
+    check(checked->withTools && checked->source == doc && checked->steps.size() == 1 &&
+              checked->steps.front().preview && !checked->steps.front().preview->collision() &&
+              checked->steps.front().preview->punchRetraction(),
+          "The catalogue assembly did not complete the route with punch return");
+
+    selection.bendLengthMm += selection.lengthToleranceMm;
+    check(core::selectTools(catalog, selection).candidates.empty(),
+          "Catalogue accepted stock beyond the CAD comparison tolerance");
+}
 } // namespace
 int main(int argc, char **argv) {
     const bool rotated = argc == 2 && std::string(argv[1]) == "--rotated";
@@ -141,6 +195,7 @@ int main(int argc, char **argv) {
         unchanged(fixedRoute);
         check(fixedRoute->statistics.commonAssemblyPasses == 0, "Fixed request started planning");
         if (!rotated) {
+            verifyCatalogueLengthTolerance(folder);
             // Longer than both closed spans: a common pair cannot finish. The
             // ordinary family must still be allowed to use the shorter stock rows.
             const auto flexible = request(doc, 40);

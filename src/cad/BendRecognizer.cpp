@@ -1,5 +1,6 @@
 #include "BendRecognizer.h"
 #include "ShapeVolumeDifference.h"
+#include "StraightSplineRail.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -270,8 +271,13 @@ std::optional<Patch> inspectPatch(const TopoDS_Face &face, std::size_t index,
         const auto &other = adjacent.First().IsSame(face) ? adjacent.Last() : adjacent.First();
         BRepAdaptor_Surface otherSurface(TopoDS::Face(other), false);
         BRepAdaptor_Curve curve(edge);
-        if (curve.GetType() == GeomAbs_Line &&
-            parallel(curve.Line().Direction(), cylinder.Axis().Direction())) {
+        const auto axis = cylinder.Axis().Direction();
+        const bool axialRail =
+            curve.GetType() == GeomAbs_Line
+                ? parallel(curve.Line().Direction(), axis)
+                : otherSurface.GetType() == GeomAbs_Plane &&
+                      straightSplineRail(curve, edge, axis, tolerance, angularTolerance);
+        if (axialRail) {
             if (otherSurface.GetType() != GeomAbs_Plane) {
                 return {};
             }

@@ -14,9 +14,11 @@ bool validRequest(const ToolSelectionRequest &r) {
            r.innerRadiusMm >= .1 - 1e-9 && r.innerRadiusMm <= 100000 &&
            std::isfinite(r.bendLengthMm) && r.bendLengthMm >= 1 - 1e-9 &&
            r.bendLengthMm <= 100000 && std::isfinite(r.maximumSegmentGapMm) &&
-           r.maximumSegmentGapMm >= 0 && r.maximumSegmentGapMm <= 1000;
+           r.maximumSegmentGapMm >= 0 && r.maximumSegmentGapMm <= 1000 &&
+           std::isfinite(r.lengthToleranceMm) && r.lengthToleranceMm >= 1e-7 &&
+           r.lengthToleranceMm <= .01;
 }
-constexpr double lengthTolerance = 1e-5;
+constexpr double radiusMarginMm = 1e-5;
 // Overestimate stock deliberately: both horn rows and every allowed seam can
 // contribute. The section planner still decides what can actually be assembled.
 double maximumStockSpan(const std::vector<ToolSegment> &stock, double maximumGap) {
@@ -29,6 +31,32 @@ double maximumStockSpan(const std::vector<ToolSegment> &stock, double maximumGap
         }
     return pieces ? material + (pieces - 1) * (std::ceil(maximumGap * 1000) / 1000) : 0;
 }
+SegmentPlan planStock(const ToolPreset &tool, const ToolSelectionRequest &r, std::size_t budget,
+                      std::stop_token stop, bool &limited) {
+    const auto &stock = *tool.segments;
+    const double available = maximumStockSpan(stock, r.maximumSegmentGapMm);
+    if (available + r.lengthToleranceMm < r.bendLengthMm)
+        return {SegmentPlanStatus::InsufficientStock, {}, 0};
+    const auto plan = [&](double length) {
+        if (tool.kind == ToolKind::Punch) {
+            const auto family =
+                planPunchAssemblies(stock, length, budget, r.maximumSegmentGapMm, stop);
+            limited |= family.status == SegmentPlanStatus::SearchLimit;
+            return family.best();
+        }
+        auto result = planToolSegments(stock, length, budget, r.maximumSegmentGapMm, stop);
+        limited |= result.status == SegmentPlanStatus::SearchLimit;
+        return result;
+    };
+    const double minimum = std::max(1., r.bendLengthMm - r.lengthToleranceMm);
+    // Keep an existing full-length assembly ahead of the numerical fallback.
+    if (available >= r.bendLengthMm) {
+        auto exact = plan(r.bendLengthMm);
+        if (exact.status != SegmentPlanStatus::InsufficientStock || minimum >= r.bendLengthMm)
+            return exact;
+    }
+    return plan(minimum);
+}
 ToolRejection screenProfiles(const ToolSelectionRequest &r, const ToolPreset &p,
                              const ToolPreset &d, std::size_t groove,
                              std::optional<double> assembledLength = {}) {
@@ -37,12 +65,12 @@ ToolRejection screenProfiles(const ToolSelectionRequest &r, const ToolPreset &p,
         return ToolRejection::MissingData;
     if (p.teaching || d.teaching)
         return ToolRejection::Teaching;
-    if (assembledLength && *assembledLength + lengthTolerance < r.bendLengthMm)
+    if (assembledLength && *assembledLength + r.lengthToleranceMm < r.bendLengthMm)
         return ToolRejection::TooShort;
     if (r.bendAngleRadians + std::max(p.angleRadians, dieGroove(d, groove)->angleRadians) >
         std::numbers::pi + 1e-12)
         return ToolRejection::Angle;
-    if (*p.noseRadiusMm > r.innerRadiusMm - lengthTolerance)
+    if (*p.noseRadiusMm > r.innerRadiusMm - radiusMarginMm)
         return ToolRejection::Radius;
     if (!standardAirBendOpening(r.thicknessMm, d.openingsMm[groove]))
         return ToolRejection::NarrowOpening;
@@ -65,21 +93,17 @@ ToolRejection screenTools(const ToolSelectionRequest &r, const ToolPreset &p, co
                           std::size_t groove) {
     if (!validRequest(r) || !validToolPreset(p) || !validToolPreset(d))
         return ToolRejection::MissingData;
-    auto pair = ToolCatalog{p, d};
-    for (auto &t : pair)
-        if (t.segments) {
-            const auto plan =
-                t.kind == ToolKind::Punch
-                    ? planPunchAssemblies(*t.segments, r.bendLengthMm, 200000,
-                                          r.maximumSegmentGapMm)
-                          .best()
-                    : planToolSegments(*t.segments, r.bendLengthMm, 200000, r.maximumSegmentGapMm);
+    double lengths[] = {p.lengthMm, d.lengthMm};
+    bool limited = false;
+    const ToolPreset *pair[] = {&p, &d};
+    for (std::size_t i = 0; i < 2; ++i)
+        if (pair[i]->segments) {
+            const auto plan = planStock(*pair[i], r, 200000, {}, limited);
             if (plan.status != SegmentPlanStatus::Complete)
                 return ToolRejection::TooShort;
-            t.lengthMm = plan.lengthMm;
+            lengths[i] = plan.lengthMm;
         }
-    return screenProfiles(r, pair[0], pair[1], groove,
-                          std::min(pair[0].lengthMm, pair[1].lengthMm));
+    return screenProfiles(r, p, d, groove, std::min(lengths[0], lengths[1]));
 }
 ToolSelectionResult selectTools(const ToolCatalog &catalog, const ToolSelectionRequest &r,
                                 std::stop_token stop) {
@@ -106,19 +130,7 @@ ToolSelectionResult selectTools(const ToolCatalog &catalog, const ToolSelectionR
         const auto &tool = catalog[i];
         if (!tool.segments)
             return cached.emplace(Coverage{tool.lengthMm, {}});
-        if (maximumStockSpan(*tool.segments, r.maximumSegmentGapMm) + lengthTolerance <
-            r.bendLengthMm)
-            return cached.emplace(Coverage{0, {}});
-        SegmentPlan plan;
-        if (tool.kind == ToolKind::Punch) {
-            const auto family = planPunchAssemblies(*tool.segments, r.bendLengthMm, budget,
-                                                    r.maximumSegmentGapMm, stop);
-            result.segmentSearchLimited |= family.status == SegmentPlanStatus::SearchLimit;
-            plan = family.best();
-        } else
-            plan = planToolSegments(*tool.segments, r.bendLengthMm, budget, r.maximumSegmentGapMm,
-                                    stop);
-        result.segmentSearchLimited |= plan.status == SegmentPlanStatus::SearchLimit;
+        auto plan = planStock(tool, r, budget, stop, result.segmentSearchLimited);
         if (plan.status == SegmentPlanStatus::Complete)
             return cached.emplace(Coverage{
                 plan.lengthMm, std::make_shared<const ToolAssembly>(std::move(plan.assembly))});
@@ -137,8 +149,8 @@ ToolSelectionResult selectTools(const ToolCatalog &catalog, const ToolSelectionR
                 if (stop.stop_requested())
                     return {};
                 if (screenProfiles(r, catalog[p], catalog[d], g) != ToolRejection::None ||
-                    cover(p).lengthMm + lengthTolerance < r.bendLengthMm ||
-                    cover(d).lengthMm + lengthTolerance < r.bendLengthMm) {
+                    cover(p).lengthMm + r.lengthToleranceMm < r.bendLengthMm ||
+                    cover(d).lengthMm + r.lengthToleranceMm < r.bendLengthMm) {
                     ++result.rejectedPairs;
                     continue;
                 }

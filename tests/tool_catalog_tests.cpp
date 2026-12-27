@@ -231,6 +231,38 @@ int main() {
         boundaryRequest.maximumSegmentGapMm = 0;
         require(selectTools(boundaryStock, boundaryRequest).candidates.empty(),
                 "Insufficient stock covered the requested length");
+        auto numerical = tool_fixture::pair(16);
+        numerical.punch.segments = numerical.die.segments = std::vector<ToolSegment>{{100, 1}};
+        ToolSelectionRequest nearLength{2, std::numbers::pi / 2, 4, 100.0004, 0};
+        require(selectTools({numerical.punch, numerical.die}, nearLength).candidates.empty(),
+                "The default comparison accepted a larger length error");
+        nearLength.lengthToleranceMm = .002644823;
+        const auto nearResult = selectTools({numerical.punch, numerical.die}, nearLength);
+        require(nearResult.candidates.size() == 1,
+                "Numerical length difference hid in-stock tools");
+        const auto &nearCandidate = nearResult.candidates.front();
+        require(
+            nearCandidate.punchAssembly && nearCandidate.dieAssembly &&
+                assemblyLength(*numerical.punch.segments, *nearCandidate.punchAssembly) == 100 &&
+                assemblyLength(*numerical.die.segments, *nearCandidate.dieAssembly) == 100 &&
+                screenTools(nearLength, numerical.punch, numerical.die, 0) == ToolRejection::None,
+            "The fallback must preserve actual stock dimensions");
+        nearLength.bendLengthMm = 100.01;
+        require(selectTools({numerical.punch, numerical.die}, nearLength).candidates.empty() &&
+                    screenTools(nearLength, numerical.punch, numerical.die, 0) ==
+                        ToolRejection::TooShort,
+                "Accepted an assembly outside the model comparison tolerance");
+        nearLength.bendLengthMm = 100.0004;
+        numerical.punch.segments->push_back({110, 1});
+        numerical.die.segments->push_back({110, 1});
+        const auto fullResult = selectTools({numerical.punch, numerical.die}, nearLength);
+        require(fullResult.candidates.size() == 1 && fullResult.candidates.front().punchAssembly &&
+                    fullResult.candidates.front().dieAssembly &&
+                    fullResult.candidates.front().punchAssembly->pieces ==
+                        std::vector<std::size_t>{1} &&
+                    fullResult.candidates.front().dieAssembly->pieces ==
+                        std::vector<std::size_t>{1},
+                "A near-length assembly displaced full-length stock");
         std::stop_source stopped;
         stopped.request_stop();
         require(!selectTools(boundaryStock, boundaryRequest, stopped.get_token()).validRequest,

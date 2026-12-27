@@ -1095,6 +1095,7 @@ std::vector<core::ToolAssignment> ToolSelectionWidget::checkedCandidates(
     const core::ToolCatalog workshop(catalog_.begin(), catalog_.begin() + workshopSize_);
     auto request = *selectionRequest_;
     request.maximumSegmentGapMm = segmentGap_->value();
+    request.lengthToleranceMm = lengthToleranceMm_;
     const auto result = core::selectTools(workshop, request);
     const auto current = selectedTool(core::ToolKind::Punch);
     const auto assignmentFor =
@@ -1188,6 +1189,7 @@ void ToolSelectionWidget::recommend() {
     const core::ToolCatalog workshop(catalog_.begin(), catalog_.begin() + workshopSize_);
     auto request = *selectionRequest_;
     request.maximumSegmentGapMm = segmentGap_->value();
+    request.lengthToleranceMm = lengthToleranceMm_;
     auto result = core::selectTools(workshop, request);
     std::erase_if(result.candidates, [&](const auto &c) {
         const auto &p = workshop[c.punch], &d = workshop[c.die];

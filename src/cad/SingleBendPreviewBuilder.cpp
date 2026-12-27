@@ -13,6 +13,7 @@
 #include "ShapeVolumeDifference.h"
 #include "SheetGeometry.h"
 #include "SheetOrientation.h"
+#include "StraightSplineRail.h"
 #include "TrimmedBend.h"
 #include "bending/cad/occt/DocumentAccess.h"
 #include "bending/cad/occt/DrawingTools.h"
@@ -21,6 +22,7 @@
 #include "bending/simulation/ToolProfiles.h"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepBndLib.hxx>
@@ -663,11 +665,16 @@ std::optional<gp_Vec> railRadial(const TopoDS_Face &cylinder, const TopoDS_Face 
         if (!flangeEdges.Contains(cylinderEdges(i))) {
             continue;
         }
-        const BRepAdaptor_Curve curve(TopoDS::Edge(cylinderEdges(i)));
-        if (curve.GetType() != GeomAbs_Line ||
-            !curve.Line().Direction().IsParallel(gp_Dir(axis), 1.0e-5) || radial) {
+        const auto &edge = TopoDS::Edge(cylinderEdges(i));
+        const BRepAdaptor_Curve curve(edge);
+        constexpr double angularTolerance = 1.0e-5;
+        const bool axial =
+            curve.GetType() == GeomAbs_Line
+                ? curve.Line().Direction().IsParallel(gp_Dir(axis), angularTolerance)
+                : BRepAdaptor_Surface(flange, false).GetType() == GeomAbs_Plane &&
+                      straightSplineRail(curve, edge, gp_Dir(axis), tolerance, angularTolerance);
+        if (!axial || radial)
             return {};
-        }
         const gp_Vec offset(axisOrigin, curve.Value(curve.FirstParameter()));
         const auto value = offset - axis * offset.Dot(axis);
         if (value.Magnitude() <= tolerance) {

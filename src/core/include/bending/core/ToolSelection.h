@@ -28,6 +28,7 @@ struct ToolSelectionRequest {
     double bendLengthMm;
     double maximumSegmentGapMm = 3;
     std::vector<ToolFlangeHint> shapeHints = {};
+    double lengthToleranceMm = 1e-5; // Geometric comparison for axial coverage.
     bool operator==(const ToolSelectionRequest &) const = default;
 };
 enum class ToolRejection { None, MissingData, Teaching, TooShort, Angle, Radius, NarrowOpening };
