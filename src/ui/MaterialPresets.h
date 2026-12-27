@@ -16,5 +16,6 @@ struct MaterialPreset {
 };
 std::vector<MaterialPreset> materialPresets();
 QString materialName(const core::UnfoldSettings &);
+QStringList materialGrades(const core::UnfoldSettings &);
 void editMaterialPresets(QWidget *parent);
 } // namespace bending::ui

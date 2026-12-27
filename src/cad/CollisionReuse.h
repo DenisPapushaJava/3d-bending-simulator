@@ -51,6 +51,29 @@ inline bool boundedDisjoint(const TopoDS_Shape &a, const TopoDS_Shape &b, double
     return second && first->IsOut(*second);
 }
 
+// Intersection of conservative boxes bounds the common solid's volume from above.
+inline std::optional<double> boundedOverlapVolume(const TopoDS_Shape &a, const TopoDS_Shape &b,
+                                                  double tolerance) {
+    const auto first = conservativeGeometryBounds(a, tolerance);
+    const auto second = conservativeGeometryBounds(b, tolerance);
+    if (!first || !second)
+        return {};
+    const auto lowA = first->CornerMin(), highA = first->CornerMax();
+    const auto lowB = second->CornerMin(), highB = second->CornerMax();
+    double overlap = 1.;
+    for (int coordinate = 1; coordinate <= 3; ++coordinate) {
+        const double aMin = lowA.Coord(coordinate), aMax = highA.Coord(coordinate);
+        const double bMin = lowB.Coord(coordinate), bMax = highB.Coord(coordinate);
+        if (!std::isfinite(aMin) || !std::isfinite(aMax) || !std::isfinite(bMin) ||
+            !std::isfinite(bMax))
+            return {};
+        overlap *= std::max(0., std::min(aMax, bMax) - std::max(aMin, bMin));
+    }
+    if (!std::isfinite(overlap))
+        return {};
+    return overlap;
+}
+
 // Per-operation memo of already checked clear rigid pairs. No collision is cached:
 // the current frame still collects every overlap for its local diagnostic.
 class RigidClearanceCache {

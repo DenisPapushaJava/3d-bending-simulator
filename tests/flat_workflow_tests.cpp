@@ -3,6 +3,7 @@
 #include "FlatDxfGeometry.h"
 #include "FlatDxfPreview.h"
 #include "MeasurementText.h"
+#include "PartInputDialog.h"
 #include "ProjectFormatFixtures.h"
 #include "SheetProfileDialog.h"
 #include "bending/cad/BendRadiusBuilder.h"
@@ -49,6 +50,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -410,6 +412,26 @@ QStringList dxfGeometryEntities(const QByteArray &bytes, const QString &layer) {
     return result;
 }
 
+void checkExportedLines(const QStringList &geometry, const std::vector<QLineF> &lines) {
+    const QRegularExpression lineCoordinates(
+        QStringLiteral("^LINE\\n100\\nAcDbLine\\n10\\n([^\\n]+)\\n20\\n([^\\n]+)\\n30\\n0\\n"
+                       "11\\n([^\\n]+)\\n21\\n([^\\n]+)\\n31\\n0$"));
+    const auto closeEnough = [](double actual, double expected) {
+        return std::abs(actual - expected) < 1.e-6;
+    };
+    check(static_cast<std::size_t>(geometry.size()) == lines.size(),
+          "The DXF marking entity count does not match the prepared engraving");
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto coords = lineCoordinates.match(geometry[static_cast<qsizetype>(i)]);
+        const auto &mark = lines[i];
+        check(coords.hasMatch() && closeEnough(coords.captured(1).toDouble(), mark.x1()) &&
+                  closeEnough(coords.captured(2).toDouble(), mark.y1()) &&
+                  closeEnough(coords.captured(3).toDouble(), mark.x2()) &&
+                  closeEnough(coords.captured(4).toDouble(), mark.y2()),
+              "The DXF marking does not match the prepared engraving geometry");
+    }
+}
+
 void checkShortDxfMarks() {
     constexpr double tolerance = 1.e-6;
     const auto near = [](double a, double b) { return std::abs(a - b) < tolerance; };
@@ -505,23 +527,6 @@ void checkShortDxfMarks() {
     check(shortGeometry.size() == 3 &&
               dxfGeometryEntities(readDxfTestFile(cutOnlyPath), QStringLiteral("BEND")).isEmpty(),
           "Short DXF marks were not exported separately on the bend layer");
-    const QRegularExpression lineCoordinates(
-        QStringLiteral("^LINE\\n100\\nAcDbLine\\n10\\n([^\\n]+)\\n20\\n([^\\n]+)\\n30\\n0\\n"
-                       "11\\n([^\\n]+)\\n21\\n([^\\n]+)\\n31\\n0$"));
-    const auto checkExportedLines = [&](const QStringList &geometry,
-                                        const std::vector<QLineF> &lines) {
-        check(static_cast<std::size_t>(geometry.size()) == lines.size(),
-              "The DXF marking entity count does not match the prepared engraving");
-        for (std::size_t i = 0; i < lines.size(); ++i) {
-            const auto coords = lineCoordinates.match(geometry[static_cast<qsizetype>(i)]);
-            const auto &mark = lines[i];
-            check(coords.hasMatch() && near(coords.captured(1).toDouble(), mark.x1()) &&
-                      near(coords.captured(2).toDouble(), mark.y1()) &&
-                      near(coords.captured(3).toDouble(), mark.x2()) &&
-                      near(coords.captured(4).toDouble(), mark.y2()),
-                  "The DXF marking does not match the prepared engraving geometry");
-        }
-    };
     checkExportedLines(shortGeometry, markedLines);
 
     auto boundary = flat;
@@ -1235,15 +1240,107 @@ void checkNominalDxfCircles(const std::shared_ptr<project::ProjectFiles> &files)
               folder->text() == QStringLiteral("Папка последнего DXF") && status &&
               !status->text().contains(QStringLiteral("DXF сохранён")),
           "Reopening the project must show the calculated contour and offer the last DXF folder");
+    auto *saveDxf = dialog.findChild<QPushButton *>("flatDxfSave");
+    check(controller.dxfFlatPattern()->info().thicknessMm == 0 && saveDxf && saveDxf->isEnabled(),
+          "The reopened DXF fixture must have only the recognized source thickness");
+    saveDxf->click();
+    auto *picker = dialog.findChild<QFileDialog *>("flatDxfFileDialog");
+    check(picker && picker->isVisible() &&
+              QFileInfo(picker->selectedFiles().value(0)).fileName() ==
+                  QStringLiteral("nominal — развёртка 6 мм.dxf"),
+          "Reopened DXF did not suggest a filename with the recognized thickness");
+    picker->reject();
     nominal->setChecked(true);
+    wait([&] {
+        return status->text() == QStringLiteral("Содержимое сохранённого DXF не подтверждено.");
+    });
     check(preview->usesNominalCircleHoles() && folder->isVisible() &&
-              folder->text() == QStringLiteral("Открыть папку"),
-          "Selecting the saved contour did not restore the matching export action");
+              folder->text() == QStringLiteral("Папка последнего DXF"),
+          "The legacy DXF reference was lost or incorrectly verified");
     nominal->setChecked(false);
     check(QFile::remove(circles), "Cannot remove the export to exercise the missing-file warning");
     folder->click();
     const auto *missing = dialog.findChild<QMessageBox *>("flatDxfMissingFile");
     check(missing && missing->isVisible(), "The last DXF action did not report a missing file");
+}
+
+void checkRememberedDxfMarking(const std::shared_ptr<project::ProjectFiles> &files) {
+    constexpr auto modeKey = "flatDxf/bendMode";
+    const auto settingsPath = ui::preferences()->fileName();
+    const auto example = QString::fromUtf8(BENDING_EXAMPLE_DIR);
+    ui::ImportController controller(files, [](auto, auto) { return QString{}; });
+    const auto open = [&](const QString &path) {
+        controller.open(native(path));
+        wait([&] { return !controller.hasWork(); });
+        check(bool(controller.session().document()), "Cannot open the DXF marking fixture");
+    };
+    const auto marking = [](const QDialog &dialog) {
+        auto *mode = dialog.findChild<QComboBox *>("flatDxfBendMode");
+        check(mode, "Missing DXF marking selector");
+        return mode;
+    };
+    const auto bend = example + "/profiled-bend-6mm.step";
+    open(bend);
+    auto previousMode = 1;
+    for (const int chosen : {0, 1, 2, 3}) {
+        ui::FlatDxfDialog dialog(controller, nullptr, bend, nullptr);
+        auto *mode = marking(dialog);
+        check(mode->isEnabled() && mode->currentData().toInt() == previousMode,
+              "Reopening DXF did not restore the last selected marking");
+        const auto stored = ui::preferences()->value(modeKey);
+        mode->setCurrentIndex(chosen == 0 ? 1 : chosen - 1);
+        check(ui::preferences()->value(modeKey) == stored,
+              "Programmatic selection replaced the user's preferred marking");
+        QKeyEvent key(QEvent::KeyPress, chosen == 0 ? Qt::Key_Up : Qt::Key_Down, Qt::NoModifier);
+        QApplication::sendEvent(mode, &key);
+        QFile persisted(settingsPath);
+        check(mode->currentData().toInt() == chosen &&
+                  persisted.open(QIODevice::ReadOnly | QIODevice::Text) &&
+                  persisted.readAll().contains("bendMode=" + QByteArray::number(chosen) + '\n') &&
+                  !controller.dxfExport(),
+              "User selection did not persist the marking on disk without exporting");
+        previousMode = chosen;
+    }
+
+    const auto plate = example + "/plate-mm.step";
+    open(plate);
+    {
+        ui::FlatDxfDialog dialog(controller, nullptr, plate, nullptr);
+        check(!marking(dialog)->isEnabled() && marking(dialog)->currentData().toInt() == 0 &&
+                  ui::preferences()->value(modeKey, -1).toInt() == previousMode,
+              "The planar part did not suppress marking or overwrote the preference");
+    }
+
+    QTemporaryDir output;
+    check(output.isValid(), "Cannot create a DXF marking test folder");
+    const auto document =
+        application::resultDocument(files->load(native(example + "/bend-90-6mm.step"), {}, {}));
+    auto snapshot = std::make_shared<LateBuilder::Snapshot>();
+    auto profile = std::make_shared<application::FlatCutProfile>();
+    profile->loops = {{{{{0, 0, 0}}, {{100, 0, 0}}, {{100, 40, 0}}, {{0, 40, 0}}}}};
+    snapshot->data.cutProfile = profile;
+    snapshot->data.bends = {{0, {0, 20, 0}, {100, 20, 0}, {}, 1, 1, 2, .5, 5}};
+    const auto saved = output.filePath("solid-lines.dxf");
+    const auto bundle = output.filePath("solid-lines.bend");
+    check(document && ui::writeFlatDxf(saved, snapshot->info(), {}).isEmpty() &&
+              !files->save(
+                  native(bundle), *document, {}, {}, {}, {core::SheetMaterial::MildSteel, .5, 1},
+                  {},
+                  application::ProjectDxf{
+                      snapshot, application::DxfExportReference{native(saved), true, "BEND"}}),
+          "Cannot save the previous DXF marking fixture");
+    open(bundle);
+    {
+        ui::FlatDxfDialog dialog(controller, nullptr, bundle, nullptr);
+        dialog.show();
+        const auto *folder = dialog.findChild<QPushButton *>("flatDxfOpenFolder");
+        const auto *status = dialog.findChild<QLabel *>("flatDxfStatus");
+        check(marking(dialog)->currentData().toInt() == previousMode && folder &&
+                  folder->isVisible() && folder->text() == QStringLiteral("Папка последнего DXF") &&
+                  status && status->text() != QStringLiteral("DXF сохранён."),
+              "Opening a different part lost the preference or misreported its old DXF");
+    }
+    ui::preferences()->remove(modeKey);
 }
 
 void checkPlanarDxf(ui::MainWindow &window) {
@@ -1280,6 +1377,26 @@ void checkPlanarDxf(ui::MainWindow &window) {
               dialog->findChild<QPushButton *>("flatDxfFit")->isEnabled() &&
               dialog->findChild<QPushButton *>("flatDxfSave")->isEnabled(),
           "Planar DXF preview or bending controls are in the wrong state");
+    dialog->findChild<QPushButton *>("flatDxfSave")->click();
+    auto *picker = dialog->findChild<QFileDialog *>("flatDxfFileDialog");
+    check(picker && picker->isVisible() &&
+              QFileInfo(picker->selectedFiles().value(0)).fileName() ==
+                  QStringLiteral("plate-mm — развёртка 2 мм.dxf"),
+          "Planar DXF did not suggest a filename with the recognized thickness");
+    picker->reject();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    auto *quantity = dialog->findChild<QSpinBox *>("flatDxfQuantity");
+    check(quantity && quantity->value() == 0 && quantity->isEnabled(),
+          "Direct planar DXF does not offer an optional batch quantity");
+    quantity->setValue(5);
+    dialog->findChild<QPushButton *>("flatDxfSave")->click();
+    picker = dialog->findChild<QFileDialog *>("flatDxfFileDialog");
+    check(picker && controller.session().partQuantity() == 5 &&
+              QFileInfo(picker->selectedFiles().value(0)).fileName() ==
+                  QStringLiteral("plate-mm — развёртка 2 мм — 5 шт.dxf"),
+          "Direct planar DXF did not use the project quantity");
+    picker->reject();
+    quantity->setValue(0);
     QTemporaryDir output;
     check(output.isValid(), "Cannot create planar DXF output folder");
     QFile dxf(output.filePath("plate.dxf"));
@@ -1289,8 +1406,153 @@ void checkPlanarDxf(ui::MainWindow &window) {
     const auto bytes = unpaddedDxfTags(dxf.readAll());
     check(bytes.contains("\n8\n0\n100\nAcDbLine\n") && !bytes.contains("\nBEND\n"),
           "Planar DXF contains a bend layer");
+
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    auto settings = ui::preferences();
+    const auto previousFolder = settings->value("flatDxf/lastDirectory");
+    auto *group = dialog->findChild<QCheckBox *>("flatDxfGroupByThickness");
+    check(group && group->isEnabled() && !group->isChecked() &&
+              group->toolTip().contains(QStringLiteral("«2 мм (Ст-3)»")) &&
+              group->toolTip().contains(QStringLiteral("«2 мм»")),
+          "DXF grouping must be off by default and explain both folder names");
+    group->click();
+    {
+        QFile persisted(settings->fileName());
+        check(ui::preferences()->value("flatDxf/groupByThickness").toBool() &&
+                  persisted.open(QIODevice::ReadOnly | QIODevice::Text) &&
+                  persisted.readAll().contains("groupByThickness=true\n"),
+              "DXF grouping preference was not saved on selection");
+    }
+
+    const auto selectedPath = output.filePath("operator-name.dxf");
+    const auto groupedPath = output.filePath(QStringLiteral("2 мм/operator-name.dxf"));
+    {
+        QFile rootFile(selectedPath);
+        check(rootFile.open(QIODevice::WriteOnly) && rootFile.write("root file") == 9,
+              "Cannot create the existing file in the selected root");
+    }
+    const auto selectGroupedPath = [&](const QString &path) {
+        dialog->findChild<QPushButton *>("flatDxfSave")->click();
+        auto *groupedPicker = dialog->findChild<QFileDialog *>("flatDxfFileDialog");
+        check(groupedPicker && groupedPicker->isVisible() &&
+                  groupedPicker->testOption(QFileDialog::DontConfirmOverwrite),
+              "Grouped DXF must check the final file instead of the selected root");
+#ifndef Q_OS_MACOS
+        check(!groupedPicker->testOption(QFileDialog::DontUseNativeDialog),
+              "Grouping DXF should keep the standard save dialog");
+#endif
+        groupedPicker->selectFile(path);
+        wait([&] { return groupedPicker->selectedFiles().value(0) == path; });
+        QMetaObject::invokeMethod(groupedPicker, "accept", Qt::DirectConnection);
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    selectGroupedPath(selectedPath);
+    const auto exported = readDxfTestFile(groupedPath);
+    check(!exported.isEmpty() && readDxfTestFile(selectedPath) == "root file" &&
+              controller.dxfExport() && controller.dxfExport()->path == native(groupedPath) &&
+              QFileInfo(ui::suggestedFlatDxfPath("plate-mm.step")).absolutePath() ==
+                  QFileInfo(selectedPath).absolutePath(),
+          "Grouped DXF lost the entered name, touched the root file, or remembered the wrong path");
+
+    {
+        QFile existing(groupedPath);
+        check(existing.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                  existing.write("previous export") == 15,
+              "Cannot replace the controlled DXF overwrite fixture");
+    }
+    selectGroupedPath(selectedPath);
+    auto *confirm = dialog->findChild<QMessageBox *>("flatDxfFileDialog");
+    check(confirm && confirm->isVisible() && readDxfTestFile(groupedPath) == "previous export",
+          "A grouped export overwrote the DXF before confirmation");
+    confirm->button(QMessageBox::No)->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(readDxfTestFile(groupedPath) == "previous export",
+          "Declining replacement modified the grouped DXF");
+    selectGroupedPath(selectedPath);
+    confirm = dialog->findChild<QMessageBox *>("flatDxfFileDialog");
+    check(confirm && confirm->isVisible(), "The grouped overwrite dialog did not reopen");
+    confirm->button(QMessageBox::Yes)->click();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(readDxfTestFile(groupedPath) == exported && readDxfTestFile(selectedPath) == "root file",
+          "Confirmed replacement did not update only the final grouped DXF");
+
+    check(QDir(output.path()).mkdir("blocked"), "Cannot create the blocked DXF root");
+    const auto blockingPath = output.filePath(QStringLiteral("blocked/2 мм"));
+    {
+        QFile blockingFile(blockingPath);
+        check(blockingFile.open(QIODevice::WriteOnly) && blockingFile.write("block") == 5,
+              "Cannot create a file blocking the thickness folder");
+    }
+    const auto blockedPath = output.filePath("blocked/operator-name.dxf");
+    const auto previousExport = controller.dxfExport();
+    selectGroupedPath(blockedPath);
+    const auto *status = dialog->findChild<QLabel *>("flatDxfStatus");
+    check(status && status->text().contains(QDir::toNativeSeparators(blockingPath)) &&
+              !QFileInfo::exists(blockedPath) && readDxfTestFile(blockingPath) == "block" &&
+              controller.dxfExport() && controller.dxfExport()->path == previousExport->path &&
+              controller.dxfExport()->sha256 == previousExport->sha256,
+          "Folder creation failure modified the DXF or discarded the previous export");
+
+    const auto directoryTarget = output.filePath(QStringLiteral("2 мм/folder.dxf"));
+    check(QDir(QFileInfo(directoryTarget).absolutePath()).mkdir("folder.dxf"),
+          "Cannot create a directory occupying a DXF destination");
+    selectGroupedPath(output.filePath("folder.dxf"));
+    check(QFileInfo(directoryTarget).isDir() &&
+              status->text().contains(QDir::toNativeSeparators(directoryTarget)) &&
+              !dialog->findChild<QMessageBox *>("flatDxfFileDialog"),
+          "A directory at the grouped destination prompted to replace it");
+
+    {
+        QFile existing(groupedPath);
+        check(existing.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                  existing.write("unchanged") == 9,
+              "Cannot write the fixture for closing during overwrite confirmation");
+    }
+    selectGroupedPath(selectedPath);
+    QPointer<QMessageBox> closing = dialog->findChild<QMessageBox *>("flatDxfFileDialog");
+    check(closing && closing->isVisible(), "There is no grouped overwrite confirmation to close");
     dialog->reject();
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    check(closing.isNull() && readDxfTestFile(groupedPath) == "unchanged",
+          "Closing the DXF preview left a confirmation or wrote the pending export");
+    action->click();
+    dialog = window.findChild<QDialog *>("flatDxfDialog");
+    group = dialog ? dialog->findChild<QCheckBox *>("flatDxfGroupByThickness") : nullptr;
+    check(group && group->isChecked(), "Reopening DXF lost the grouping preference");
+    const auto inGroup = output.filePath(QStringLiteral("2 мм/already-sorted.dxf"));
+    check(!saveUiExport(*dialog, "flatDxfSave", "flatDxfFileDialog", inGroup).isEmpty() &&
+              !QFileInfo::exists(output.filePath(QStringLiteral("2 мм/2 мм"))),
+          "Saving directly in a thickness folder nested another thickness folder");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    check(controller.setPartMaterialGrade(controller.session().revision(), "Ст-3"),
+          "Cannot set the grade for grouped DXF export");
+    selectGroupedPath(selectedPath);
+    const auto gradePath = output.filePath(QStringLiteral("2 мм (Ст-3)/operator-name.dxf"));
+    check(readDxfTestFile(gradePath) == exported && readDxfTestFile(groupedPath) == "unchanged" &&
+              controller.dxfExport() && controller.dxfExport()->path == native(gradePath) &&
+              QFileInfo(ui::suggestedFlatDxfPath("plate-mm.step")).absolutePath() == output.path(),
+          "Grade grouping did not use a separate folder or remember the common root");
+    check(controller.setPartMaterialGrade(controller.session().revision(), {}),
+          "Cannot clear the current grade");
+    const auto clearedGradePath = output.filePath(QStringLiteral("2 мм/no-grade.dxf"));
+    selectGroupedPath(output.filePath("no-grade.dxf"));
+    check(readDxfTestFile(clearedGradePath) == exported,
+          "Clearing the grade did not restore thickness-only grouping");
+
+    group->click();
+    const auto directPath = output.filePath("direct.dxf");
+    check(!saveUiExport(*dialog, "flatDxfSave", "flatDxfFileDialog", directPath).isEmpty() &&
+              !QFileInfo::exists(output.filePath(QStringLiteral("2 мм/direct.dxf"))),
+          "Disabling thickness grouping still routed the DXF into a subfolder");
+    dialog->reject();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    settings->remove("flatDxf/groupByThickness");
+    if (previousFolder.isValid())
+        settings->setValue("flatDxf/lastDirectory", previousFolder);
+    else
+        settings->remove("flatDxf/lastDirectory");
+    settings->sync();
 }
 
 void clickSketch(QWidget *canvas, double x, double y, Qt::KeyboardModifiers modifiers = {},
@@ -2322,9 +2584,9 @@ void checkDrawnProfile(ui::MainWindow &window, const std::shared_ptr<project::Pr
         return QFileInfo(picker->selectedFiles().value(0)).fileName() ==
                QStringLiteral("Пробный уголок.step");
     });
-    const auto selectStepPath = [](QFileDialog *dialog, const QString &destination) {
-        dialog->selectFile(destination);
-        wait([&] { return dialog->selectedFiles().value(0) == destination; });
+    const auto selectStepPath = [](QFileDialog *chooser, const QString &destination) {
+        chooser->selectFile(destination);
+        wait([&] { return chooser->selectedFiles().value(0) == destination; });
     };
     const auto stepFolder = output.filePath(QStringLiteral("Экспорт STEP"));
     check(QDir().mkpath(stepFolder), "Cannot create a STEP output folder");
@@ -3221,6 +3483,270 @@ void checkExportedCutProfile(const application::FlatPatternInfo &info, const QBy
     check(entityIndex == entities.size(), "DXF contains extra cutting entities");
 }
 
+void checkDxfMirroring(const std::shared_ptr<project::ProjectFiles> &files) {
+    auto snapshot = std::make_shared<LateBuilder::Snapshot>();
+    auto profile = std::make_shared<application::FlatCutProfile>();
+    const application::FlatCutLoop outer{
+        {{{10, 10, 0}, 1}, {{110, 10, 0}}, {{110, 50, 0}}, {{25, 50, 0}}, {{10, 35, 0}}}};
+    profile->loops = {outer, {{}, {85, 35, 0}, 3}};
+    snapshot->data.cutProfile = profile;
+    snapshot->data.bends = {{0, {10, 30, 0}, {110, 30, 0}, {}, 1, 1, 2, .5, 5}};
+
+    QTemporaryDir output;
+    check(output.isValid(), "Cannot create a DXF mirror test folder");
+    const auto sample = QString::fromUtf8(BENDING_EXAMPLE_DIR) + "/bend-90-6mm.step";
+    const auto document = application::resultDocument(files->load(native(sample), {}, {}));
+    const auto bundle = output.filePath("mirroring.bend");
+    check(document && !files->save(native(bundle), *document, {}, {}, {},
+                                   {core::SheetMaterial::MildSteel, .5, 1}, {},
+                                   application::ProjectDxf{snapshot, {}}),
+          "Cannot save the DXF mirror fixture");
+
+    ui::ImportController controller(files, [](auto, auto) { return QString{}; });
+    controller.open(native(bundle));
+    wait([&] { return !controller.hasWork(); });
+    const auto original = controller.dxfFlatPattern();
+    check(bool(original), "The DXF mirror fixture has no cutting profile after opening");
+
+    const auto savedStatus = QStringLiteral("DXF сохранён.");
+    const auto changedStatus = QStringLiteral("Сохранённый DXF изменился.");
+    const auto initialPath = output.filePath("orientation-0.dxf");
+    QByteArray replacementDxf;
+    const auto paths = [](const ui::FlatDxfPreview &view) {
+        std::vector<QPainterPath> result;
+        for (const auto *item : view.scene()->items())
+            if (const auto *path = qgraphicsitem_cast<const QGraphicsPathItem *>(item);
+                path && path->isVisible())
+                result.push_back(path->path());
+        return result;
+    };
+    {
+        ui::FlatDxfDialog dialog(controller, nullptr, bundle, nullptr);
+        dialog.show();
+        auto *rotate = dialog.findChild<QPushButton *>("flatDxfRotate");
+        auto *mirrorX = dialog.findChild<QPushButton *>("flatDxfMirrorX");
+        auto *mirrorY = dialog.findChild<QPushButton *>("flatDxfMirrorY");
+        auto *mode = dialog.findChild<QComboBox *>("flatDxfBendMode");
+        auto *folder = dialog.findChild<QPushButton *>("flatDxfOpenFolder");
+        auto *status = dialog.findChild<QLabel *>("flatDxfStatus");
+        auto *preview = dialog.findChild<ui::FlatDxfPreview *>("flatDxfPreview");
+        check(rotate && rotate->isEnabled() && !rotate->icon().isNull() && mirrorX && mirrorY &&
+                  preview && mode && status && folder && mirrorX->isEnabled() &&
+                  mirrorY->isEnabled() && !mirrorX->isChecked() && !mirrorY->isChecked() &&
+                  !mirrorX->icon().isNull() && !mirrorY->icon().isNull(),
+              "DXF mirror controls are missing or active by default");
+
+        int index = 0;
+        const auto verify = [&](bool flipX, bool flipY, int turns = 0) {
+            check(mirrorX->isChecked() == flipX && mirrorY->isChecked() == flipY,
+                  "DXF mirror buttons do not reflect the selected axes");
+            const bool sideways = turns % 2 != 0;
+            const auto mapped = [=](application::PointMm point) {
+                // The outer arc reaches -40 in Y although all vertices are above it.
+                constexpr double left = 10, bottom = -40, width = 100, height = 90;
+                double x = point.x - left, y = point.y - bottom;
+                switch (turns) {
+                case 1:
+                    x = point.y - bottom;
+                    y = width - (point.x - left);
+                    break;
+                case 2:
+                    x = width - x;
+                    y = height - y;
+                    break;
+                case 3:
+                    x = height - (point.y - bottom);
+                    y = point.x - left;
+                    break;
+                }
+                return application::PointMm{left + (flipY ? (sideways ? height : width) - x : x),
+                                            bottom + (flipX ? (sideways ? width : height) - y : y),
+                                            0};
+            };
+            auto expected = std::make_shared<LateBuilder::Snapshot>();
+            expected->data = snapshot->data;
+            auto cut = std::make_shared<application::FlatCutProfile>(*profile);
+            const bool notched = mode->currentIndex() == 3;
+            const auto marks = mode->currentIndex() == 2
+                                   ? dialog.findChild<QSpinBox *>("flatDxfBendMarkCount")->value()
+                                   : 0;
+            if (notched) {
+                const auto diameter =
+                    dialog.findChild<QDoubleSpinBox *>("flatDxfBendNotchDiameter")->value();
+                const auto notch = ui::prepareDxfBendNotches(snapshot->info(), diameter);
+                check(notch.exterior.has_value(), "The DXF mirror fixture cannot fit edge notches");
+                cut->loops.front() = *notch.exterior;
+            }
+            for (auto &loop : cut->loops) {
+                loop.centre = mapped(loop.centre);
+                for (auto &vertex : loop.vertices) {
+                    vertex.point = mapped(vertex.point);
+                    if (flipX != flipY)
+                        vertex.bulge = -vertex.bulge;
+                }
+            }
+            expected->data.cutProfile = cut;
+            auto &axis = expected->data.bends.front();
+            axis.start = mapped(axis.start);
+            axis.end = mapped(axis.end);
+            ui::FlatDxfPreview reference;
+            reference.setPattern(expected);
+            reference.setBends(!notched, Qt::red, marks);
+            check(paths(*preview) == paths(reference) && controller.dxfFlatPattern() == original &&
+                      preview->drawingSize() == (sideways ? QSizeF(90, 100) : QSizeF(100, 90)),
+                  "The DXF preview did not orient the cut contour and the bend together");
+
+            const auto bytes =
+                saveUiExport(dialog, "flatDxfSave", "flatDxfFileDialog",
+                             output.filePath(QStringLiteral("orientation-%1.dxf").arg(index++)));
+            QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            checkExportedCutProfile(expected->data, bytes);
+            const auto marking = dxfGeometryEntities(bytes, QStringLiteral("BEND"));
+            const auto expectedLines = notched ? std::vector<QLineF>{}
+                                       : marks
+                                           ? ui::prepareDxfBendMarks(expected->info()).lines(marks)
+                                           : ui::dxfBendLines(expected->info());
+            checkExportedLines(marking, expectedLines);
+            check(controller.dxfExport() && controller.dxfExport()->mirrorX == flipX &&
+                      controller.dxfExport()->mirrorY == flipY &&
+                      controller.dxfExport()->clockwiseQuarterTurns == turns,
+                  "The recorded DXF orientation did not match the preview");
+            wait([&] { return status->text() == savedStatus; });
+            return bytes;
+        };
+        const auto initialDxf = verify(false, false);
+        controller.saveProject(native(bundle), files);
+        wait([&] { return !controller.hasWork(); });
+        check(controller.saveError().isEmpty(), "Cannot save the original DXF reference");
+
+        const QPointF focus(85, -35);
+        const QPoint wheelPosition = preview->viewport()->rect().center();
+        QWheelEvent zoom(wheelPosition, preview->viewport()->mapToGlobal(wheelPosition), {},
+                         {0, 120 * 9}, Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(preview->viewport(), &zoom);
+        preview->centerOn(focus);
+        const auto zoomed = preview->transform();
+        const auto isFocused = [&](QPointF point) {
+            return preview->transform() == zoomed &&
+                   (preview->mapFromScene(point) - preview->viewport()->rect().center())
+                           .manhattanLength() <= 6;
+        };
+        check(isFocused(focus), "Cannot position the zoomed DXF camera at the reference hole");
+        for (int turns = 1; turns <= 4; ++turns) {
+            rotate->click();
+            check(folder->isVisible() && folder->text() == QStringLiteral("Папка последнего DXF") &&
+                      status->text() != savedStatus,
+                  "Rotating the preview reported the previous orientation as saved");
+            if (turns == 1) {
+                check(isFocused(QPointF(85, 15)), "Rotating lost the zoomed view of the hole");
+                mirrorY->click();
+                check(isFocused(QPointF(25, 15)), "Mirroring lost the zoomed view of the hole");
+                mirrorY->click();
+            }
+            const auto rotated = verify(false, false, turns % 4);
+            if (turns == 1)
+                replacementDxf = rotated;
+            if (turns == 4)
+                check(rotated == initialDxf && isFocused(focus),
+                      "Four quarter turns did not restore the DXF and camera position");
+        }
+        preview->fitDrawing();
+
+        const auto turnHalf = [&] {
+            rotate->click();
+            rotate->click();
+        };
+        const auto mirrorBoth = [&] {
+            mirrorX->click();
+            mirrorY->click();
+        };
+        turnHalf();
+        mirrorBoth();
+        check(status->text() == savedStatus && folder->text() == QStringLiteral("Открыть папку"),
+              "Half a turn and two reflections did not match the original DXF orientation");
+        mirrorBoth();
+        verify(false, false, 2);
+        turnHalf();
+        mirrorBoth();
+        check(status->text() == savedStatus && folder->text() == QStringLiteral("Открыть папку"),
+              "Two reflections did not match the saved half-turn orientation");
+        mirrorBoth();
+        mirrorX->click();
+        check(folder->isVisible() && folder->text() == QStringLiteral("Папка последнего DXF") &&
+                  !status->text().contains(QStringLiteral("DXF сохранён")),
+              "Changing orientation reported the previous DXF as saved for this preview");
+        if (const auto path = qEnvironmentVariable("BENDING_FLAT_SNAPSHOT"); !path.isEmpty()) {
+            QApplication::processEvents();
+            check(dialog.grab().save(path + "-dxf-mirror.png"),
+                  "Cannot capture DXF mirror controls");
+        }
+        verify(true, false);
+        mirrorY->click();
+        verify(true, true);
+        mirrorX->click();
+        verify(false, true);
+        mirrorY->click();
+        verify(false, false);
+        mirrorX->click();
+        rotate->click();
+        for (const int markingMode : {2, 3}) {
+            mode->setCurrentIndex(markingMode);
+            verify(false, true, 1);
+        }
+        mode->setCurrentIndex(1);
+        verify(false, true, 1);
+        if (const auto path = qEnvironmentVariable("BENDING_FLAT_SNAPSHOT"); !path.isEmpty()) {
+            QApplication::processEvents();
+            check(dialog.grab().save(path + "-dxf-rotate.png"),
+                  "Cannot capture the rotated DXF preview");
+        }
+    }
+    ui::FlatDxfDialog reopened(controller, nullptr, bundle, nullptr);
+    reopened.show();
+    const auto *reopenedX = reopened.findChild<QPushButton *>("flatDxfMirrorX");
+    const auto *reopenedY = reopened.findChild<QPushButton *>("flatDxfMirrorY");
+    const auto *reopenedPreview = reopened.findChild<ui::FlatDxfPreview *>("flatDxfPreview");
+    const auto *lastFolder = reopened.findChild<QPushButton *>("flatDxfOpenFolder");
+    check(reopenedX && reopenedY && !reopenedX->isChecked() && !reopenedY->isChecked() &&
+              reopenedPreview && reopenedPreview->drawingSize() == QSizeF(100, 90) && lastFolder &&
+              lastFolder->isVisible() &&
+              lastFolder->text() == QStringLiteral("Папка последнего DXF"),
+          "Reopening DXF reused the previous orientation or lost its saved file reference");
+    reopened.close();
+
+    ui::ImportController savedController(files, [](auto, auto) { return QString{}; });
+    savedController.open(native(bundle));
+    wait([&] { return !savedController.hasWork(); });
+    check(savedController.dxfExport() && savedController.dxfExport()->path == native(initialPath),
+          "The project lost the original DXF reference");
+    {
+        ui::FlatDxfDialog recorded(savedController, nullptr, bundle, nullptr);
+        recorded.show();
+        const auto *status = recorded.findChild<QLabel *>("flatDxfStatus");
+        check(status, "The restored DXF dialog has no status");
+        wait([&] { return status->text() == savedStatus; });
+        check(!replacementDxf.isEmpty() && replacementDxf != readDxfTestFile(initialPath),
+              "The replacement DXF is not rotated");
+        QSaveFile replacement(initialPath);
+        check(replacement.open(QIODevice::WriteOnly) &&
+                  replacement.write(replacementDxf) == replacementDxf.size() &&
+                  replacement.commit(),
+              "Cannot replace the previously saved DXF");
+        wait([&] { return status->text() == changedStatus; });
+    }
+    savedController.closeDocument();
+    savedController.open(native(bundle));
+    wait([&] { return !savedController.hasWork(); });
+    ui::FlatDxfDialog afterReplacement(savedController, nullptr, bundle, nullptr);
+    afterReplacement.show();
+    const auto *staleStatus = afterReplacement.findChild<QLabel *>("flatDxfStatus");
+    const auto *staleFolder = afterReplacement.findChild<QPushButton *>("flatDxfOpenFolder");
+    check(staleStatus && staleStatus->text() != savedStatus && staleFolder &&
+              staleFolder->isVisible(),
+          "Reopening the project trusted the replaced DXF or discarded the reference");
+    wait([&] { return staleStatus->text() == changedStatus; });
+}
+
 void checkCrossBendSample(const std::shared_ptr<project::ProjectFiles> &files, const QString &path,
                           const QDir &output, bool hanTable) {
     ui::MainWindow window({"test", "test"}, files, files,
@@ -3406,11 +3932,11 @@ void checkCrossBendSample(const std::shared_ptr<project::ProjectFiles> &files, c
             step->trigger();
             auto *picker = window.findChild<QFileDialog *>("stepModelFileDialog");
             check(picker && picker->isVisible(), "Cannot open the STEP save dialog");
-            const auto path = output.filePath(name + suffix + QStringLiteral(".step"));
-            picker->selectFile(path);
-            wait([&] { return picker->selectedFiles().value(0) == path; });
+            const auto stepDestination = output.filePath(name + suffix + QStringLiteral(".step"));
+            picker->selectFile(stepDestination);
+            wait([&] { return picker->selectedFiles().value(0) == stepDestination; });
             QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
-            QFile saved(path);
+            QFile saved(stepDestination);
             check(saved.open(QIODevice::ReadOnly) &&
                       saved.readAll().toStdString() == document.sourceStep(),
                   "The exported STEP differs from the checked geometry");
@@ -3758,6 +4284,10 @@ int main(int argc, char **argv) {
             checkBendRadiusWorkflow(files, radiusExample, false);
             return 0;
         }
+        checkDxfMirroring(files);
+        if (app.arguments().contains(QStringLiteral("--dxf-mirror-only")))
+            return 0;
+        checkRememberedDxfMarking(files);
         checkDxfNotches();
         checkDxfMeasurements();
         checkSketchExtensionPreview();
@@ -3799,6 +4329,7 @@ int main(int argc, char **argv) {
         window.resize(1280, 850);
         window.show();
         checkPlanarDxf(window);
+        window.importController().closeDocument();
         ui::preferences()->setValue("flatDxf/bendLayer", QStringLiteral("BENDING"));
         window.setFlatPatternBuilder(builder);
         const auto sample =
@@ -3818,6 +4349,16 @@ int main(int argc, char **argv) {
                   !window.findChild<QPushButton *>("partInputContinue")->isEnabled(),
               "New part silently selected a material or modified the session");
         material->setCurrentIndex(1);
+        auto *initialGrade = window.findChild<QComboBox *>("partMaterialGrade");
+        const auto firstGrade = QStringLiteral("Ст-3");
+        const auto secondGrade = QStringLiteral("09Г2С");
+        check(initialGrade && initialGrade->currentIndex() == 0 &&
+                  initialGrade->findData(firstGrade) > 0 &&
+                  initialGrade->findData(secondGrade) > 0 &&
+                  initialGrade->findData(QStringLiteral("AISI-304")) < 0,
+              "Part inputs did not offer optional grades from the selected category");
+        initialGrade->setCurrentIndex(initialGrade->findData(firstGrade));
+        window.findChild<QSpinBox *>("partQuantity")->setValue(12);
         window.findChild<QPushButton *>("partInputContinue")->click();
         QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         check(c.session().modified() &&
@@ -4085,7 +4626,74 @@ int main(int argc, char **argv) {
                   !pdfPicker->testOption(QFileDialog::DontUseNativeDialog) &&
                   !dxfPicker->testOption(QFileDialog::DontUseNativeDialog),
               "Save pickers did not use native, preview-scoped dialogs");
+        auto *pdfQuantity = pdfDialog->findChild<QSpinBox *>("drawingQuantity");
+        auto *pdfGrade = pdfDialog->findChild<QComboBox *>("drawingMaterialChoices");
+        check(
+            pdfQuantity && pdfQuantity->value() == 12 && pdfGrade &&
+                pdfGrade->currentText() == firstGrade &&
+                dxfPicker->selectedFiles().value(0).endsWith(QStringLiteral(" (Ст-3) — 12 шт.dxf")),
+            "Initial grade and quantity did not reach both export dialogs");
         pdfPicker->reject();
+        pdfQuantity->setValue(20);
+        QTemporaryDir quantityOutput;
+        const auto staleQuantity = quantityOutput.filePath("stale-quantity.dxf");
+        dxfPicker->selectFile(staleQuantity);
+        wait([&] { return dxfPicker->selectedFiles().value(0) == staleQuantity; });
+        QMetaObject::invokeMethod(dxfPicker, "accept", Qt::DirectConnection);
+        check(!QFileInfo::exists(staleQuantity) && c.session().partQuantity() == 20 &&
+                  dxfDialog->findChild<QLabel *>("flatDxfStatus")
+                      ->text()
+                      .contains(QStringLiteral("Количество изменилось")),
+              "A DXF picker with stale quantity could still write the file");
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        const auto drawingWithQuantity = c.drawing();
+        const auto geometryRevision = c.session().editRevision();
+        saveDxf->click();
+        dxfPicker = dxfDialog->findChild<QFileDialog *>("flatDxfFileDialog");
+        check(dxfPicker != nullptr && pdfGrade->findText(secondGrade) > 0,
+              "Cannot verify a grade change with a DXF save pending");
+        pdfGrade->setCurrentIndex(pdfGrade->findText(secondGrade));
+        const auto staleGradePath = quantityOutput.filePath("stale-grade.dxf");
+        dxfPicker->selectFile(staleGradePath);
+        wait([&] { return dxfPicker->selectedFiles().value(0) == staleGradePath; });
+        QMetaObject::invokeMethod(dxfPicker, "accept", Qt::DirectConnection);
+        check(!QFileInfo::exists(staleGradePath) &&
+                  dxfDialog->findChild<QLabel *>("flatDxfStatus")
+                      ->text()
+                      .contains(QStringLiteral("Марка изменилась")),
+              "A DXF picker with a stale grade could still write the file");
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        auto *quantityForm = new ui::PartInputDialog(c, &window);
+        quantityForm->show();
+        auto *partQuantity = quantityForm->findChild<QSpinBox *>("partQuantity");
+        auto *partGrade = quantityForm->findChild<QComboBox *>("partMaterialGrade");
+        check(partQuantity && partQuantity->value() == 20 && partGrade &&
+                  partGrade->currentData().toString() == secondGrade,
+              "Part inputs did not load grade and quantity from PDF");
+        partGrade->setCurrentIndex(partGrade->findData(firstGrade));
+        partQuantity->setValue(35);
+        quantityForm->findChild<QPushButton *>("partInputContinue")->click();
+        wait([&] { return pdfQuantity->value() == 35 && pdfGrade->currentText() == firstGrade; });
+        saveDxf->click();
+        dxfPicker = dxfDialog->findChild<QFileDialog *>("flatDxfFileDialog");
+        check(dxfPicker &&
+                  dxfPicker->selectedFiles().value(0).endsWith(
+                      QStringLiteral(" (Ст-3) — 35 шт.dxf")) &&
+                  c.session().editRevision() == geometryRevision && c.flatPattern() == first &&
+                  c.drawing() == drawingWithQuantity,
+              "Revising part requisites did not update DXF or rebuilt part geometry");
+        dxfPicker->reject();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        pdfQuantity->findChild<QLineEdit *>()->clear();
+        pdfQuantity->interpretText();
+        pdfGrade->setCurrentIndex(0);
+        saveDxf->click();
+        dxfPicker = dxfDialog->findChild<QFileDialog *>("flatDxfFileDialog");
+        check(dxfPicker && c.session().partQuantity() == 0 &&
+                  c.session().partMaterialGrade().empty() &&
+                  dxfPicker->selectedFiles().value(0).endsWith(
+                      QStringLiteral(" — развёртка 6 мм.dxf")),
+              "Cleared grade or quantity remained in the DXF filename");
         dxfPicker->reject();
         pdfDialog->reject();
         QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
@@ -4148,9 +4756,27 @@ int main(int argc, char **argv) {
                   !dxf.contains("\nTEXT\n"),
               "DXF units or cut/bend separation is incorrect");
         ui::rememberFlatDxfDirectory(dxfPath);
-        check(ui::suggestedFlatDxfPath(QStringLiteral("/missing/01.23 Деталь.step")) ==
-                  QFileInfo(dxfPath).dir().filePath(QStringLiteral("01.23 Деталь — развёртка.dxf")),
-              "DXF filename did not use the STEP basename or last export folder");
+        const auto modelPath = QStringLiteral("/missing/01.23 Деталь.step");
+        const auto exportFolder = QFileInfo(dxfPath).dir();
+        check(
+            ui::suggestedFlatDxfPath(modelPath) ==
+                    exportFolder.filePath(QStringLiteral("01.23 Деталь — развёртка.dxf")) &&
+                ui::suggestedFlatDxfPath(modelPath, 2.5) ==
+                    exportFolder.filePath(QStringLiteral("01.23 Деталь — развёртка 2,5 мм.dxf")) &&
+                ui::suggestedFlatDxfPath(modelPath, 2.375) ==
+                    exportFolder.filePath(QStringLiteral("01.23 Деталь — развёртка 2,375 мм.dxf")),
+            "DXF filename lost the STEP basename, last export folder or thickness precision");
+        const auto longModelName = QString(120, QChar(0x0411)) + QStringLiteral(".step");
+        const QFileInfo longDxfPath(
+            ui::suggestedFlatDxfPath(longModelName, 2.5, 20, QStringLiteral("08/пс")));
+        const auto longDxfName = longDxfPath.fileName();
+        check(longDxfPath.dir() == exportFolder && longDxfName.toUtf8().size() <= 255 &&
+                  longDxfName.endsWith(QStringLiteral(" — развёртка 2,5 мм (08_пс) — 20 шт.dxf")),
+              "A long STEP name or a grade with a separator broke the DXF path");
+        check(ui::flatDxfSubdirectory(2.5, QStringLiteral("08/пс")) ==
+                      QStringLiteral("2,5 мм (08_пс)") &&
+                  ui::flatDxfSubdirectory({}, QStringLiteral("08/пс")).isEmpty(),
+              "A DXF folder had an unsafe name or used a grade without a thickness");
         auto invalid = first->info();
         invalid.cutProfile.reset();
         exported.close();
@@ -4515,6 +5141,7 @@ int main(int argc, char **argv) {
         liveSave = liveDxf->findChild<QPushButton *>("flatDxfSave");
         openDxfFolder = liveDxf->findChild<QPushButton *>("flatDxfOpenFolder");
         auto *liveStatus = liveDxf->findChild<QLabel *>("flatDxfStatus");
+        wait([&] { return liveStatus->text() == QStringLiteral("DXF сохранён."); });
         check(openDxfFolder->isVisible() &&
                   openDxfFolder->toolTip() == QDir::toNativeSeparators(newPath) &&
                   liveStatus->text() == QStringLiteral("DXF сохранён.") &&
@@ -4642,6 +5269,7 @@ int main(int argc, char **argv) {
         liveSave = liveDxf->findChild<QPushButton *>("flatDxfSave");
         openDxfFolder = liveDxf->findChild<QPushButton *>("flatDxfOpenFolder");
         liveStatus = liveDxf->findChild<QLabel *>("flatDxfStatus");
+        wait([&] { return liveStatus->text() == QStringLiteral("DXF сохранён."); });
         check(openDxfFolder->isVisible() &&
                   liveDxf->findChild<QComboBox *>("flatDxfBendMode")->currentIndex() ==
                       chosenMode &&
@@ -4681,9 +5309,11 @@ int main(int argc, char **argv) {
         check(liveDxf && liveDxf->isVisible(), "Cannot reopen DXF after deleting the export");
         liveSave = liveDxf->findChild<QPushButton *>("flatDxfSave");
         openDxfFolder = liveDxf->findChild<QPushButton *>("flatDxfOpenFolder");
-        check(liveSave->isEnabled() && liveDxf->findChild<QLabel *>("flatDxfStatus")->text() ==
-                                           QStringLiteral("Сохранённый DXF не найден."),
-              "Reopening DXF reported a missing file as saved or prevented re-export");
+        wait([&] {
+            return liveDxf->findChild<QLabel *>("flatDxfStatus")->text() ==
+                   QStringLiteral("Сохранённый DXF не найден.");
+        });
+        check(liveSave->isEnabled(), "A missing saved DXF prevented re-export");
         check(c.setUnfoldSettings({core::SheetMaterial::MildSteel, .43, 1}) &&
                   !c.dxfFlatPattern() && !c.dxfExport() && !liveSave->isEnabled(),
               "Changing K left a saved DXF available");

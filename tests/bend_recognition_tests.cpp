@@ -17,6 +17,7 @@
 #include <STEPControl_Controller.hxx>
 #include <STEPControl_Writer.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
 
 #include <chrono>
 #include <cstdlib>
@@ -248,6 +249,22 @@ void testSplineRails() {
             "Spline refinement accepted a real deviation beyond its local tolerance");
 }
 
+void testSteppedEnd() {
+    // Trim half of the cylindrical sector to leave an axial edge between
+    // the two transverse caps. The radial cut face crosses the bend axis.
+    const gp_Ax2 cutterAxes(gp_Pnt(0, 0, -1), gp_Dir(0, 0, 1), gp_Dir(1, 1, 0));
+    const auto cutter = BRepPrimAPI_MakeBox(cutterAxes, 45, 45, 7).Shape();
+    const auto shape = BRepAlgoAPI_Cut(fixtures::bentStrip(), cutter).Shape();
+    require(BRepCheck_Analyzer(shape).IsValid(), "Stepped-end fixture is invalid");
+    const auto analysis = cad::recognizeBends(shape, 1.e-7, {});
+    require(analysis.bends.size() == 1, "The axial step hid the complete bend");
+    const auto &bend = analysis.bends.front();
+    require(bend.trimmedEnds, "The stepped end was categorized as a normal end");
+    requireNear(bend.angleRadians, std::numbers::pi / 2, 1.e-5, "Wrong stepped bend angle");
+    requireNear(bend.lengthMm, 80., 1.e-5, "Wrong stepped bend length");
+    requireNear(bend.minimumStraightLengthMm, 74., 1.e-5, "Wrong stepped bend core length");
+}
+
 void testToleranceBounds() {
     // A tolerant BRep must not widen the analytic matching or the downstream
     // collision budget beyond the already supported 0.01 mm comparisons.
@@ -304,6 +321,7 @@ int main() {
         test(temporary.path);
         testInteriorContours(temporary.path);
         testSplineRails();
+        testSteppedEnd();
         testToleranceBounds();
         if (const auto *path = std::getenv("BENDING_RECOGNITION_STEP")) {
             const auto document = read(path);

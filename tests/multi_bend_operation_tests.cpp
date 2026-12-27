@@ -83,9 +83,33 @@ void checkBoundaryMembership() {
                 lookup.membership({0, -.002, 2}, {}) == 0 &&
                 lookup.membership({100, 100, 100}, {}) == 0,
             "Boundary fallback exceeded its prepared tolerance");
+    require(lookup.excludeDistant({.002, 0, 2}, 3, {}) == 2 &&
+                lookup.excludeDistant({1.998, 0, 2}, 6, {}) == 2,
+            "Fuzzy rail candidates survived exact distance comparison");
+    require(lookup.excludeDistant({0, 1, 2}, 3, {}) == 3 &&
+                lookup.excludeDistant({2, 1, 2}, 6, {}) == 6 &&
+                lookup.excludeDistant({0, 1, 2}, 2, {}) == 2,
+            "Exact refinement discarded a real shared owner or added a candidate");
+    require(lookup.excludeDistant({100, 100, 100}, 7, {}) == 0,
+            "Refinement kept a region outside the exact tolerance");
+    gp_Trsf rotation;
+    rotation.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), std::numbers::pi / 4);
+    const TopLoc_Location location(rotation);
+    const std::array<TopoDS_Shape, 3> rotated{bodies[0].Moved(location), bodies[1].Moved(location),
+                                              bodies[2].Moved(location)};
+    cad::SkinBoundaryLookup overlappingBounds(rotated, .001);
+    const auto nearRail = gp_Pnt(.002, .5, 2).Transformed(rotation);
+    require(overlappingBounds.excludeDistant(nearRail, 3, {}) == 2,
+            "Overlapping bounds hid an exactly distant candidate");
+    TopoDS_Compound empty;
+    BRep_Builder{}.MakeCompound(empty);
+    cad::SkinBoundaryLookup incomplete({bodies[0], bodies[1], empty}, .001);
+    require(incomplete.excludeDistant({.002, 0, 2}, 7, {}) == 7,
+            "Unavailable exact distance reassigned ownership");
     std::stop_source stop;
     stop.request_stop();
-    require(lookup.membership({0, 1, 2}, stop.get_token()) == 0,
+    require(lookup.membership({0, 1, 2}, stop.get_token()) == 0 &&
+                lookup.excludeDistant({0, 1, 2}, 3, stop.get_token()) == 0,
             "Cancelled boundary fallback returned partial memberships");
 }
 // An open cut-out in one flange contains a rigid return attached to the other

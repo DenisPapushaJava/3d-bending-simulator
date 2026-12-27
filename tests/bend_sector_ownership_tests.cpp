@@ -1,5 +1,6 @@
 #include "BendOperation.h"
 #include "BendSectorOwnership.h"
+#include "ShapeVolumeDifference.h"
 #include "SheetGeometry.h"
 #include "TrayFixtures.h"
 #include "TrimmedBend.h"
@@ -12,10 +13,14 @@
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepTools.hxx>
 #include <BRepTools_WireExplorer.hxx>
 #include <BRep_Builder.hxx>
+#include <Geom2dConvert.hxx>
+#include <Geom2d_BSplineCurve.hxx>
 #include <Geom2d_Curve.hxx>
+#include <Geom2d_TrimmedCurve.hxx>
 #include <STEPControl_Writer.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
@@ -93,6 +98,40 @@ void ownershipChecks() {
     require(!cad::ownedBendSector(source, envelope, anchors, 1e-4, cancelled.get_token()),
             "Cancelled ownership selection published a sector");
 }
+void transverseCylinderCapChecks() {
+    const auto envelope = fixtures::bentStrip(2, 2, std::numbers::pi / 2, 40, false);
+    const auto strip = fixtures::bentStrip(2, 2, std::numbers::pi / 2, 40);
+    constexpr double tolerance = 1.e-4;
+    for (const bool transverse : {true, false}) {
+        const auto axis = gp_Dir(1., 0., transverse ? 0. : .2);
+        const auto cutter = BRepPrimAPI_MakeCylinder(
+                                gp_Ax2(gp_Pnt(-10., 2., -1.), axis, gp_Dir(0., 0., -1.)), 5., 20.)
+                                .Shape();
+        const auto source = BRepAlgoAPI_Cut(strip, cutter).Shape();
+        require(BRepCheck_Analyzer(source).IsValid(), "Invalid cylindrical cap fixture");
+        std::vector<TopoDS_Face> bendSkins;
+        for (TopExp_Explorer faces(source, TopAbs_FACE); faces.More(); faces.Next()) {
+            const auto face = TopoDS::Face(faces.Current());
+            const BRepAdaptor_Surface surface(face);
+            if (surface.GetType() == GeomAbs_Cylinder &&
+                surface.Cylinder().Axis().Direction().IsParallel(gp_Dir(0., 0., 1.), 1.e-7))
+                bendSkins.push_back(face);
+        }
+        require(bendSkins.size() == 2, "Fixture lost the original coaxial bend skins");
+        TopTools_IndexedDataMapOfShapeListOfShape adjacent;
+        TopExp::MapShapesAndAncestors(source, TopAbs_EDGE, TopAbs_FACE, adjacent);
+        const auto rebuilt = cad::sectorFromSourceCaps(adjacent, envelope,
+                                                       {bendSkins[0], bendSkins[1]}, tolerance, {});
+        if (transverse) {
+            const auto reference = BRepAlgoAPI_Cut(envelope, cutter).Shape();
+            require(!rebuilt.IsNull() &&
+                        cad::sameVolumeWithin(reference, rebuilt, tolerance, 1.e-7, {}),
+                    "Transverse cylindrical cap did not retain the complete source sector");
+        } else {
+            require(rebuilt.IsNull(), "An oblique cylinder alone qualified as a source cap");
+        }
+    }
+}
 void vertexUncertaintyCheck() {
     const auto source = fixtures::bentStrip(2, 2, std::numbers::pi / 2, 40, false);
     const auto anchor = skins(source)[0];
@@ -141,6 +180,64 @@ void vertexUncertaintyCheck() {
     std::ostringstream after;
     BRepTools::Write(source, after);
     require(before.str() == after.str(), "Mapping changed source uncertainty or pcurves");
+}
+void planarBoundaryClosureCheck() {
+    constexpr double gap = 4.e-6, localTolerance = 1.e-5, tolerance = 1.e-4;
+    const auto source = fixtures::bentStrip(2, 2, std::numbers::pi / 2, 40, false);
+    const auto faces = skins(source);
+    const auto inner = BRepAdaptor_Surface(faces[0]).Cylinder().Radius() <
+                               BRepAdaptor_Surface(faces[1]).Cylinder().Radius()
+                           ? faces[0]
+                           : faces[1];
+    BRepTools_WireExplorer firstUse(BRepTools::OuterWire(inner), inner);
+    require(firstUse.More(), "Empty closure fixture");
+    auto edge = firstUse.Current();
+    double first, last;
+    const auto curve = BRep_Tool::CurveOnSurface(edge, inner, first, last);
+    auto adjusted = Geom2dConvert::CurveToBSplineCurve(new Geom2d_TrimmedCurve(curve, first, last));
+    const auto endpoint = edge.Orientation() == TopAbs_REVERSED ? adjusted->NbPoles() : 1;
+    // Leave the whole chain connectable while making its final join need the
+    // uncertainty of the shared source vertex.
+    adjusted->SetPole(endpoint, adjusted->Pole(endpoint).Translated(gp_Vec2d(0, gap)));
+    BRep_Builder builder;
+    builder.UpdateEdge(edge, adjusted, inner, localTolerance);
+    builder.UpdateVertex(TopExp::FirstVertex(edge, true), localTolerance);
+    require(BRepCheck_Analyzer(source).IsValid(), "Invalid one-gap fixture");
+
+    const auto flatten = [](gp_Pnt p) {
+        return gp_Pnt(3 * std::atan2(p.Y(), p.X()), p.Z(), std::hypot(p.X(), p.Y()) - 2);
+    };
+    TopoDS_Face patch;
+    const auto mapped = cad::mapTrimmedBend(source, flatten, 0., tolerance, &patch);
+    require(BRepCheck_Analyzer(mapped).IsValid() && !patch.IsNull() &&
+                BRepCheck_Analyzer(patch).IsValid(),
+            "Valid flat sector published an open inner patch");
+
+    bool rejected = false;
+    try {
+        (void)cad::mapTrimmedBend(source, flatten, 0., 1.e-6);
+    } catch (const cad::TrimmedBendError &) {
+        rejected = true;
+    }
+    require(rejected, "Flat boundary joined across the comparison tolerance");
+
+    // The same endpoint discrepancy can reverse a cylinder wire during forming.
+    const cad::TrimmedBendMotion motion(source, tolerance, {});
+    for (const double progress : {.0625, .5, 1.}) {
+        const auto step = motion.map(
+            [progress](gp_Pnt p) {
+                const double angle = std::atan2(p.Y(), p.X()) * progress;
+                const double radius = 3. / progress + std::hypot(p.X(), p.Y()) - 3.;
+                return gp_Pnt(radius * std::cos(angle), radius * std::sin(angle), p.Z());
+            },
+            progress);
+        require(step.ShapeType() == TopAbs_SOLID && BRepCheck_Analyzer(step).IsValid() &&
+                    std::abs(volume(step) - volume(source)) < 1.e-3,
+                "Prepared forming changed validity or material at the cap-to-rail junction");
+        if (progress == 1.)
+            require(cad::sameVolumeWithin(source, step, tolerance, 1.e-3, {}),
+                    "Orientation repair changed material at the folded endpoint");
+    }
 }
 TopoDS_Shape miteredSide(gp_Pnt origin, gp_Vec axis, gp_Vec outward, double length) {
     constexpr double gap = .2;
@@ -276,7 +373,9 @@ int main() {
     int status = 0;
     try {
         ownershipChecks();
+        transverseCylinderCapChecks();
         vertexUncertaintyCheck();
+        planarBoundaryClosureCheck();
         cornerCaptureCheck();
         trayChecks(folder / "mitered.step");
         gp_Trsf rotate;

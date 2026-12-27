@@ -138,6 +138,8 @@ TopoDS_Shape sectorFromSourceCaps(const TopTools_IndexedDataMapOfShapeListOfShap
                                   const TopoDS_Shape &envelope,
                                   const std::array<TopoDS_Face, 2> &skins, double tolerance,
                                   std::stop_token stop) {
+    if (stop.stop_requested() || envelope.IsNull() || !validSkins(skins, tolerance))
+        return {};
     const auto neighbours = [&](const TopoDS_Face &skin) {
         TopTools_IndexedMapOfShape faces;
         for (TopExp_Explorer e(skin, TopAbs_EDGE); e.More(); e.Next())
@@ -151,11 +153,17 @@ TopoDS_Shape sectorFromSourceCaps(const TopTools_IndexedDataMapOfShapeListOfShap
     for (int i = 1; i <= inner.Extent(); ++i)
         if (outer.Contains(inner(i)))
             caps.push_back(TopoDS::Face(inner(i)));
-    // A cut can be split into several original faces even though both
-    // wall interfaces remain the same four-edge planar closures.
-    if (caps.size() < 2 || caps.size() > 4 ||
-        std::none_of(caps.begin(), caps.end(), [](const auto &cap) {
-            return BRepAdaptor_Surface(cap, false).GetType() == GeomAbs_BSplineSurface;
+    // Both skins share an edge with each source cap. The cut may span
+    // several faces while the wall interfaces still close with four edges.
+    constexpr std::size_t maximumSourceCaps = 12;
+    constexpr double angularTolerance = 1.e-5;
+    const auto bendAxis = BRepAdaptor_Surface(skins[0], false).Cylinder().Axis().Direction();
+    if (caps.size() < 2 || caps.size() > maximumSourceCaps ||
+        std::none_of(caps.begin(), caps.end(), [&](const auto &cap) {
+            const BRepAdaptor_Surface surface(cap, false);
+            return surface.GetType() == GeomAbs_BSplineSurface ||
+                   (surface.GetType() == GeomAbs_Cylinder &&
+                    surface.Cylinder().Axis().Direction().IsNormal(bendAxis, angularTolerance));
         }))
         return {};
 

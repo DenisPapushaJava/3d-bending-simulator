@@ -33,17 +33,21 @@
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepClass_FaceClassifier.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepGProp.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
+#include <ElSLib.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <GProp_GProps.hxx>
 #include <Geom_TrimmedCurve.hxx>
 #include <Poly_Triangulation.hxx>
+#include <Precision.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
@@ -60,6 +64,7 @@
 #include <cmath>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -105,6 +110,66 @@ IntrinsicSectionKey intrinsicKey(const FrameBasis &basis, const simulation::Bend
 }
 gp_Pnt sectionPoint(const FrameBasis &basis, simulation::Point2Mm p) {
     return basis.origin.Translated(basis.x * p.x + basis.y * p.y);
+}
+bool nearTrimmedAnalyticFace(const TopoDS_Shape &shape, const gp_Pnt &sample, double radius,
+                             std::stop_token stop) {
+    const double squaredRadius = radius * radius;
+    for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+        if (stop.stop_requested())
+            return false;
+        const auto face = TopoDS::Face(it.Current());
+        const BRepAdaptor_Surface surface(face, false);
+        const auto strictlyInside = [&](double u, double v) {
+            return BRepClass_FaceClassifier(face, gp_Pnt2d(u, v), Precision::Confusion()).State() ==
+                   TopAbs_IN;
+        };
+        double u, v;
+        if (surface.GetType() == GeomAbs_Plane) {
+            const auto plane = surface.Plane();
+            ElSLib::Parameters(plane, sample, u, v);
+            if (sample.SquareDistance(ElSLib::Value(u, v, plane)) < squaredRadius &&
+                strictlyInside(u, v))
+                return true;
+        } else if (surface.GetType() == GeomAbs_Cylinder) {
+            const auto cylinder = surface.Cylinder();
+            ElSLib::Parameters(cylinder, sample, u, v);
+            if (!(sample.SquareDistance(ElSLib::Value(u, v, cylinder)) < squaredRadius))
+                continue;
+            double firstU, lastU, firstV, lastV;
+            BRepTools::UVBounds(face, firstU, lastU, firstV, lastV);
+            if (!std::isfinite(firstU) || !std::isfinite(lastU))
+                continue;
+            constexpr double period = 2 * std::numbers::pi;
+            const double mid = std::midpoint(firstU, lastU);
+            const double branch = u + period * std::round((mid - u) / period);
+            if (strictlyInside(branch, v))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool hasFormingPunchWitness(const TopoDS_Shape &sector, const TopoDS_Shape &punch, double tipY,
+                            double length, double tolerance, std::stop_token stop) {
+    if (!std::isfinite(tipY) || !std::isfinite(length) || length <= Precision::Confusion() ||
+        !std::isfinite(tolerance) || tolerance <= 4 * Precision::Confusion())
+        return false;
+    // Both witnesses lie on actual trimmed faces. Their separation is at most
+    // twice their distance from the same probe by the triangle inequality.
+    try {
+        // A small lateral probe can find an interior point beside a sharp tip.
+        for (const double x : {0., tolerance / 16., -tolerance / 16.}) {
+            for (const double fraction : {0.5, 0.25, 0.75}) {
+                const gp_Pnt sample(x, tipY, length * fraction);
+                if (nearTrimmedAnalyticFace(sector, sample, tolerance / 4, stop) &&
+                    nearTrimmedAnalyticFace(punch, sample, tolerance / 4, stop))
+                    return true;
+            }
+        }
+    } catch (const Standard_Failure &) {
+        // Unclassifiable surfaces use the original exact distance.
+    }
+    return false;
 }
 // Work on a deep copy: even meshing must never update the imported topology.
 TopoDS_Shape visibleSource(const TopoDS_Shape &source) {
@@ -431,6 +496,7 @@ WholePartSkin prepareWholePartSkin(const TopoDS_Shape &source,
     constexpr std::size_t maximumMemoizedNodes = 16384;
     std::map<std::array<double, 3>, unsigned> memberships;
     std::map<std::array<double, 3>, unsigned> boundaryMemberships;
+    std::map<std::pair<std::array<double, 3>, unsigned>, unsigned> narrowedMemberships;
     std::optional<SkinBoundaryLookup> boundaryLookup;
     // The intermediate mesh may contain seams from several remapped bend zones.
     // The exact distance criterion and the imported-skin budget stay unchanged.
@@ -487,7 +553,8 @@ WholePartSkin prepareWholePartSkin(const TopoDS_Shape &source,
                         boundary != boundaryMemberships.end()) {
                         regions = boundary->second;
                     } else {
-                        if (boundaryMemberships.size() >= maximumBoundaryQueries)
+                        if (boundaryMemberships.size() + narrowedMemberships.size() >=
+                            maximumBoundaryQueries)
                             throw std::runtime_error("Source skin boundary-query budget exceeded");
                         if (!boundaryLookup)
                             boundaryLookup.emplace(bodies, tolerance);
@@ -508,9 +575,7 @@ WholePartSkin prepareWholePartSkin(const TopoDS_Shape &source,
                     ++votes[r];
             skin.nodes.push_back({point, regions});
         }
-        skin.region =
-            static_cast<std::size_t>(std::max_element(votes.begin(), votes.end()) - votes.begin());
-        const bool conflict = std::any_of(skin.nodes.begin(), skin.nodes.end(), [&](const auto &n) {
+        const auto mappingConflict = [&](const SkinNode &n) {
             if (std::has_single_bit(n.regions))
                 return false;
             std::optional<gp_Pnt> mapped;
@@ -523,7 +588,65 @@ WholePartSkin prepareWholePartSkin(const TopoDS_Shape &source,
                 mapped = next;
             }
             return false;
-        });
+        };
+        bool conflict = std::ranges::any_of(skin.nodes, mappingConflict);
+        if (conflict && remappedRouteSkin) {
+            // The broad ON classifier can include a different body across a narrow cap or rail.
+            for (auto &node : skin.nodes) {
+                if (stop.stop_requested())
+                    return {};
+                if (!mappingConflict(node))
+                    continue;
+                const auto key = std::pair{
+                    std::array{node.point.X(), node.point.Y(), node.point.Z()}, node.regions};
+                auto refined = narrowedMemberships.find(key);
+                if (refined == narrowedMemberships.end()) {
+                    if (boundaryMemberships.size() + narrowedMemberships.size() >=
+                        maximumBoundaryQueries)
+                        continue;
+                    unsigned outside = 0;
+                    for (std::size_t r = 0; r < bodies.size(); ++r) {
+                        if (!(node.regions & (1u << r)))
+                            continue;
+                        const bool outsideRegion =
+                            std::ranges::all_of(classifiers[r], [&](auto &entry) {
+                                if (stop.stop_requested())
+                                    return false;
+                                if (entry.bounds && entry.bounds->IsOut(node.point))
+                                    return true;
+                                try {
+                                    entry.classifier->Perform(node.point, tolerance);
+                                    return entry.classifier->State() == TopAbs_OUT;
+                                } catch (const Standard_Failure &) {
+                                    return false;
+                                }
+                            });
+                        if (outsideRegion)
+                            outside |= 1u << r;
+                    }
+                    auto nearby = node.regions & ~outside;
+                    if (outside) {
+                        // Distance to a compound's shell alone cannot exclude an interior point.
+                        if (!boundaryLookup)
+                            boundaryLookup.emplace(bodies, tolerance);
+                        nearby |= boundaryLookup->excludeDistant(node.point, outside, stop);
+                    }
+                    refined = narrowedMemberships.emplace(key, nearby).first;
+                }
+                if (!refined->second)
+                    continue;
+                const auto distant = node.regions & ~refined->second;
+                for (std::size_t r = 0; r < bodies.size(); ++r)
+                    if (distant & (1u << r))
+                        --votes[r];
+                node.regions = refined->second;
+            }
+            if (stop.stop_requested())
+                return {};
+            conflict = std::ranges::any_of(skin.nodes, mappingConflict);
+        }
+        skin.region =
+            static_cast<std::size_t>(std::max_element(votes.begin(), votes.end()) - votes.begin());
         if (conflict) {
             if (!ownerBoxes) {
                 ownerBoxes.emplace();
@@ -691,6 +814,29 @@ TopoDS_Shape prism(const std::vector<gp_Pnt> &points, const gp_Vec &extrusion) {
     }
     return BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(wire.Wire()).Face(), extrusion).Shape();
 }
+TopoDS_Shape makeSectionSector(const simulation::SingleBend &model, const FrameBasis &basis,
+                               const simulation::BendSection &state) {
+    const auto position = [&](simulation::Point2Mm p) { return sectionPoint(basis, p); };
+    const auto extrusion = basis.z * model.widthMm;
+    if (state.angleRadians == 0.0)
+        return prism({position(state.innerArc[0]), position(state.outerArc[0]),
+                      position(state.outerArc[2]), position(state.innerArc[2])},
+                     extrusion);
+    const auto arc = [&](const auto &points) {
+        return BRepBuilderAPI_MakeEdge(
+                   GC_MakeArcOfCircle(position(points[0]), position(points[1]), position(points[2]))
+                       .Value())
+            .Edge();
+    };
+    BRepBuilderAPI_MakeWire wire;
+    wire.Add(
+        BRepBuilderAPI_MakeEdge(position(state.innerArc[0]), position(state.outerArc[0])).Edge());
+    wire.Add(arc(state.outerArc));
+    wire.Add(
+        BRepBuilderAPI_MakeEdge(position(state.outerArc[2]), position(state.innerArc[2])).Edge());
+    wire.Add(TopoDS::Edge(arc(state.innerArc).Reversed()));
+    return BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(wire.Wire()).Face(), extrusion).Shape();
+}
 PreviewFrame makeSectionFrame(const simulation::SingleBend &model, const FrameBasis &basis,
                               const simulation::BendSection &state, bool withEnvelopes = true) {
     const auto position = [&](simulation::Point2Mm p) {
@@ -719,31 +865,9 @@ PreviewFrame makeSectionFrame(const simulation::SingleBend &model, const FrameBa
     if (withEnvelopes) {
         frame.regions[0] = flange(state.fixed);
         frame.regions[2] = flange(state.moving);
-    }
-    if (state.angleRadians == 0.0) {
-        frame.regions[1] = prism({position(state.innerArc[0]), position(state.outerArc[0]),
-                                  position(state.outerArc[2]), position(state.innerArc[2])},
-                                 extrusion);
-    } else {
-        const auto arc = [&](const auto &points) {
-            return BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(position(points[0]),
-                                                              position(points[1]),
-                                                              position(points[2]))
-                                               .Value())
-                .Edge();
-        };
-        BRepBuilderAPI_MakeWire wire;
-        wire.Add(BRepBuilderAPI_MakeEdge(position(state.innerArc[0]), position(state.outerArc[0]))
-                     .Edge());
-        wire.Add(arc(state.outerArc));
-        wire.Add(BRepBuilderAPI_MakeEdge(position(state.outerArc[2]), position(state.innerArc[2]))
-                     .Edge());
-        wire.Add(TopoDS::Edge(arc(state.innerArc).Reversed()));
-        frame.regions[1] =
-            BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(wire.Wire()).Face(), extrusion).Shape();
-    }
-    if (withEnvelopes)
+        frame.regions[1] = makeSectionSector(model, basis, state);
         assemble(frame);
+    }
     return frame;
 }
 PreviewFrame makeFrame(const simulation::SingleBend &model, const FrameBasis &basis,
@@ -817,7 +941,8 @@ std::array<TopoDS_Shape, 2> makeTools(const simulation::FlatToolSetup &setup, do
     return result;
 }
 bool disjointVolumes(const TopoDS_Shape &a, const TopoDS_Shape &b, double tolerance, double budget,
-                     bool *completed = nullptr, TopoDS_Shape *overlap = nullptr) {
+                     bool *completed = nullptr, TopoDS_Shape *overlap = nullptr,
+                     bool runParallel = false) {
     if (boundedDisjoint(a, b, tolerance)) {
         if (completed)
             *completed = true;
@@ -833,6 +958,7 @@ bool disjointVolumes(const TopoDS_Shape &a, const TopoDS_Shape &b, double tolera
     common.SetTools(tools);
     common.SetNonDestructive(true);
     common.SetFuzzyValue(tolerance);
+    common.SetRunParallel(runParallel);
     common.Build();
     const bool done =
         common.IsDone() && !common.HasErrors() && BRepCheck_Analyzer(common.Shape()).IsValid();
@@ -1090,19 +1216,25 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                 const auto sourceSection = *simulation::singleBendSection(model, 1.0);
                 auto finalFrame = makeFrame(model, basis, 1.0);
                 std::vector<std::pair<double, double>> supportIntervals;
-                std::vector<TopoDS_Shape> jointSectors;
+                std::optional<TrimmedBendMotion> trimmedMotion;
+                std::vector<std::optional<TrimmedBendMotion>> jointMotions;
                 bool nonRadialEnds = false;
                 std::optional<SheetGeometryResult> sheetGeometry;
                 const auto sectorFor = [&](const RecognizedBend &zone,
                                            const TopoDS_Shape &envelope) {
-                    bool ambiguous = false;
-                    auto sector = extractFlange(source, envelope, analysis.lengthToleranceMm, false,
-                                                &ambiguous);
-                    if (sector || !ambiguous || stop.stop_requested())
-                        return sector;
+                    if (stop.stop_requested())
+                        return std::optional<TopoDS_Shape>{};
+                    const bool hasVerifiedSector = !joint && !verifiedRouteSector.IsNull();
+                    if (!workpieceReuse || !hasVerifiedSector) {
+                        bool ambiguous = false;
+                        auto sector = extractFlange(source, envelope, analysis.lengthToleranceMm,
+                                                    false, &ambiguous);
+                        if (sector || !ambiguous || stop.stop_requested())
+                            return sector;
+                    }
                     // The route carries the exact original partition through its state
                     // placement. The current radial, split and reconstruction checks still follow.
-                    if (!joint && !verifiedRouteSector.IsNull())
+                    if (hasVerifiedSector)
                         return std::optional<TopoDS_Shape>{
                             BRepBuilderAPI_Copy(verifiedRouteSector, true, false).Shape()};
                     // A neighbour's corner may be inside this envelope. Reuse the full
@@ -1136,8 +1268,10 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                     }
                     return std::optional<TopoDS_Shape>{};
                 };
+                const auto identity = [](gp_Pnt p) { return p; };
                 if (joint) {
                     std::vector<TopoDS_Shape> sectors;
+                    jointMotions.reserve(jointZones.size());
                     for (const auto &zone : jointZones) {
                         if (stop.stop_requested())
                             return cancelled();
@@ -1154,19 +1288,18 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                             return cancelled();
                         if (!region)
                             return unsupported("Cannot isolate each joint bend sector");
+                        auto &motion = jointMotions.emplace_back();
+                        if (zone.trimmedEnds)
+                            motion.emplace(*region, analysis.lengthToleranceMm, stop);
                         bool nonRadial = false;
                         const auto radial =
-                            zone.trimmedEnds
-                                ? mapTrimmedBend(
-                                      *region, [](gp_Pnt p) { return p; }, 1,
-                                      analysis.lengthToleranceMm, nullptr, stop, &nonRadial)
-                                : envelope.regions[1];
+                            motion ? motion->map(identity, 1, nullptr, stop, &nonRadial)
+                                   : envelope.regions[1];
                         nonRadialEnds |= nonRadial;
                         if (!sameVolumeWithin(*region, radial, analysis.lengthToleranceMm,
                                               std::max(1e-4, volume(source) * 1e-7), stop))
                             return unsupported("A joint sector is not a supported radial surface");
                         sectors.push_back(*region);
-                        jointSectors.push_back(*region);
                         supportIntervals.emplace_back(from, to);
                     }
                     finalFrame.regions[1] = compound(sectors);
@@ -1177,9 +1310,9 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                     if (!region)
                         return unsupported("Cannot isolate the trimmed bend region");
                     finalFrame.regions[1] = *region;
-                    const auto radial = mapTrimmedBend(
-                        *region, [](gp_Pnt p) { return p; }, 1, analysis.lengthToleranceMm, nullptr,
-                        stop, &nonRadialEnds);
+                    trimmedMotion.emplace(*region, analysis.lengthToleranceMm, stop);
+                    const auto radial =
+                        trimmedMotion->map(identity, 1, nullptr, stop, &nonRadialEnds);
                     if (!sameVolumeWithin(*region, radial, analysis.lengthToleranceMm,
                                           std::max(1e-4, volume(source) * 1e-7), stop))
                         return unsupported(
@@ -1240,11 +1373,11 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                     reconstructedVolume = volume(finalFrame.shape);
                     return std::abs(reconstructedVolume - expectedVolume) <= budget &&
                            sameVolumeWithin(source, finalFrame.shape, analysis.lengthToleranceMm,
-                                            budget, stop);
+                                            budget, stop, /*runParallel=*/bend.trimmedEnds);
                 };
                 bool partitionedWalls = multi;
                 bool reconstructed = reconstructsSource();
-                if (!reconstructed && !multi && !joint && !bend.trimmedEnds &&
+                if (!reconstructed && !multi && !joint &&
                     expectedVolume - reconstructedVolume > budget && !stop.stop_requested()) {
                     // One planar wall may extend axially past the bend-width envelope.
                     // Recover only complete sheet walls, including both real anchor faces.
@@ -1308,8 +1441,8 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                 value->basis = basis;
                 value->sourceBasis = sourceBasis;
                 value->sourceSection = sourceSection;
-                value->jointZones = std::move(jointZones);
-                value->jointSectors = std::move(jointSectors);
+                value->trimmedMotion = std::move(trimmedMotion);
+                value->jointMotions = std::move(jointMotions);
                 value->supportIntervals = std::move(supportIntervals);
                 value->nonRadialEnds = nonRadialEnds;
                 value->partitionedWalls = partitionedWalls;
@@ -1340,8 +1473,6 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
         auto basis = workpiece->basis;
         const auto &sourceBasis = workpiece->sourceBasis;
         const auto &sourceSection = workpiece->sourceSection;
-        auto jointZones = workpiece->jointZones;
-        auto jointSectors = workpiece->jointSectors;
         auto supportIntervals = workpiece->supportIntervals;
         const auto &nonRadialEnds = workpiece->nonRadialEnds;
         const auto &flanges = workpiece->flanges;
@@ -1645,11 +1776,10 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
         auto evaluate =
             [native, source, prototype = std::shared_ptr<const CadPreview>(std::move(preview)),
              centralBasis = basis, model, sourceBasis, sourceSection, flanges, bend,
-             partitionedWalls, joint, jointZones = std::move(jointZones),
-             jointSectors = std::move(jointSectors), supportIntervals = std::move(supportIntervals),
-             sourceSector, expectedVolume, budget, collisionBudget, rigidVolume, toolParameters,
-             withMotion, manualExtraction, toolGeometry, nonRadialEnds,
-             realTools = std::move(realTools), machine = std::move(machine), initialTools,
+             partitionedWalls, joint, supportIntervals = std::move(supportIntervals), sourceSector,
+             expectedVolume, budget, collisionBudget, rigidVolume, toolParameters, withMotion,
+             manualExtraction, toolGeometry, nonRadialEnds, realTools = std::move(realTools),
+             machine = std::move(machine), initialTools,
              initialSegments = std::move(initialSegments), flangeSides, innerSide, referenceFlange,
              displaySource, displaySides, workpiece, workpieceReuse, requestedReversed, tolerance,
              continuousPunch](double workpieceOffsetMm, std::stop_token placementStop,
@@ -1764,6 +1894,8 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
             // to progress=1, which would animate the unverified vertical return.
             const std::size_t intervals =
                 withMotion && manualExtraction ? formingIntervals : fullIntervals;
+            std::optional<IntrinsicSectionKey> previousTrimmedSection;
+            TopoDS_Shape repeatedTrimmedSector;
             for (std::size_t i = 0; i <= intervals; ++i) {
                 if (placementStop.stop_requested()) {
                     return placementCancelled();
@@ -1782,53 +1914,65 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                 }
                 const auto section = withMotion ? placedPreview->states.back().section
                                                 : *simulation::singleBendSection(model, progress);
-                // The actual isolated components replace these envelopes. Do not construct
-                // two throwaway prisms or validate their artificial caps for every position.
+                const auto intrinsic = intrinsicKey(placedBasis, section);
                 auto frame = makeSectionFrame(model, placedBasis, section, false);
-                if (bend.trimmedEnds) {
-                    const auto map = [&](gp_Pnt p) {
-                        const gp_Vec v(sourceBasis.origin, p);
-                        const auto mapped = simulation::mapBendPoint(
-                            model, {v.Dot(sourceBasis.x), v.Dot(sourceBasis.y)}, section);
-                        if (!mapped)
-                            throw std::runtime_error("Cannot map a trimmed bend point");
-                        return sectionPoint(placedBasis, *mapped)
-                            .Translated(placedBasis.z * v.Dot(sourceBasis.z));
-                    };
-                    if (joint) {
-                        std::vector<TopoDS_Shape> sectors;
-                        for (std::size_t zone = 0; zone < jointZones.size(); ++zone) {
-                            if (placementStop.stop_requested())
-                                return placementCancelled();
-                            if (jointZones[zone].trimmedEnds)
-                                sectors.push_back(
-                                    mapTrimmedBend(jointSectors[zone], map,
-                                                   section.angleRadians / model.angleRadians,
-                                                   tolerance, nullptr, placementStop));
-                            else {
-                                auto zoneModel = model;
-                                zoneModel.widthMm =
-                                    supportIntervals[zone].second - supportIntervals[zone].first;
-                                auto zoneBasis = placedBasis;
-                                zoneBasis.origin.Translate(placedBasis.z *
-                                                           supportIntervals[zone].first);
-                                sectors.push_back(
-                                    makeSectionFrame(zoneModel, zoneBasis, section, false)
-                                        .regions[1]);
+                if (!bend.trimmedEnds) {
+                    frame.regions[1] = makeSectionSector(model, placedBasis, section);
+                } else {
+                    const bool repeated = previousTrimmedSection == intrinsic;
+                    if (!repeated)
+                        repeatedTrimmedSector.Nullify();
+                    if (repeatedTrimmedSector.IsNull()) {
+                        const auto map = [&](gp_Pnt p) {
+                            const gp_Vec v(sourceBasis.origin, p);
+                            const auto mapped = simulation::mapBendPoint(
+                                model, {v.Dot(sourceBasis.x), v.Dot(sourceBasis.y)}, section);
+                            if (!mapped)
+                                throw std::runtime_error("Cannot map a trimmed bend point");
+                            return sectionPoint(placedBasis, *mapped)
+                                .Translated(placedBasis.z * v.Dot(sourceBasis.z));
+                        };
+                        const double scale = section.angleRadians / model.angleRadians;
+                        if (joint) {
+                            std::vector<TopoDS_Shape> sectors;
+                            for (std::size_t zone = 0; zone < workpiece->jointMotions.size();
+                                 ++zone) {
+                                if (placementStop.stop_requested())
+                                    return placementCancelled();
+                                const auto &motion = workpiece->jointMotions[zone];
+                                if (motion)
+                                    sectors.push_back(
+                                        motion->map(map, scale, nullptr, placementStop));
+                                else {
+                                    auto zoneModel = model;
+                                    zoneModel.widthMm = supportIntervals[zone].second -
+                                                        supportIntervals[zone].first;
+                                    auto zoneBasis = placedBasis;
+                                    zoneBasis.origin.Translate(placedBasis.z *
+                                                               supportIntervals[zone].first);
+                                    sectors.push_back(
+                                        makeSectionSector(zoneModel, zoneBasis, section));
+                                }
                             }
-                        }
-                        frame.regions[1] = compound(sectors);
-                    } else
-                        frame.regions[1] = mapTrimmedBend(sourceSector, map,
-                                                          section.angleRadians / model.angleRadians,
-                                                          tolerance, nullptr, placementStop);
+                            frame.regions[1] = compound(sectors);
+                        } else
+                            frame.regions[1] =
+                                workpiece->trimmedMotion->map(map, scale, nullptr, placementStop);
+                    }
+                    if (repeated) {
+                        // Keep the repeated sector out of the frames so meshing cannot mutate it.
+                        if (repeatedTrimmedSector.IsNull())
+                            repeatedTrimmedSector = frame.regions[1];
+                        frame.regions[1] =
+                            BRepBuilderAPI_Copy(repeatedTrimmedSector, true, false).Shape();
+                    }
+                    previousTrimmedSection = intrinsic;
                 }
                 const bool rigidVolumePreserved =
                     placeFlanges(frame, flanges, sourceBasis, sourceSection, placedBasis, section);
                 const auto materialShape = frame.shape;
                 if (placementStop.stop_requested())
                     return placementCancelled();
-                const auto intrinsic = intrinsicKey(placedBasis, section);
                 const bool checked =
                     workpieceReuse &&
                     std::find(workpiece->checkedSections.begin(), workpiece->checkedSections.end(),
@@ -1841,10 +1985,23 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                     if (partitionedWalls)
                         for (const auto &pair :
                              {std::pair{0U, 1U}, std::pair{0U, 2U}, std::pair{1U, 2U}}) {
+                            if (nonRadialEnds && !joint && (pair.first == 1 || pair.second == 1)) {
+                                gp_Trsf local;
+                                local.SetTransformation(
+                                    flangeAxes(placedBasis, section, pair.first == 1));
+                                const TopLoc_Location location(local);
+                                // Split the comparison allowance between the two native bounds.
+                                const auto overlap = boundedOverlapVolume(
+                                    frame.regions[pair.first].Moved(location),
+                                    frame.regions[pair.second].Moved(location), tolerance / 2);
+                                if (overlap && *overlap <= collisionBudget)
+                                    continue;
+                            }
                             bool completed = false;
                             if (!disjointVolumes(frame.regions[pair.first],
                                                  frame.regions[pair.second], tolerance,
-                                                 collisionBudget, &completed))
+                                                 collisionBudget, &completed, nullptr,
+                                                 /*runParallel=*/bend.trimmedEnds))
                                 return BendPreviewError{
                                     completed ? BendPreviewErrorCode::SheetIntersection
                                               : BendPreviewErrorCode::Failed,
@@ -1891,8 +2048,8 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                         gp_Ax3(sourceBasis.origin, gp_Dir(sourceBasis.z), gp_Dir(sourceBasis.x)),
                         gp_Ax3(endpoint.origin, gp_Dir(endpoint.z), gp_Dir(endpoint.x)));
                     const auto expected = BRepBuilderAPI_Transform(source, placement, true).Shape();
-                    if (!sameVolumeWithin(expected, frame.shape, tolerance, budget,
-                                          placementStop)) {
+                    if (!sameVolumeWithin(expected, frame.shape, tolerance, budget, placementStop,
+                                          /*runParallel=*/bend.trimmedEnds)) {
                         if (placementStop.stop_requested()) {
                             return placementCancelled();
                         }
@@ -2165,18 +2322,29 @@ prepareBendOperation(DocumentPtr document, std::size_t bendIndex, core::BendTarg
                                                         "Die shoulder contact missing", i};
                             }
                         }
-                        BRepExtrema_DistShapeShape punchContact(frame.regions[1], frame.tools[1]);
-                        const double expectedGap = state.phase == simulation::PressPhase::Approach
-                                                       ? state.punchTipYmm - model.thicknessMm
-                                                       : 0.0;
-                        if (!punchContact.IsDone() || !std::isfinite(punchContact.Value()) ||
-                            (state.phase != simulation::PressPhase::Retracting &&
-                             std::abs(punchContact.Value() - expectedGap) > tolerance)) {
-                            return BendPreviewError{state.phase ==
-                                                            simulation::PressPhase::Retracting
-                                                        ? BendPreviewErrorCode::RetractionNotProven
-                                                        : BendPreviewErrorCode::ContactLost,
-                                                    "Punch contact/clearance mismatch", i};
+                        const bool provedPunchContact =
+                            state.phase == simulation::PressPhase::Bending &&
+                            hasFormingPunchWitness(frame.regions[1], frame.tools[1],
+                                                   state.punchTipYmm, toolParameters->lengthMm,
+                                                   tolerance, placementStop);
+                        if (placementStop.stop_requested())
+                            return placementCancelled();
+                        if (!provedPunchContact) {
+                            BRepExtrema_DistShapeShape punchContact(frame.regions[1],
+                                                                    frame.tools[1]);
+                            const double expectedGap =
+                                state.phase == simulation::PressPhase::Approach
+                                    ? state.punchTipYmm - model.thicknessMm
+                                    : 0.0;
+                            if (!punchContact.IsDone() || !std::isfinite(punchContact.Value()) ||
+                                (state.phase != simulation::PressPhase::Retracting &&
+                                 std::abs(punchContact.Value() - expectedGap) > tolerance)) {
+                                return BendPreviewError{
+                                    state.phase == simulation::PressPhase::Retracting
+                                        ? BendPreviewErrorCode::RetractionNotProven
+                                        : BendPreviewErrorCode::ContactLost,
+                                    "Punch contact/clearance mismatch", i};
+                            }
                         }
                     }
                     if (withMotion && !manualExtraction && i == intervals) {

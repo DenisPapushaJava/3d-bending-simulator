@@ -1,20 +1,13 @@
 #pragma once
 
 #include "bending/core/ToolCatalog.h"
+#include "bending/core/ToolGeometryValues.h"
 #include <array>
 #include <memory>
 #include <span>
 #include <stop_token>
 
 namespace bending::core {
-// Projection of an adjacent planar flange when the active bend is flat and the
-// neighbour is formed. XY uses the active inner surface at Y=0; thickness is below.
-// A bounded, approximate ranking hint, never a collision/support certificate.
-struct ToolFlangeHint {
-    std::size_t bendIndex, neighbourBendIndex;
-    std::array<DrawingPoint, 4> section;
-    bool operator==(const ToolFlangeHint &) const = default;
-};
 // Product guard for the current standard air-bending scope, not a material norm.
 inline constexpr double minimumAirBendOpeningRatio = 5.;
 [[nodiscard]] bool standardAirBendOpening(double thicknessMm, double openingMm) noexcept;

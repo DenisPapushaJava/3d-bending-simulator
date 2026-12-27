@@ -79,14 +79,18 @@ void testNominalDxfCache(const bending::project::ProjectFiles &files, const Docu
     flat->data.cutProfile = profile;
     const auto path = folder + QStringLiteral("/nominal.bend");
     const auto exported = nativePath(folder + QStringLiteral("/circle.dxf"));
-    ProjectDxf dxf{flat, DxfExportReference{exported, true, "BEND", 1, 0, {}, true}};
+    ProjectDxf dxf{flat, DxfExportReference{exported, true, "BEND", 1, 0, {}, true, true, false}};
+    dxf.exported->sha256 =
+        QCryptographicHash::hash("DXF identity", QCryptographicHash::Sha256).toHex().toStdString();
     require(!files.save(nativePath(path), document, {}, {}, {}, {}, {}, dxf),
             "Cannot save optional nominal DXF geometry");
     const auto rebound = files.load(nativePath(path), {}, {});
     const auto &cache = std::get<OpenedProject>(rebound).dxf;
     require(cache.flat && cache.exported && cache.exported->path == exported &&
-                cache.exported->nominalCircleHoles,
-            "DXF export history lost its geometry mode");
+                cache.exported->nominalCircleHoles && cache.exported->mirrorX &&
+                !cache.exported->mirrorY && cache.exported->clockwiseQuarterTurns == 0 &&
+                cache.exported->sha256 == dxf.exported->sha256,
+            "DXF export history lost its geometry mode, mirror orientation or identity");
     const auto &roundTrip = *cache.flat->info().cutProfile;
     require(roundTrip.loops.size() == 3 && roundTrip.loops[1].radiusMm == 0 &&
                 roundTrip.nominalCircles.size() == 1 &&
@@ -99,16 +103,15 @@ void testNominalDxfCache(const bending::project::ProjectFiles &files, const Docu
     auto root = project_fixture::compactRoot(read(path));
     auto record = root.value("dxf").toMap();
     require(record.value("version").toInteger() == 4, "Expected the nominal DXF cache version");
-    auto data = QCborValue::fromCbor(record.value("payload").toByteArray()).toMap();
+    const auto data = QCborValue::fromCbor(record.value("payload").toByteArray()).toMap();
+    const auto mirrored = data.value("mirroredExport").toMap();
+    require(mirrored.value("mirrorX").toBool() && data.value("export").isUndefined(),
+            "Older projects could mistake a reflected DXF for an ordinary export");
     const QCborMap inputs{
         {QStringLiteral("source"), root.value("source").toMap().value(QStringLiteral("sha256"))},
         {QStringLiteral("parameters"), root.value(QStringLiteral("parameters"))}};
-    for (const QCborArray &invalid :
-         {QCborArray{QCborArray{0, 20, 20, 10}},
-          QCborArray{QCborArray{1, 20, 20, 10}, QCborArray{1, 20, 20, 10}},
-          QCborArray{QCborArray{1, 20, 20, 0}}}) {
-        data.insert(QStringLiteral("nominalCircles"), invalid);
-        const auto payload = QCborValue(data).toCbor();
+    const auto rewriteCache = [&](const QCborMap &contents) {
+        const auto payload = QCborValue(contents).toCbor();
         QCryptographicHash hash(QCryptographicHash::Sha256);
         hash.addData(QCborValue(inputs).toCbor(QCborValue::SortKeysInMaps));
         hash.addData(payload);
@@ -116,10 +119,81 @@ void testNominalDxfCache(const bending::project::ProjectFiles &files, const Docu
         record.insert(QStringLiteral("sha256"), hash.result());
         root.insert(QStringLiteral("dxf"), record);
         write(path, project_fixture::compactBytes(root));
+    };
+    for (const QCborArray &invalid :
+         {QCborArray{QCborArray{0, 20, 20, 10}},
+          QCborArray{QCborArray{1, 20, 20, 10}, QCborArray{1, 20, 20, 10}},
+          QCborArray{QCborArray{1, 20, 20, 0}}}) {
+        auto changed = data;
+        changed.insert(QStringLiteral("nominalCircles"), invalid);
+        rewriteCache(changed);
         const auto rejected = files.load(nativePath(path), {}, {});
         require(!std::get<OpenedProject>(rejected).dxf.flat,
                 "Malformed circle alternative passed the project cache checks");
     }
+    const auto requireNoExportReference = [&](const QCborMap &changed) {
+        rewriteCache(changed);
+        const auto rejected = files.load(nativePath(path), {}, {});
+        const auto &cached = std::get<OpenedProject>(rejected).dxf;
+        require(cached.flat && !cached.exported,
+                "A malformed export reference was retained or invalidated valid cut geometry");
+    };
+    for (const QCborValue &invalid :
+         {QCborValue(QCborValue::Undefined), QCborValue(1), QCborValue(QString(64, u'z')),
+          QCborValue(QStringLiteral("short"))}) {
+        auto changed = data;
+        auto history = mirrored;
+        history.insert(QStringLiteral("fileSha256"), invalid);
+        changed.insert(QStringLiteral("mirroredExport"), history);
+        rewriteCache(changed);
+        const auto reopened = files.load(nativePath(path), {}, {});
+        const auto &cached = std::get<OpenedProject>(reopened).dxf;
+        require(cached.flat && cached.exported && cached.exported->path == exported &&
+                    cached.exported->sha256.empty(),
+                "An absent or invalid digest must keep only the export history");
+    }
+    auto changed = data;
+    auto wrongFlags = mirrored;
+    wrongFlags.insert(QStringLiteral("mirrorY"), 1);
+    changed.insert(QStringLiteral("mirroredExport"), wrongFlags);
+    requireNoExportReference(changed);
+    changed = data;
+    changed.insert(QStringLiteral("export"), mirrored);
+    requireNoExportReference(changed);
+
+    const auto saveRotated = [&](int quarterTurns) {
+        dxf.exported->clockwiseQuarterTurns = quarterTurns;
+        require(!files.save(nativePath(path), document, {}, {}, {}, {}, {}, dxf),
+                "Cannot save the rotated DXF reference");
+        const auto reopened = files.load(nativePath(path), {}, {});
+        const auto &cached = std::get<OpenedProject>(reopened).dxf;
+        require(cached.flat && cached.exported && cached.exported->path == exported &&
+                    cached.exported->mirrorX && !cached.exported->mirrorY &&
+                    cached.exported->clockwiseQuarterTurns == quarterTurns &&
+                    cached.exported->sha256 == dxf.exported->sha256,
+                "The saved DXF reference lost its rotation or identity");
+        const auto contents = project_fixture::compactRoot(read(path)).value("dxf").toMap();
+        return QCborValue::fromCbor(contents.value("payload").toByteArray()).toMap();
+    };
+    for (int quarterTurns : {1, 2, 3}) {
+        auto rotated = saveRotated(quarterTurns);
+        const auto oriented = rotated.take(QStringLiteral("orientedExport")).toMap();
+        auto originalGeometry = data;
+        originalGeometry.remove(QStringLiteral("mirroredExport"));
+        require(oriented.value("clockwiseQuarterTurns").toInteger() == quarterTurns &&
+                    rotated == originalGeometry,
+                "Rotation changed the source cut cache or exposed the link to older readers");
+    }
+    const auto rotated = saveRotated(1);
+    auto oriented = rotated.value("orientedExport").toMap();
+    for (const QCborValue &invalid :
+         {QCborValue(-1), QCborValue(0), QCborValue(4), QCborValue(true)}) {
+        auto malformed = rotated;
+        oriented.insert(QStringLiteral("clockwiseQuarterTurns"), invalid);
+        malformed.insert(QStringLiteral("orientedExport"), oriented);
+        requireNoExportReference(malformed);
+    }
+    dxf.exported->clockwiseQuarterTurns = 0;
 
     profile->nominalCircles.clear();
     require(!files.save(nativePath(path), document, {}, {}, {}, {}, {}, dxf),
@@ -135,14 +209,16 @@ void testNominalDxfCache(const bending::project::ProjectFiles &files, const Docu
     profile->loops[1] = {{}, {20, 20, 0}, 10};
     profile->nominalCircles = {{1, {20, 20, 0}, 10}};
     dxf.exported->nominalCircleHoles = false;
+    dxf.exported->mirrorX = false;
     require(!files.save(nativePath(path), document, {}, {}, {}, {}, {}, dxf),
             "Cannot save already-round cut geometry");
     const auto alreadyRound = files.load(nativePath(path), {}, {});
     const auto &roundCache = std::get<OpenedProject>(alreadyRound).dxf;
     require(roundCache.flat && roundCache.flat->info().cutProfile->loops[1].radiusMm == 10 &&
                 roundCache.flat->info().cutProfile->nominalCircles.empty() && roundCache.exported &&
-                roundCache.exported->path == exported,
-            "A canonical circle or its export reference was lost from the DXF cache");
+                roundCache.exported->path == exported && !roundCache.exported->mirrorX &&
+                !roundCache.exported->mirrorY && roundCache.exported->clockwiseQuarterTurns == 0,
+            "A canonical circle or its ordinary export reference was lost from the DXF cache");
 }
 
 void testSheetProfileProject() {

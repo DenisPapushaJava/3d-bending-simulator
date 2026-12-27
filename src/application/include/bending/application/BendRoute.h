@@ -87,12 +87,15 @@ struct BendRouteRequest {
     bool preferCommonAssembly = true; // Bounded original-assembly pass, then normal planning.
     // Explicit forming-only scope: operator extraction is not computed or certified.
     bool manualExtraction = false;
+    bool continueAfterProgress =
+        false; // One extra timed catalogue pass after new exact checks pass.
 };
 // Apply one input snapshot without changing IDs, targets, order or workpiece orientations.
 [[nodiscard]] bool applyRouteToolVariant(BendRouteRequest &, std::size_t variant);
 struct BendRouteStatistics {
     std::size_t builtStates = 0, reusedStates = 0;
     std::size_t builtTransitions = 0, reusedTransitions = 0;
+    std::size_t confirmedTransitions = 0; // New successes, excluding replays.
     std::size_t reusedRejections =
         0; // Compact, exact-input reports; no diagnostic meshes retained.
     bool reusedFlatPattern = false;
@@ -201,6 +204,7 @@ struct BendRouteError {
     std::optional<BendRouteToolLengthIssue> toolLengths = {};
     BendRouteStatistics statistics = {};
     std::optional<double> invariantGaugeSpanMm = {}; // Proven common-axis upper bound only.
+    bool sheetPreparationFailed = false;             // Before checking any installation.
 };
 using BendRouteResult = std::variant<BendRoutePtr, BendRouteError>;
 // Source topology identifies a candidate common stroke. CAD still checks its motion.

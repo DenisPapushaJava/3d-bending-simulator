@@ -16,6 +16,7 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <thread>
 using namespace bending;
 namespace {
 void check(bool ok, const char *why) {
@@ -139,6 +140,89 @@ void verifyCatalogueLengthTolerance(const std::filesystem::path &folder) {
     check(core::selectTools(catalog, selection).candidates.empty(),
           "Catalogue accepted stock beyond the CAD comparison tolerance");
 }
+void verifyCatalogueContinuation(const std::filesystem::path &folder) {
+    const auto path = folder / "catalogue-channel.step";
+    STEPControl_Writer writer;
+    check(writer.Transfer(fixtures::channel(80, 60, 40), STEPControl_AsIs) == IFSelect_RetDone &&
+              writer.Write(path.string().c_str()) == IFSelect_RetDone,
+          "Catalogue channel STEP write failed");
+    const auto doc = application::resultDocument(cad::StepImporter{}.load(path, {}, {}));
+    check(doc && doc->metadata().bendAnalysis.bends.size() == 2, "Expected two channel bends");
+
+    auto q = request(doc, 20);
+    q.allowAxialPlacement = false;
+    q.preferCommonAssembly = false;
+    q.manualExtraction = true;
+    q.continueAfterProgress = true;
+    q.maximumTimeMs = 6000;
+    q.maximumChecks = 2;
+    auto pair = *q.operations.front().assignment;
+    pair.punch.segments = std::vector<core::ToolSegment>{{100, 1}, {40, 2}};
+    pair.die.segments = std::vector<core::ToolSegment>{{100, 1}, {80, 1}};
+    for (auto &op : q.operations) {
+        op.assignment = pair;
+        op.tools = core::toolParameters(pair);
+    }
+    auto shortPair = pair;
+    shortPair.punch.segments = shortPair.die.segments = std::vector<core::ToolSegment>{{20, 1}};
+    q.toolVariants = {{shortPair, {}, {}, true}, {pair, {}}};
+
+    const auto run = [&](bool cancel) {
+        std::stop_source stop;
+        std::chrono::steady_clock::time_point deadline;
+        std::optional<std::size_t> firstBend;
+        bool triedPreferred = false;
+        bool resumed = false;
+        q.onProgress = [&](application::BendRouteProgress p) {
+            if (p.phase == application::BendRoutePhase::Preparing && p.variants == 2 &&
+                p.variant == 0)
+                triedPreferred = true;
+            if (p.variant != 1)
+                return;
+            if (p.phase == application::BendRoutePhase::ToolCandidate)
+                deadline = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(q.maximumTimeMs + 1);
+            if (p.phase != application::BendRoutePhase::Checking || p.checkedOperations != 1)
+                return;
+            if (!firstBend) {
+                // Cross the first window at the first checked result. A replay would
+                // exhaust the shared two-check budget before checking the other bend.
+                firstBend = p.bendIndex;
+                std::this_thread::sleep_until(deadline);
+            } else if (p.bendIndex != firstBend) {
+                resumed = true;
+                if (cancel)
+                    stop.request_stop();
+            }
+        };
+        cad::SingleBendPreviewBuilder builder;
+        auto result = builder.buildRoute(doc, q, stop.get_token());
+        q.onProgress = {};
+        check(triedPreferred, "Fallback bypassed the preferred tooling");
+        check(resumed, "Second catalogue window did not resume at the next bend");
+        return result;
+    };
+    const auto route = success(run(false));
+    check(route->selectedToolVariant == 1 && route->steps.size() == 2 &&
+              route->evaluatedOperations == q.maximumChecks &&
+              route->statistics.confirmedTransitions == 2 &&
+              route->statistics.reusedTransitions == 0,
+          "Second catalogue window replayed or lost a checked transition");
+    auto resolved = q;
+    check(application::applyRouteToolVariant(resolved, *route->selectedToolVariant) &&
+              application::applyRouteAssemblyResult(resolved, *route),
+          "Continuation returned invalid per-bend tooling");
+    pair.punchAssembly = core::ToolAssembly{{1, 1}, 0};
+    pair.dieAssembly = core::ToolAssembly{{1}, 0};
+    check(route->steps.back().assemblyAssignment &&
+              *route->steps.back().assemblyAssignment == pair &&
+              resolved.operations[route->steps.back().bendIndex].assignment == pair,
+          "Continuation changed the previously checked sections");
+    const auto cancelled = run(true);
+    const auto *error = std::get_if<application::BendRouteError>(&cancelled);
+    check(error && error->code == application::BendRouteErrorCode::Cancelled,
+          "Cancellation in the second catalogue window published a route");
+}
 } // namespace
 int main(int argc, char **argv) {
     const bool rotated = argc == 2 && std::string(argv[1]) == "--rotated";
@@ -196,6 +280,7 @@ int main(int argc, char **argv) {
         check(fixedRoute->statistics.commonAssemblyPasses == 0, "Fixed request started planning");
         if (!rotated) {
             verifyCatalogueLengthTolerance(folder);
+            verifyCatalogueContinuation(folder);
             // Longer than both closed spans: a common pair cannot finish. The
             // ordinary family must still be allowed to use the shorter stock rows.
             const auto flexible = request(doc, 40);
@@ -211,6 +296,16 @@ int main(int argc, char **argv) {
                       std::any_of(fallback->steps.begin(), fallback->steps.end(),
                                   [](const auto &s) { return bool(s.assemblyAssignment); }),
                   "Restricted-family rejection poisoned the fallback");
+            auto resumable = request(doc, 20);
+            resumable.maximumChecks = 18;
+            resumable.continueAfterProgress = true;
+            cad::SingleBendPreviewBuilder resumableBuilder;
+            const auto resumed = success(resumableBuilder.buildRoute(doc, resumable, {}));
+            verify(doc, resumable, resumed);
+            check(resumed->statistics.commonAssemblyChecks == 6 &&
+                      !resumed->statistics.usedCommonAssembly && resumed->evaluatedOperations <= 8,
+                  "Ordinary search replayed the two exact steps of the restricted path");
+
             auto tiny = q;
             tiny.maximumChecks = 1;
             const auto limited = builder.buildRoute(doc, tiny, {});

@@ -113,6 +113,7 @@ void RouteDraftCache::rememberBlank(DocumentPtr source, RouteOperation active,
         blank->gauging = p->gauging;
         blank->gauging->checkedPositions = 1;
         blank->gauging->addedRetractionPositions = 0;
+        blank->gauging->appliedRetractionMm = 0;
         blank->gauging->detail =
             "Неподвижные упрощённые пальцы; проверено сохранённое положение контакта. "
             "Отвод и перенос этим просмотром не проверяются. Координаты не для ЧПУ.";

@@ -3,6 +3,7 @@
 #include "DrawingSheetInternal.h"
 #include "ExportFileDialog.h"
 #include "MaterialPresets.h"
+#include "PartQuantityInput.h"
 #include "PreviewIcons.h"
 #include "bending/ui/DrawingSheet.h"
 #include "bending/ui/ImportController.h"
@@ -476,7 +477,7 @@ class DrawingDialog::Impl {
     QLineEdit *designation;
     QLineEdit *material;
     QLineEdit *execution;
-    QSpinBox *quantity;
+    PartQuantityInput *quantity;
     QSpinBox *page;
     DrawingPreviewArea *preview;
     QTimer *refit;
@@ -550,13 +551,15 @@ class DrawingDialog::Impl {
                     : QStringLiteral("Сначала проверьте гибку с инструментом."));
     }
     DrawingTitle title() const {
+        const auto &session = controller.session();
+        const auto partQuantity = session.partQuantity();
+        const auto partGrade = session.partMaterialGrade();
         return {name->text(),
                 designation->text(),
-                material->text().trimmed().isEmpty()
-                    ? materialName(controller.session().unfoldSettings())
-                    : material->text(),
+                partGrade.empty() ? materialName(session.unfoldSettings())
+                                  : QString::fromStdString(partGrade),
                 execution->text(),
-                quantity->value() ? std::optional<int>{quantity->value()} : std::nullopt,
+                partQuantity ? std::optional{partQuantity} : std::nullopt,
                 DrawingLayout::Classical,
                 plan,
                 shadeIsometric->isChecked(),
@@ -642,12 +645,7 @@ class DrawingDialog::Impl {
             controller.session().drawingSettings().value_or(application::ProjectDrawingSettings{});
         saved.name = name->text().toStdString();
         saved.designation = designation->text().toStdString();
-        const auto enteredMaterial = material->text().trimmed();
-        saved.material = enteredMaterial == materialName(controller.session().unfoldSettings())
-                             ? std::string{}
-                             : enteredMaterial.toStdString();
         saved.execution = execution->text().toStdString();
-        saved.quantity = quantity->value();
         saved.shadeIsometric = shadeIsometric->isChecked();
         saved.showBendTools = showBendTools->isChecked();
         if (geometry) {
@@ -1559,21 +1557,20 @@ DrawingDialog::DrawingDialog(ImportController &c,
         const auto category = materialName(unfold);
         materials->clear();
         materials->addItem(category);
-        for (const auto &preset : materialPresets())
-            if (preset.material == unfold.material && preset.name == category)
-                for (const auto &grade : preset.grades)
-                    if (materials->findText(grade) < 0)
-                        materials->addItem(grade);
-        if (const auto &saved = session.drawingSettings(); saved && !saved->material.empty())
-            materials->setEditText(QString::fromStdString(saved->material));
+        for (const auto &grade : materialGrades(unfold))
+            if (!grade.isEmpty() && materials->findText(grade) < 0)
+                materials->addItem(grade);
+        const auto grade = QString::fromStdString(session.partMaterialGrade());
+        if (!grade.isEmpty()) {
+            if (materials->findText(grade) < 0)
+                materials->addItem(grade);
+            materials->setCurrentIndex(materials->findText(grade));
+        }
     };
     refreshMaterials();
     outputForm->addRow(QStringLiteral("Материал"), materials);
-    impl_->quantity = new QSpinBox(panel);
-    impl_->quantity->setObjectName(QStringLiteral("drawingQuantity"));
-    impl_->quantity->setRange(0, 1000000);
-    impl_->quantity->setSpecialValueText(QStringLiteral("Не указано"));
-    impl_->quantity->setAccessibleName(QStringLiteral("Количество в партии, штук"));
+    impl_->quantity =
+        new PartQuantityInput(panel, QStringLiteral("drawingQuantity"), c.session().partQuantity());
     outputForm->addRow(QStringLiteral("Количество, шт."), impl_->quantity);
     left->addLayout(outputForm);
     impl_->exportPdf = new QPushButton(QStringLiteral("Сохранить PDF…"), panel);
@@ -1649,7 +1646,6 @@ DrawingDialog::DrawingDialog(ImportController &c,
             impl_->name->setText(QString::fromStdString(*saved->name));
         impl_->designation->setText(QString::fromStdString(saved->designation));
         impl_->execution->setText(QString::fromStdString(saved->execution));
-        impl_->quantity->setValue(saved->quantity);
         impl_->base->setCurrentIndex(saved->baseFace ? 1 : 0);
         impl_->turn->setCurrentIndex(saved->quarterTurns + 1);
         impl_->reverse->setChecked(saved->reverseView);
@@ -1664,9 +1660,20 @@ DrawingDialog::DrawingDialog(ImportController &c,
         impl_->persistSettings();
         impl_->render();
     };
-    for (auto *editor : {impl_->name, impl_->designation, impl_->material, impl_->execution})
+    for (auto *editor : {impl_->name, impl_->designation, impl_->execution})
         connect(editor, &QLineEdit::textChanged, this, titleEdited);
-    connect(impl_->quantity, &QSpinBox::valueChanged, this, titleEdited);
+    const auto editedGrade = [this] {
+        const auto entered = impl_->material->text().trimmed();
+        const auto &session = impl_->controller.session();
+        return entered == materialName(session.unfoldSettings()) ? QString{} : entered;
+    };
+    connect(impl_->material, &QLineEdit::textChanged, this, [this, editedGrade] {
+        impl_->controller.setPartMaterialGrade(impl_->revision, editedGrade().toStdString());
+    });
+    connect(impl_->quantity, &QSpinBox::valueChanged, this, [this](int value) {
+        if (!impl_->controller.setPartQuantity(impl_->revision, value))
+            impl_->quantity->showQuantity(impl_->controller.session().partQuantity());
+    });
     connect(impl_->views, &QListWidget::currentRowChanged, this,
             [this](int row) { impl_->selectView(row); });
     connect(impl_->views, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
@@ -1750,7 +1757,7 @@ DrawingDialog::DrawingDialog(ImportController &c,
     connect(impl_->prepare, &QPushButton::clicked, this, [this] { impl_->build(); });
     const auto saveDialogName = QStringLiteral("drawingPdfFileDialog");
     connect(&c, &ImportController::stateChanged, this,
-            [this, materials, refreshMaterials, saveDialogName] {
+            [this, materials, refreshMaterials, editedGrade, saveDialogName] {
                 if (!impl_->controller.drawing())
                     closeExportFileDialogs(this, saveDialogName);
                 if (!impl_->controller.session().document() ||
@@ -1758,12 +1765,19 @@ DrawingDialog::DrawingDialog(ImportController &c,
                     reject();
                     return;
                 }
-                if (materials->itemText(0) !=
-                    materialName(impl_->controller.session().unfoldSettings()))
+                const auto &session = impl_->controller.session();
+                if (materials->itemText(0) != materialName(session.unfoldSettings()) ||
+                    editedGrade().toStdString() != session.partMaterialGrade())
                     refreshMaterials();
+                impl_->quantity->showQuantity(session.partQuantity());
+                const bool canEdit =
+                    !session.activeRequest() && !impl_->controller.isPreparingBendRadiusVariant();
+                materials->setEnabled(canEdit);
+                impl_->quantity->setEnabled(canEdit);
                 impl_->refresh();
             });
     connect(impl_->exportPdf, &QPushButton::clicked, this, [this, saveDialogName] {
+        impl_->quantity->interpretText();
         if (!impl_->exportPdf->isEnabled())
             return;
         const auto drawing = impl_->controller.drawing();

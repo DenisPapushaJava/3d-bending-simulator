@@ -3,6 +3,7 @@
 #include "FlatDxfExport.h"
 #include "FlatDxfPreview.h"
 #include "MeasurementText.h"
+#include "PartQuantityInput.h"
 #include "PreviewIcons.h"
 #include "bending/ui/ImportController.h"
 #include "bending/ui/Preferences.h"
@@ -10,11 +11,15 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFormLayout>
+#include <QFutureWatcher>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -23,11 +28,13 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPromise>
 #include <QPushButton>
 #include <QScreen>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
@@ -36,17 +43,159 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
+#include <functional>
+#include <utility>
 
 namespace bending::ui {
 namespace {
 constexpr auto layerKey = "flatDxf/bendLayerName";
 constexpr auto legacyLayerKey = "flatDxf/bendLayer";
 constexpr auto colorKey = "flatDxf/bendColor";
+constexpr auto bendModeKey = "flatDxf/bendMode";
+constexpr auto groupByThicknessKey = "flatDxf/groupByThickness";
 constexpr auto markCountKey = "flatDxf/bendMarkCount";
 constexpr auto notchDiameterKey = "flatDxf/bendNotchDiameterMm";
 constexpr double defaultNotchDiameterMm = 2.;
 
-enum class BendMarking { Off, Full, Marks, Notches };
+enum class BendMarking { Off = 0, Full = 1, Marks = 2, Notches = 3 };
+enum class SavedDxfState { Unverified, Checking, Matches, Missing, Changed };
+
+BendMarking exportedBendMarking(const application::DxfExportReference &reference) {
+    if (reference.bendNotchDiameterMm)
+        return BendMarking::Notches;
+    if (!reference.includeBends)
+        return BendMarking::Off;
+    return reference.bendMarkCount >= 2 ? BendMarking::Marks : BendMarking::Full;
+}
+
+int dxfOrientationKey(int turns, bool mirrorX, bool mirrorY) {
+    // A Y reflection equals a half-turn followed by an X reflection.
+    return (turns + (mirrorY ? 2 : 0)) % 4 + (mirrorX != mirrorY ? 4 : 0);
+}
+
+SavedDxfState readSavedDxf(const QString &path, const QByteArray &expected,
+                           const QPromise<SavedDxfState> &job) {
+    if (!QFileInfo(path).isFile())
+        return SavedDxfState::Missing;
+    QFile file(path);
+    if (expected.isEmpty() || !file.open(QIODevice::ReadOnly))
+        return SavedDxfState::Unverified;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QByteArray chunk(128 * 1024, Qt::Uninitialized);
+    while (!job.isCanceled()) {
+        const auto count = file.read(chunk.data(), chunk.size());
+        if (count < 0)
+            return SavedDxfState::Unverified;
+        if (count == 0)
+            return hash.result().toHex() == expected ? SavedDxfState::Matches
+                                                     : SavedDxfState::Changed;
+        hash.addData(QByteArrayView(chunk.constData(), count));
+    }
+    return SavedDxfState::Unverified;
+}
+
+QString savedDxfStatus(SavedDxfState state) {
+    switch (state) {
+    case SavedDxfState::Checking:
+        return QStringLiteral("Проверяем сохранённый DXF…");
+    case SavedDxfState::Matches:
+        return QStringLiteral("DXF сохранён.");
+    case SavedDxfState::Missing:
+        return QStringLiteral("Сохранённый DXF не найден.");
+    case SavedDxfState::Changed:
+        return QStringLiteral("Сохранённый DXF изменился.");
+    case SavedDxfState::Unverified:
+        return QStringLiteral("Содержимое сохранённого DXF не подтверждено.");
+    }
+    return {};
+}
+
+class SavedDxfCheck final : public QObject {
+  public:
+    explicit SavedDxfCheck(QObject *parent) : QObject(parent) {
+        const auto invalidated = [this] {
+            request();
+            onChanged();
+        };
+        connect(&watcher_, &QFileSystemWatcher::fileChanged, this, invalidated);
+        connect(&watcher_, &QFileSystemWatcher::directoryChanged, this, invalidated);
+        connect(&check_, &QFutureWatcher<SavedDxfState>::finished, this, [this] {
+            active_ = false;
+            if (std::exchange(retry_, false))
+                start();
+            else
+                state_ = check_.future().result();
+            onChanged();
+        });
+    }
+
+    ~SavedDxfCheck() override {
+        check_.cancel();
+    }
+
+    void setReference(const application::DxfExportReference *reference, bool rewritten = false) {
+        const auto path = reference ? QFileInfo(reference->path).filePath() : QString{};
+        const auto digest = reference ? QByteArray::fromStdString(reference->sha256) : QByteArray{};
+        if (!rewritten && path_ == path && digest_ == digest)
+            return;
+        if (path_ != path) {
+            const auto paths = watcher_.files() + watcher_.directories();
+            if (!paths.isEmpty())
+                watcher_.removePaths(paths);
+        }
+        path_ = path;
+        digest_ = digest;
+        request();
+    }
+
+    [[nodiscard]] SavedDxfState state() const {
+        return state_;
+    }
+    std::function<void()> onChanged = [] {};
+
+  private:
+    void request() {
+        state_ = path_.isEmpty() ? SavedDxfState::Unverified : SavedDxfState::Checking;
+        if (active_) {
+            retry_ = true;
+            check_.cancel();
+        } else
+            start();
+    }
+
+    void start() {
+        if (path_.isEmpty())
+            return;
+        const auto folders = watcher_.directories();
+        if (watcher_.files().contains(path_) || watcher_.addPath(path_)) {
+            if (!folders.isEmpty())
+                watcher_.removePaths(folders);
+        } else {
+            const auto folder = QFileInfo(path_).absolutePath();
+            if (!folders.contains(folder))
+                watcher_.addPath(folder);
+        }
+
+        auto job = std::make_shared<QPromise<SavedDxfState>>();
+        job->start();
+        active_ = true;
+        check_.setFuture(job->future());
+        QThreadPool::globalInstance()->start([job, path = path_, expected = digest_] {
+            if (!job->isCanceled())
+                job->addResult(readSavedDxf(path, expected, *job));
+            job->finish();
+        });
+    }
+
+    QFileSystemWatcher watcher_;
+    QFutureWatcher<SavedDxfState> check_;
+    QString path_;
+    QByteArray digest_;
+    SavedDxfState state_ = SavedDxfState::Unverified;
+    bool active_ = false;
+    bool retry_ = false;
+};
 
 struct BendColor {
     int aci;
@@ -143,13 +292,39 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     measure->setAccessibleName(QStringLiteral("Измерить"));
     measure->setCheckable(true);
     measure->setToolTip(QStringLiteral("Измерить"));
-    for (auto *button : {fit, measure}) {
+    auto *rotate = new QPushButton(previewIcons::rotate90(true), QString{}, this);
+    rotate->setObjectName(QStringLiteral("flatDxfRotate"));
+    rotate->setAccessibleName(QStringLiteral("Повернуть на 90° по часовой стрелке"));
+    const auto updateRotateHint = [this, rotate] {
+        rotate->setToolTip(QStringLiteral("%1\nТекущий угол — %2°")
+                               .arg(rotate->accessibleName())
+                               .arg(clockwiseQuarterTurns_ * 90));
+    };
+    updateRotateHint();
+    auto *mirrorX = new QPushButton(previewIcons::mirror(false), QString{}, this);
+    auto *mirrorY = new QPushButton(previewIcons::mirror(true), QString{}, this);
+    mirrorX->setObjectName(QStringLiteral("flatDxfMirrorX"));
+    mirrorY->setObjectName(QStringLiteral("flatDxfMirrorY"));
+    mirrorX->setToolTip(QStringLiteral("Отразить сверху вниз относительно оси X"));
+    mirrorY->setToolTip(QStringLiteral("Отразить слева направо относительно оси Y"));
+    for (auto *button : {mirrorX, mirrorY}) {
+        button->setCheckable(true);
+        button->setAccessibleName(button->toolTip());
+        button->setStyleSheet(QStringLiteral(
+            "QPushButton:checked{background:#E5F3F3;border:1px solid #087F83;border-radius:4px;}"
+            "QPushButton:checked:focus{border:2px solid #087F83;}"));
+    }
+    for (auto *button : {fit, measure, rotate, mirrorX, mirrorY}) {
         button->setAutoDefault(false);
         button->setIconSize(QSize(24, 24));
         button->setFixedSize(34, 34);
     }
     tools->addWidget(fit);
     tools->addWidget(measure);
+    tools->addSpacing(6);
+    tools->addWidget(rotate);
+    tools->addWidget(mirrorX);
+    tools->addWidget(mirrorY);
     tools->addStretch();
     auto *preview = preview_ = new FlatDxfPreview(this);
     preview->setDimensionDecimals(dimensionDecimals_);
@@ -192,6 +367,12 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     auto *size = size_ = new QLabel(this);
     size->setWordWrap(true);
     layout->addRow(size);
+    PartQuantityInput *quantityInput = nullptr;
+    if (planar) {
+        quantityInput = new PartQuantityInput(sidebar, QStringLiteral("flatDxfQuantity"),
+                                              session.partQuantity());
+        layout->addRow(QStringLiteral("Количество, шт."), quantityInput);
+    }
     auto *nominalCircleHoles =
         new QCheckBox(QStringLiteral("Круглые отверстия на заготовке"), sidebar);
     nominalCircleHoles->setObjectName(QStringLiteral("flatDxfNominalCircleHoles"));
@@ -215,16 +396,14 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     const auto *previousNotchDiameter = savedExport && savedExport->bendNotchDiameterMm
                                             ? &*savedExport->bendNotchDiameterMm
                                             : nullptr;
-    auto defaultMode = BendMarking::Full;
-    if (planar)
-        defaultMode = BendMarking::Off;
-    else if (previousNotchDiameter)
-        defaultMode = BendMarking::Notches;
-    else if (savedExport && !savedExport->includeBends)
-        defaultMode = BendMarking::Off;
-    else if (previousMarkCount >= 2)
-        defaultMode = BendMarking::Marks;
-    bendMode->setCurrentIndex(bendMode->findData(int(defaultMode)));
+    bool validRememberedMode = false;
+    const int rememberedMode = settings->value(bendModeKey).toInt(&validRememberedMode);
+    const int rememberedIndex =
+        !planar && validRememberedMode ? bendMode->findData(rememberedMode) : -1;
+    const auto fallbackMode = savedExport ? exportedBendMarking(*savedExport) : BendMarking::Full;
+    bendMode->setCurrentIndex(
+        rememberedIndex >= 0 ? rememberedIndex
+                             : bendMode->findData(int(planar ? BendMarking::Off : fallbackMode)));
     bendMode->setEnabled(!planar);
     auto *bendModeLabel = new QLabel(QStringLiteral("Разметка гибов"), sidebar);
     bendModeLabel->setBuddy(bendMode);
@@ -334,12 +513,24 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     layout->addRow(QStringLiteral("Цвет"), color);
 
     auto *buttons = new QHBoxLayout;
+    auto *groupByThickness = new QCheckBox(QStringLiteral("Папки по толщине и марке"), this);
+    groupByThickness->setObjectName(QStringLiteral("flatDxfGroupByThickness"));
+    groupByThickness->setToolTip(QStringLiteral("DXF сохраняется в подпапку выбранной папки.\n"
+                                                "Для листа 2 мм с маркой Ст-3 — «2 мм (Ст-3)».\n"
+                                                "Без марки — «2 мм»."));
+    groupByThickness->setChecked(settings->value(groupByThicknessKey, false).toBool());
+    connect(groupByThickness, &QCheckBox::toggled, this, [](bool enabled) {
+        auto groupingSettings = preferences();
+        groupingSettings->setValue(groupByThicknessKey, enabled);
+        groupingSettings->sync();
+    });
     auto *save = new QPushButton(QStringLiteral("Сохранить DXF…"), this);
     save->setObjectName(QStringLiteral("flatDxfSave"));
     save->setDefault(true);
     auto *close = new QPushButton(QStringLiteral("Закрыть"), this);
     close->setObjectName(QStringLiteral("flatDxfClose"));
     buttons->addStretch();
+    buttons->addWidget(groupByThickness);
     buttons->addWidget(save);
     buttons->addWidget(openFolder);
     buttons->addSpacing(8);
@@ -348,6 +539,12 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     connect(close, &QPushButton::clicked, this, &QDialog::reject);
 
     const auto revision = session.revision();
+    if (quantityInput)
+        connect(quantityInput, &QSpinBox::valueChanged, this,
+                [quantityInput, revision, &controller](int value) {
+                    if (!controller.setPartQuantity(revision, value))
+                        quantityInput->showQuantity(controller.session().partQuantity());
+                });
     const auto request = [&controller] {
         const auto &active = controller.session();
         return application::FlatPatternRequest{active.unfoldSettings(), active.manualThicknessMm()};
@@ -360,11 +557,28 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
     const auto current = [inputsCurrent, &controller] {
         return inputsCurrent() ? controller.dxfFlatPattern() : nullptr;
     };
+    const auto recognizedThickness =
+        [document](const application::FlatPattern &flat) -> std::optional<double> {
+        if (!document)
+            return {};
+        const auto &metadata = document->metadata();
+        if (metadata.thickness.status == application::ThicknessStatus::Detected &&
+            metadata.thickness.thicknessMm)
+            return metadata.thickness.thicknessMm;
+        const auto thickness = flat.info().thicknessMm;
+        if (std::isfinite(thickness) && thickness > 0)
+            return thickness;
+        // A restored cut cache contains the contours without their thickness.
+        return metadata.sheetProfile ? std::optional{metadata.sheetProfile->thicknessMm}
+                                     : application::suggestThickness(metadata.thickness);
+    };
     const auto saveDialogName = QStringLiteral("flatDxfFileDialog");
+    connect(this, &QDialog::finished, this,
+            [this, saveDialogName] { closeExportFileDialogs(this, saveDialogName); });
     const auto marking = [bendMode] {
         return static_cast<BendMarking>(bendMode->currentData().toInt());
     };
-    const auto options = [=] {
+    const auto options = [=, this] {
         const auto mode = marking();
         return FlatDxfOptions{mode == BendMarking::Full || mode == BendMarking::Marks,
                               layer->text().trimmed(),
@@ -372,7 +586,10 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                               mode == BendMarking::Marks ? markCount->value() : 0,
                               mode == BendMarking::Notches ? std::optional{notchDiameter->value()}
                                                            : std::nullopt,
-                              nominalCircleHoles->isChecked()};
+                              nominalCircleHoles->isChecked(),
+                              mirrorX->isChecked(),
+                              mirrorY->isChecked(),
+                              clockwiseQuarterTurns_};
     };
     const auto setParameter = [=](BendMarking mode) {
         QWidget *wanted = mode == BendMarking::Marks     ? static_cast<QWidget *>(markCount)
@@ -412,9 +629,17 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
         }
         status->setText(message);
     };
+    auto *fileCheck = new SavedDxfCheck(this);
     const auto refresh = [=, &controller, this] {
         const auto flat = current();
         const auto profile = flat ? flat->info().cutProfile : nullptr;
+        if (quantityInput) {
+            quantityInput->showQuantity(controller.session().partQuantity());
+            quantityInput->setEnabled(inputsCurrent() &&
+                                      !controller.isPreparingBendRadiusVariant());
+        }
+        groupByThickness->setEnabled(profile &&
+                                     !flatDxfSubdirectory(recognizedThickness(*flat)).isEmpty());
         const auto candidateCount =
             profile ? std::count_if(profile->nominalCircles.begin(), profile->nominalCircles.end(),
                                     [&](const auto &circle) {
@@ -463,23 +688,58 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                            saved->bendColor == selected.bendColor &&
                            saved->bendMarkCount == selected.bendMarkCount));
         const bool matchesHoles = saved && saved->nominalCircleHoles == roundHoles;
-        const bool showExport = canSave && matchesMarking && matchesHoles;
-        const bool showLastExport = candidateCount && matchesMarking && !matchesHoles;
+        const bool matchesOrientation =
+            saved &&
+            dxfOrientationKey(saved->clockwiseQuarterTurns, saved->mirrorX, saved->mirrorY) ==
+                dxfOrientationKey(selected.clockwiseQuarterTurns, selected.mirrorX,
+                                  selected.mirrorY);
+        const bool showExport = canSave && matchesMarking && matchesHoles && matchesOrientation;
+        const auto savedMode = saved ? exportedBendMarking(*saved) : mode;
+        const bool historyForRememberedMode = savedMode != mode && rememberedIndex >= 0 &&
+                                              bendMode->currentIndex() == rememberedIndex;
+        const bool showLastExport =
+            profile &&
+            (historyForRememberedMode ||
+             (matchesMarking && ((candidateCount && !matchesHoles) || !matchesOrientation)));
+        fileCheck->setReference(saved ? &*saved : nullptr);
+        const auto fileState = fileCheck->state();
+        const bool verified = fileState == SavedDxfState::Matches;
         openFolder->setVisible(showExport || showLastExport);
         if (showExport || showLastExport) {
-            openFolder->setText(showLastExport ? QStringLiteral("Папка последнего DXF")
-                                               : QStringLiteral("Открыть папку"));
+            openFolder->setText(showExport && verified ? QStringLiteral("Открыть папку")
+                                                       : QStringLiteral("Папка последнего DXF"));
             auto path = QDir::toNativeSeparators(QFileInfo(saved->path).filePath());
-            if (showLastExport)
+            if (historyForRememberedMode && verified)
+                path.prepend(QStringLiteral("Разметка в файле — %1\n")
+                                 .arg(bendMode->itemText(bendMode->findData(int(savedMode)))));
+            if (showLastExport && verified && !matchesHoles)
                 path.prepend(saved->nominalCircleHoles ? QStringLiteral("Круглые отверстия\n")
                                                        : QStringLiteral("Расчётный контур\n"));
+            if (showLastExport && verified && !matchesOrientation) {
+                QStringList orientation;
+                if (saved->clockwiseQuarterTurns)
+                    orientation.push_back(
+                        QStringLiteral("Поворот %1°").arg(saved->clockwiseQuarterTurns * 90));
+                QStringList axes;
+                if (saved->mirrorX)
+                    axes.push_back(QStringLiteral("X"));
+                if (saved->mirrorY)
+                    axes.push_back(QStringLiteral("Y"));
+                if (!axes.isEmpty())
+                    orientation.push_back(
+                        QStringLiteral("Отражение по %1").arg(axes.join(QStringLiteral(" и "))));
+                if (orientation.isEmpty())
+                    orientation.push_back(QStringLiteral("Исходная ориентация"));
+                path.prepend(orientation.join(u'\n') + u'\n');
+            }
             openFolder->setToolTip(path);
         }
         preview->setBends(useBends && validMarks,
                           QColor::fromRgb(bendColor(selected.bendColor).rgb),
                           selected.bendMarkCount);
-        fit->setEnabled(bool(profile));
-        measure->setEnabled(bool(profile));
+        preview->setOrientation(selected.clockwiseQuarterTurns, selected.mirrorX, selected.mirrorY);
+        for (auto *button : {fit, measure, rotate, mirrorX, mirrorY})
+            button->setEnabled(bool(profile));
         if (!profile)
             measure->setChecked(false);
         refreshSize();
@@ -528,11 +788,8 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
             status->setText(problem + hint);
         } else {
             QString message;
-            if (showExport) {
-                const QFileInfo file(saved->path);
-                message = file.isAbsolute() && file.isFile()
-                              ? QStringLiteral("DXF сохранён.")
-                              : QStringLiteral("Сохранённый DXF не найден.");
+            if (showExport || (showLastExport && fileState == SavedDxfState::Changed)) {
+                message = savedDxfStatus(fileState);
             } else {
                 message = QStringLiteral("Контуры резки в слое 0 · 1:1, мм");
                 if (planar)
@@ -551,6 +808,7 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
             setExportStatus(std::move(message), marks);
         }
     };
+    fileCheck->onChanged = refresh;
     connect(openFolder, &QPushButton::clicked, this, [=, this, &controller] {
         const auto &saved = controller.dxfExport();
         if (!saved)
@@ -606,19 +864,50 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                     rebuildTimer->start(0);
             });
     connect(bendMode, &QComboBox::currentIndexChanged, this, refresh);
+    connect(bendMode, &QComboBox::activated, this, [bendMode, planar](int index) {
+        if (planar)
+            return;
+        auto markingSettings = preferences();
+        markingSettings->setValue(bendModeKey, bendMode->itemData(index));
+        markingSettings->sync();
+    });
+    connect(rotate, &QPushButton::clicked, this, [=, this] {
+        clockwiseQuarterTurns_ = (clockwiseQuarterTurns_ + 1) % 4;
+        const QSignalBlocker blockX(mirrorX);
+        const QSignalBlocker blockY(mirrorY);
+        // Keep the reflection aligned with the rotated view.
+        const bool reflectedX = mirrorX->isChecked();
+        mirrorX->setChecked(mirrorY->isChecked());
+        mirrorY->setChecked(reflectedX);
+        updateRotateHint();
+        refresh();
+    });
+    connect(mirrorX, &QPushButton::toggled, this, refresh);
+    connect(mirrorY, &QPushButton::toggled, this, refresh);
     connect(nominalCircleHoles, &QCheckBox::toggled, this, refresh);
     connect(markCount, &QSpinBox::valueChanged, this, refresh);
     connect(notchDiameter, &QDoubleSpinBox::valueChanged, this, refresh);
     connect(layer, &QLineEdit::textChanged, this, refresh);
     connect(colors, &QButtonGroup::idClicked, this, refresh);
     connect(save, &QPushButton::clicked, this, [=, this, &controller] {
+        if (quantityInput)
+            quantityInput->interpretText();
         const auto flat = current();
-        if (!flat || !flat->info().cutProfile || controller.isBendRadiusEditing())
+        if (!document || !flat || !flat->info().cutProfile || controller.isBendRadiusEditing())
             return;
         const auto selected = options();
+        const auto quantity = controller.session().partQuantity();
+        const auto grade = controller.session().partMaterialGrade();
+        const bool groupRequested = groupByThickness->isChecked();
+        const auto thickness = recognizedThickness(*flat);
+        const auto gradeText = QString::fromStdString(grade);
+        const auto subdirectory =
+            groupRequested ? flatDxfSubdirectory(thickness, gradeText) : QString{};
+        const bool grouped = !subdirectory.isEmpty();
         chooseExportFile(
             this, saveDialogName, QStringLiteral("Сохранить развёртку для резки"),
-            suggestedFlatDxfPath(modelPath), QStringLiteral("DXF (*.dxf)"), QStringLiteral("dxf"),
+            suggestedFlatDxfPath(modelPath, thickness, quantity, gradeText),
+            QStringLiteral("DXF (*.dxf)"), QStringLiteral("dxf"),
             [=, this, &controller](const QString &path) {
                 if (!isVisible())
                     return;
@@ -626,16 +915,48 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                     status->setText(QStringLiteral("Развёртка изменилась. Повторите сохранение."));
                     return;
                 }
-                if (selected != options()) {
+                if (quantity != controller.session().partQuantity()) {
+                    status->setText(QStringLiteral("Количество изменилось. Повторите сохранение."));
+                    return;
+                }
+                if (grade != controller.session().partMaterialGrade()) {
+                    status->setText(QStringLiteral("Марка изменилась. Повторите сохранение."));
+                    return;
+                }
+                if (selected != options() || groupRequested != groupByThickness->isChecked()) {
                     status->setText(QStringLiteral("Настройки изменились. Повторите сохранение."));
                     return;
                 }
-                const auto error = writeFlatDxf(path, flat->info(), selected);
+                if (grouped) {
+                    const QFileInfo target(path);
+                    if (target.isDir()) {
+                        status->setText(QStringLiteral("Путь «%1» занят папкой.")
+                                            .arg(QDir::toNativeSeparators(path)));
+                        return;
+                    }
+                    const QFileInfo folder(target.absolutePath());
+                    if (!folder.isDir()) {
+                        std::error_code reason;
+                        std::filesystem::create_directory(folder.filesystemFilePath(), reason);
+                        if (reason && !QFileInfo(folder.filePath()).isDir()) {
+                            const auto message =
+                                reason == std::errc::file_exists
+                                    ? QStringLiteral("На этом месте уже есть файл.")
+                                    : QString::fromStdString(reason.message());
+                            status->setText(
+                                QStringLiteral("Не удалось создать папку «%1».\n%2")
+                                    .arg(QDir::toNativeSeparators(folder.filePath()), message));
+                            return;
+                        }
+                    }
+                }
+                std::string digest;
+                const auto error = writeFlatDxf(path, flat->info(), selected, &digest);
                 if (!error.isEmpty()) {
                     status->setText(error);
                     return;
                 }
-                rememberFlatDxfDirectory(path);
+                rememberFlatDxfDirectory(path, grouped);
                 if (selected.includeBends || selected.bendNotchDiameterMm) {
                     auto saved = preferences();
                     if (selected.includeBends) {
@@ -651,9 +972,12 @@ FlatDxfDialog::FlatDxfDialog(ImportController &controller,
                 controller.recordDxfExport(
                     {QFileInfo(path).filesystemAbsoluteFilePath(), selected.includeBends,
                      selected.bendLayer.toStdString(), selected.bendColor, selected.bendMarkCount,
-                     selected.bendNotchDiameterMm, selected.nominalCircleHoles});
+                     selected.bendNotchDiameterMm, selected.nominalCircleHoles, selected.mirrorX,
+                     selected.mirrorY, selected.clockwiseQuarterTurns, std::move(digest)});
+                fileCheck->setReference(&*controller.dxfExport(), true);
                 refresh();
-            });
+            },
+            false, subdirectory);
     });
     refresh();
 }

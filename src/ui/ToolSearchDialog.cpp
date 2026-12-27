@@ -49,10 +49,11 @@ ToolSearchDialog::ToolSearchDialog(QWidget *parent) : QDialog(parent) {
     detail_->setStyleSheet("color:#526171");
     layout->addWidget(detail_);
     auto *buttons = new QHBoxLayout;
-    auto *ways = new QToolButton(this);
-    ways->setText(QStringLiteral("Другие способы"));
-    ways->setPopupMode(QToolButton::InstantPopup);
-    auto *menu = new QMenu(ways);
+    ways_ = new QToolButton(this);
+    ways_->setObjectName("checkedToolWays");
+    ways_->setText(QStringLiteral("Другие способы"));
+    ways_->setPopupMode(QToolButton::InstantPopup);
+    auto *menu = new QMenu(ways_);
     auto *quick = menu->addAction(QStringLiteral("Быстро по параметрам"));
     quick->setObjectName("checkedToolQuick");
     connect(quick, &QAction::triggered, this, [this] {
@@ -65,8 +66,8 @@ ToolSearchDialog::ToolSearchDialog(QWidget *parent) : QDialog(parent) {
         if (onManual)
             onManual();
     });
-    ways->setMenu(menu);
-    buttons->addWidget(ways);
+    ways_->setMenu(menu);
+    buttons->addWidget(ways_);
     buttons->addStretch();
     action_ = new QPushButton(this);
     action_->setObjectName("checkedToolProgressAction");
@@ -85,6 +86,7 @@ void ToolSearchDialog::begin() {
     resumable_ = false;
     action_->setText(QStringLiteral("Отменить"));
     busyIndicator_->show();
+    ways_->show();
     progress({}, {});
     adjustSize();
     show();
@@ -114,18 +116,25 @@ void ToolSearchDialog::progress(const application::BendRouteProgress &p, const Q
                          ? QStringLiteral("Проверено установок: %1").arg(p.checkedOperations)
                          : QString{});
 }
-void ToolSearchDialog::finish(application::BendRouteErrorCode code, const QString &reason) {
+void ToolSearchDialog::finish(application::BendRouteErrorCode code, const QString &reason,
+                              bool sheetPreparationFailed) {
     busy_ = false;
     using Code = application::BendRouteErrorCode;
     resumable_ = code == Code::SearchLimit;
     busyIndicator_->hide();
-    title_->setText(resumable_ ? QStringLiteral("Проверка не завершена")
+    ways_->setVisible(!sheetPreparationFailed);
+    if (sheetPreparationFailed)
+        progress({}, {});
+    title_->setText(sheetPreparationFailed ? QStringLiteral("Не удалось подготовить деталь")
+                    : resumable_ ? QStringLiteral("Проверка не завершена")
                     : code == Code::Unsupported ? QStringLiteral("Проверка ограничена")
                     : code == Code::NoRoute ? QStringLiteral("Проверенный вариант не найден")
                                             : QStringLiteral("Не удалось завершить проверку"));
     detail_->setText(
-        resumable_ ? QStringLiteral("Достигнут лимит поиска. Можно продолжить с готовыми "
-                                    "проверками или выбрать инструмент другим способом.")
+        sheetPreparationFailed ? QStringLiteral("Геометрия детали пока не поддерживается для "
+                                                "симуляции. Проверка установок не началась.")
+        : resumable_ ? QStringLiteral("Достигнут лимит поиска. Можно продолжить с готовыми "
+                                      "проверками или выбрать инструмент другим способом.")
         : code == Code::Unsupported
             ? QStringLiteral("Попробуйте другой инструмент или ручной порядок.")
             : QStringLiteral("Можно попробовать быстрый или ручной выбор инструмента."));

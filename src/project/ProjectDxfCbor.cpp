@@ -200,6 +200,18 @@ FlatPatternPtr readCutData(const QCborMap &data, qint64 version) {
     return flat;
 }
 
+QString exportReferenceKey(bool rotated, bool mirrored) {
+    return rotated    ? QStringLiteral("orientedExport")
+           : mirrored ? QStringLiteral("mirroredExport")
+                      : QStringLiteral("export");
+}
+
+bool validFileSha256(const std::string &sha256) {
+    return sha256.size() == 64 && std::all_of(sha256.begin(), sha256.end(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
 QCborMap writeReference(const DxfExportReference &ref, const std::filesystem::path &project) {
     const QFileInfo file(ref.path);
     const QDir folder = QFileInfo(project).absoluteDir();
@@ -218,6 +230,14 @@ QCborMap writeReference(const DxfExportReference &ref, const std::filesystem::pa
         data.insert(QStringLiteral("bendNotchDiameterMm"), *ref.bendNotchDiameterMm);
     if (ref.nominalCircleHoles)
         data.insert(QStringLiteral("nominalCircleHoles"), true);
+    if (ref.mirrorX)
+        data.insert(QStringLiteral("mirrorX"), true);
+    if (ref.mirrorY)
+        data.insert(QStringLiteral("mirrorY"), true);
+    if (ref.clockwiseQuarterTurns != 0)
+        data.insert(QStringLiteral("clockwiseQuarterTurns"), ref.clockwiseQuarterTurns);
+    if (validFileSha256(ref.sha256))
+        data.insert(QStringLiteral("fileSha256"), QString::fromStdString(ref.sha256));
     return data;
 }
 
@@ -234,6 +254,10 @@ std::optional<DxfExportReference> readReference(const QCborMap &ref,
     const auto notches = ref.value(QStringLiteral("bendNotchDiameterMm"));
     const auto diameter = notches.toDouble(invalidNumber);
     const auto nominal = ref.value(QStringLiteral("nominalCircleHoles"));
+    const auto mirrorX = ref.value(QStringLiteral("mirrorX"));
+    const auto mirrorY = ref.value(QStringLiteral("mirrorY"));
+    const auto rotation = ref.value(QStringLiteral("clockwiseQuarterTurns"));
+    const auto quarterTurns = rotation.toInteger(0);
     if (path.size() > 32768 || path.contains(QChar::Null) ||
         !clean.endsWith(QStringLiteral(".dxf"), Qt::CaseInsensitive) || !relative.isBool() ||
         (relative.toBool() &&
@@ -243,17 +267,28 @@ std::optional<DxfExportReference> readReference(const QCborMap &ref,
                                   markCount > std::numeric_limits<int>::max())) ||
         (!notches.isUndefined() &&
          (bends.toBool() || !marks.isUndefined() || !coordinate(diameter) || diameter <= 0)) ||
-        (!nominal.isUndefined() && !nominal.isBool()))
+        (!nominal.isUndefined() && !nominal.isBool()) ||
+        (!mirrorX.isUndefined() && !mirrorX.isBool()) ||
+        (!mirrorY.isUndefined() && !mirrorY.isBool()) ||
+        (!rotation.isUndefined() &&
+         (!rotation.isInteger() || quarterTurns < 0 || quarterTurns > 3)))
         return {};
     const auto resolved =
         relative.toBool() ? QFileInfo(project).absoluteDir().absoluteFilePath(clean) : clean;
+    auto sha256 = ref.value(QStringLiteral("fileSha256")).toString().toStdString();
+    if (!validFileSha256(sha256))
+        sha256.clear();
     return DxfExportReference{QFileInfo(resolved).filesystemFilePath(),
                               bends.toBool(),
                               layer.toStdString(),
                               static_cast<int>(color),
                               marks.isUndefined() ? 0 : static_cast<int>(markCount),
                               notches.isUndefined() ? std::nullopt : std::optional{diameter},
-                              nominal.toBool()};
+                              nominal.toBool(),
+                              mirrorX.toBool(),
+                              mirrorY.toBool(),
+                              static_cast<int>(quarterTurns),
+                              std::move(sha256)};
 }
 } // namespace
 
@@ -267,13 +302,17 @@ QCborMap writeProjectDxf(const ProjectDxf &dxf, const QCborMap &inputs,
     const bool hasNominal = data.contains(QStringLiteral("nominalCircles"));
     auto version = hasNominal ? nominalCirclesCacheVersion : cacheVersion;
     if (dxf.exported && QFileInfo(dxf.exported->path).isAbsolute() &&
-        (!dxf.exported->nominalCircleHoles || hasNominal)) {
+        (!dxf.exported->nominalCircleHoles || hasNominal) &&
+        dxf.exported->clockwiseQuarterTurns >= 0 && dxf.exported->clockwiseQuarterTurns <= 3) {
         const auto reference = writeReference(*dxf.exported, project);
         if (!hasNominal && reference.contains(QStringLiteral("bendNotchDiameterMm")))
             version = notchesCacheVersion;
         else if (!hasNominal && reference.contains(QStringLiteral("bendMarkCount")))
             version = marksCacheVersion;
-        data.insert(QStringLiteral("export"), reference);
+        // Older readers disregard references for orientations they do not recognize.
+        data.insert(exportReferenceKey(dxf.exported->clockwiseQuarterTurns != 0,
+                                       dxf.exported->mirrorX || dxf.exported->mirrorY),
+                    reference);
     }
     const auto payload = QCborValue(data).toCbor();
     if (payload.size() > maximumBytes)
@@ -301,9 +340,16 @@ ProjectDxf readProjectDxf(const QCborValue &value, const QCborMap &inputs,
     auto flat = readCutData(data, version);
     if (!flat)
         return {};
-    auto reference = readReference(data.value(QStringLiteral("export")).toMap(), project);
-    if (reference && reference->nominalCircleHoles &&
-        flat->info().cutProfile->nominalCircles.empty())
+    const bool rotated = data.contains(QStringLiteral("orientedExport"));
+    const bool mirrored = data.contains(QStringLiteral("mirroredExport"));
+    if ((rotated && mirrored) || ((rotated || mirrored) && data.contains(QStringLiteral("export"))))
+        return {std::move(flat), {}};
+    const auto key = exportReferenceKey(rotated, mirrored);
+    auto reference = readReference(data.value(key).toMap(), project);
+    if (reference &&
+        (exportReferenceKey(reference->clockwiseQuarterTurns != 0,
+                            reference->mirrorX || reference->mirrorY) != key ||
+         (reference->nominalCircleHoles && flat->info().cutProfile->nominalCircles.empty())))
         reference.reset();
     return {std::move(flat), std::move(reference)};
 }

@@ -6,8 +6,10 @@
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepGProp.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepTools.hxx>
@@ -17,6 +19,7 @@
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <Poly_Triangulation.hxx>
+#include <Precision.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
@@ -25,7 +28,9 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
 
 namespace bending::cad {
 namespace {
@@ -214,7 +219,7 @@ splitDisplayFace(const TopoDS_Face &face, std::span<const FlatDisplayRegion> reg
 FlatCutoutDisplay flatCutoutDisplay(const TopoDS_Shape &source,
                                     const std::vector<FlatDisplayRegion> &regions, gp_Vec shift,
                                     double tolerance, std::stop_token stop,
-                                    const SheetOrientationData *orientation) {
+                                    const SheetOrientationData *orientation, FlatDisplayUse use) {
     const auto cancelled = [&] {
         if (stop.stop_requested())
             throw application::FlatPatternError{application::FlatPatternErrorCode::Cancelled,
@@ -232,11 +237,69 @@ FlatCutoutDisplay flatCutoutDisplay(const TopoDS_Shape &source,
         boxes.push_back(box);
     }
     std::size_t ownerQueries = 0;
+    const bool routeSkin = use == FlatDisplayUse::RouteSkin;
+    std::vector<std::vector<std::unique_ptr<BRepClass3d_SolidClassifier>>> classifiersBySolid;
+    std::vector<std::pair<std::size_t, gp_Pnt>> candidates;
+    candidates.reserve(regions.size());
+    if (routeSkin)
+        classifiersBySolid.resize(regions.size());
+    constexpr std::size_t maxRefinedPoints = 4096;
+    std::map<std::array<double, 3>, std::optional<gp_Pnt>> refinedPoints;
+    const auto refine = [&](gp_Pnt p) -> std::optional<gp_Pnt> {
+        const std::array key{p.X(), p.Y(), p.Z()};
+        check(std::ranges::all_of(key, [](double v) { return std::isfinite(v); }),
+              "Non-finite source skin node");
+        if (const auto found = refinedPoints.find(key); found != refinedPoints.end())
+            return found->second;
+        if (refinedPoints.size() >= maxRefinedPoints)
+            return {};
+        std::optional<gp_Pnt> retainedPoint;
+        try {
+            const auto vertex = BRepBuilderAPI_MakeVertex(p).Vertex();
+            for (const auto &[index, candidate] : candidates) {
+                cancelled();
+                auto &components = classifiersBySolid[index];
+                if (components.empty()) {
+                    TopTools_IndexedMapOfShape solids;
+                    TopExp::MapShapes(regionSolids[index], TopAbs_SOLID, solids);
+                    for (int i = 1; i <= solids.Extent(); ++i)
+                        components.push_back(
+                            std::make_unique<BRepClass3d_SolidClassifier>(solids(i)));
+                }
+                const bool outside = !components.empty() &&
+                                     std::ranges::all_of(components, [&](const auto &classifier) {
+                                         cancelled();
+                                         classifier->Perform(p, tolerance);
+                                         return classifier->State() == TopAbs_OUT;
+                                     });
+                if (outside) {
+                    const BRepExtrema_DistShapeShape distance(vertex, regionSolids[index]);
+                    cancelled();
+                    if (distance.IsDone() && std::isfinite(distance.Value()) &&
+                        distance.Value() > tolerance)
+                        continue;
+                }
+                retainedPoint = candidate;
+            }
+        } catch (const Standard_Failure &) {
+            retainedPoint.reset();
+        }
+        refinedPoints.emplace(key, retainedPoint);
+        return retainedPoint;
+    };
     const auto map = [&](gp_Pnt p, const TopoDS_Face &face, std::optional<std::size_t> &owner) {
         cancelled();
         if (owner)
             return regions[*owner].map(p).Translated(shift);
-        std::optional<gp_Pnt> mapped;
+        const auto proveFaceOwner = [&] {
+            owner = sourceFaceRegionOwner(face, regionSolids, boxes, tolerance, ownerQueries, stop);
+            cancelled();
+            if (!owner)
+                throw SplitSourceFace{};
+            throw RetryWithFaceOwner{};
+        };
+        candidates.clear();
+        bool different = false;
         for (std::size_t i = 0; i < regions.size(); ++i) {
             if (boxes[i].IsOut(p))
                 continue;
@@ -244,18 +307,20 @@ FlatCutoutDisplay flatCutoutDisplay(const TopoDS_Shape &source,
             if (classifiers[i]->State() != TopAbs_IN && classifiers[i]->State() != TopAbs_ON)
                 continue;
             const auto next = regions[i].map(p).Translated(shift);
-            if (mapped && mapped->Distance(next) > .02) {
-                owner =
-                    sourceFaceRegionOwner(face, regionSolids, boxes, tolerance, ownerQueries, stop);
-                cancelled();
-                if (!owner)
-                    throw SplitSourceFace{};
-                throw RetryWithFaceOwner{};
-            }
-            mapped = next;
+            if (std::ranges::any_of(candidates, [&](const auto &candidate) {
+                    return candidate.second.Distance(next) > .02;
+                }))
+                proveFaceOwner();
+            if (routeSkin && !candidates.empty())
+                different |= !candidates.back().second.IsEqual(next, Precision::Confusion());
+            candidates.emplace_back(i, next);
         }
-        check(mapped.has_value(), "A source cutout surface is outside the unfolded regions");
-        return *mapped;
+        // Refinement removes candidates from the already coherent set.
+        if (different)
+            if (const auto refined = refine(p))
+                return *refined;
+        check(!candidates.empty(), "A source cutout surface is outside the unfolded regions");
+        return candidates.back().second;
     };
     BRepBuilderAPI_Copy copier(source, true, false);
     auto copy = copier.Shape();

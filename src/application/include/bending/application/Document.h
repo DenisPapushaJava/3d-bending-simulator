@@ -2,7 +2,7 @@
 
 #include "bending/application/Thickness.h"
 #include "bending/core/SheetProfile.h"
-#include "bending/core/ToolSelection.h"
+#include "bending/core/ToolGeometryValues.h"
 
 #include <array>
 #include <cstddef>

@@ -1,16 +1,15 @@
 #include "Backgauge.h"
 #include "BendOperation.h"
 #include "CadPreview.h"
-#include "FlatPatternDisplay.h"
 #include "GeometryCacheInternal.h"
 #include "JointBends.h"
 #include "RouteDraftCache.h"
 #include "RouteDraftGeometry.h"
 #include "RouteGeometry.h"
 #include "RouteSheetFeatures.h"
+#include "RouteState.h"
 #include "ShapeVolumeDifference.h"
-#include "SheetOrientation.h"
-#include "bending/cad/FlatPatternBuilder.h"
+#include "SheetGeometry.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/cad/occt/DocumentAccess.h"
 #include "bending/cad/occt/FlatPatternAccess.h"
@@ -18,7 +17,6 @@
 #include "bending/core/ToolSelection.h"
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
-#include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
@@ -28,8 +26,7 @@
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <Standard_Failure.hxx>
-#include <TopExp.hxx>
-#include <TopTools_IndexedMapOfShape.hxx>
+#include <TopTools_ListOfShape.hxx>
 #include <TopoDS_Compound.hxx>
 #include <algorithm>
 #include <array>
@@ -49,6 +46,7 @@
 #include <sstream>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace bending::cad {
 namespace {
@@ -71,10 +69,19 @@ void cancelled(std::stop_token stop) {
     if (stop.stop_requested())
         throw BendRouteError{BendRouteErrorCode::Cancelled, "Cancelled"};
 }
-FlatPatternPtr routeFlat(FlatPatternPtr flat, const BendAnalysis &analysis) {
+BendRouteError sheetPreparationError(const FlatPatternError &failure) {
+    return {.code = failure.code == FlatPatternErrorCode::Cancelled
+                        ? BendRouteErrorCode::Cancelled
+                        : BendRouteErrorCode::Unsupported,
+            .detail = failure.detail,
+            .sheetPreparationFailed = failure.code == FlatPatternErrorCode::UnsupportedGeometry};
+}
+FlatPatternPtr routeFlat(FlatPatternPtr flat, const BendAnalysis &analysis) try {
     const auto &layout = OcctFlatPatternAccess::layout(*flat);
     check(!layout.usesJoinedWallFaces, "Bend route requires the original wall topology");
     check(!layout.hasPresentationOnlyBends, "Bend route requires complete unfolded solids");
+    check(layout.bends.size() == analysis.bends.size(),
+          "Bend route requires all bend zones to belong to the imported sheet");
     std::vector<std::size_t> parents(layout.walls.size(), layout.walls.size());
     check(!parents.empty(), "Bend route requires a root wall");
     parents.front() = 0;
@@ -121,6 +128,9 @@ FlatPatternPtr routeFlat(FlatPatternPtr flat, const BendAnalysis &analysis) {
         }
     }
     return flat;
+} catch (BendRouteError &error) {
+    error.sheetPreparationFailed = error.code == BendRouteErrorCode::Unsupported;
+    throw;
 }
 template <class Op>
 TopoDS_Shape boolean(const TopoDS_Shape &a, const TopoDS_Shape &b, double tolerance,
@@ -144,32 +154,6 @@ TopoDS_Shape boolean(const TopoDS_Shape &a, const TopoDS_Shape &b, double tolera
 TopoDS_Shape moved(const TopoDS_Shape &s, const gp_Trsf &map) {
     return BRepBuilderAPI_Transform(s, map, true).Shape();
 }
-TopoDS_Shape fused(const std::vector<TopoDS_Shape> &solids, double tolerance,
-                   std::stop_token stop) {
-    cancelled(stop);
-    check(!solids.empty(), "No material regions");
-    if (solids.size() == 1)
-        return solids.front();
-    TopTools_ListOfShape arguments, tools;
-    arguments.Append(solids.front());
-    for (std::size_t i = 1; i < solids.size(); ++i)
-        tools.Append(solids[i]);
-    BRepAlgoAPI_Fuse op;
-    op.SetArguments(arguments);
-    op.SetTools(tools);
-    op.SetNonDestructive(true);
-    op.SetRunParallel(false);
-    op.SetFuzzyValue(tolerance);
-    op.Build();
-    cancelled(stop);
-    if (!op.IsDone() || op.HasErrors() || !BRepCheck_Analyzer(op.Shape()).IsValid())
-        throw BendRouteError{BendRouteErrorCode::Failed, "Route material union failed"};
-    return op.Shape();
-}
-struct State {
-    std::shared_ptr<const CadDocument> document;
-    std::vector<std::optional<std::size_t>> indices;
-};
 struct CheckedTransition {
     BendPreviewPtr preview;
     std::size_t rootSide; // Verified by the comparison with the complete predecessor.
@@ -337,9 +321,10 @@ struct CacheData {
     std::optional<double> thickness;
     FlatPatternPtr flat;
     std::optional<std::vector<ReverseTabHint>> reverseTabs;
+    std::optional<std::vector<BackgaugeRankingFace>> gaugeFaces;
     std::shared_ptr<const RouteDraftBasis> draftBasis;
     RouteDraftCache drafts;
-    std::map<Mask, std::shared_ptr<const State>> states;
+    std::map<Mask, std::shared_ptr<const RouteState>> states;
     std::list<Mask> stateOrder;
     // Exact inputs are compared once per operation/request and shared by all its state keys.
     std::vector<std::weak_ptr<const TransitionInputs>> inputs;
@@ -435,17 +420,69 @@ class RouteSearch {
     struct CommonAssemblyBudget {};
     std::size_t phaseCheckLimit = 0;
     unsigned pairedContinuationTimeMs = 0;
-    std::map<std::pair<Mask, std::size_t>, bool> frontPreferences;
-    bool preferredSide(Mask mask, const RouteOperation &op, Mask removed) {
+    struct ProgressContinuation {
+        std::chrono::steady_clock::time_point deadline;
+        std::size_t depth = 0;
+        std::size_t builds = 0;
+        std::optional<TransitionKey> lastConfirmed = {};
+    };
+    std::optional<ProgressContinuation> progressContinuation;
+    struct FeedExtent {
+        bool reversed;
+        bool majorityInFront = false;
+        double frontMm = 0;
+        double rearMm = 0;
+    };
+    struct FeedPreference {
+        bool reversed;
+        bool singleProbe = false;
+    };
+    std::map<std::pair<Mask, std::size_t>, FeedExtent> frontPreferences;
+    FeedExtent feedExtent(const RoutePlacement &placement, const gp_Trsf &machine,
+                          const RecognizedBend &bend, bool preferredReversed) const {
+        Bnd_Box box;
+        double front = 0, rear = 0, crossing = 0;
+        bool materialKnown = true;
+        for (std::size_t i = 0; i < wallBounds.size(); ++i) {
+            const auto bounds = wallBounds[i].Transformed(machine * placement.walls[i]);
+            box.Add(bounds);
+            const double amount = wallVolumes[i];
+            if (bounds.IsVoid() || bounds.IsOpen() || !std::isfinite(amount) || amount <= 0)
+                materialKnown = false;
+            else if (bounds.CornerMax().X() <= 0)
+                front += amount;
+            else if (bounds.CornerMin().X() >= 0)
+                rear += amount;
+            else
+                crossing += amount;
+        }
+        // Crossing walls could all be on the smaller side. Count that uncertainty in full.
+        const bool majority =
+            materialKnown && std::abs(front - rear) > crossing + .01 * (front + rear + crossing);
+        if (majority)
+            preferredReversed = rear > front;
+        if (box.IsVoid() || box.IsOpen())
+            return {preferredReversed};
+        const double frontMm = -box.CornerMin().X(), rearMm = box.CornerMax().X();
+        if (!majority && std::abs(frontMm - rearMm) > std::max(.5, bend.thicknessMm))
+            preferredReversed = rearMm > frontMm;
+        return {preferredReversed, majority, preferredReversed ? rearMm : frontMm,
+                preferredReversed ? frontMm : rearMm};
+    }
+    FeedPreference preferredSide(Mask mask, const RouteOperation &op, Mask removed) {
         if (!request.withTools || !request.allowWorkpieceRotation || !op.tools)
-            return op.workpieceReversed;
+            return {op.workpieceReversed};
         const auto key = std::pair{mask, static_cast<std::size_t>(removed)};
-        if (const auto found = frontPreferences.find(key); found != frontPreferences.end())
-            return found->second;
+        const bool rankGauge = request.automatic && request.rankCandidates && op.tools->backgauge &&
+                               std::has_single_bit(removed) && cache->gaugeFaces &&
+                               !cache->gaugeFaces->empty();
+        auto cached = frontPreferences.find(key);
+        if (!rankGauge && cached != frontPreferences.end())
+            return {cached->second.reversed};
         const auto link = std::find_if(layout->bends.begin(), layout->bends.end(),
                                        [&](const auto &b) { return b.bendIndex == op.bendIndex; });
         if (link == layout->bends.end())
-            return op.workpieceReversed;
+            return {op.workpieceReversed};
         std::vector<double> progress(request.operations.size());
         for (std::size_t i = 0; i < progress.size(); ++i)
             progress[i] = !(removed & (Mask{1} << i)) && (mask & (Mask{1} << i)) ? 1. : 0.;
@@ -454,52 +491,56 @@ class RouteSearch {
         const auto state = simulation::draftPressState(
             {b.thicknessMm, b.innerRadiusMm, b.angleRadians, b.lengthMm, 1, 1}, *op.tools, 0);
         if (!state)
-            return op.workpieceReversed;
+            return {op.workpieceReversed};
         const auto a = state->section.fixed[0], end = state->section.fixed[1];
         gp_Trsf machine;
         machine.SetDisplacement(link->sectionAxes.Transformed(positions.walls[link->parent]),
                                 gp_Ax3(gp_Pnt(a.x, a.y, (op.tools->lengthMm - b.lengthMm) / 2),
                                        gp_Dir(0, 0, 1), gp_Dir(a.x - end.x, a.y - end.y, 0)));
-        if (referenceAxes[op.bendIndex].Dot(link->sectionAxes.Direction()) < 0) {
-            gp_Trsf turn;
-            turn.SetRotation(gp_Ax1(gp_Pnt(0, 0, op.tools->lengthMm / 2), gp_Dir(0, 1, 0)),
-                             std::numbers::pi);
+        gp_Trsf turn;
+        turn.SetRotation(gp_Ax1(gp_Pnt(0, 0, op.tools->lengthMm / 2), gp_Dir(0, 1, 0)),
+                         std::numbers::pi);
+        if (referenceAxes[op.bendIndex].Dot(link->sectionAxes.Direction()) < 0)
             machine = turn * machine;
+        if (cached == frontPreferences.end())
+            cached = frontPreferences
+                         .emplace(key, feedExtent(positions, machine, b, op.workpieceReversed))
+                         .first;
+        const auto &handling = cached->second;
+        if (rankGauge) {
+            const auto first = backgaugeContactRank(*cache->gaugeFaces, positions.walls, machine,
+                                                    *op.tools, b.thicknessMm, stop);
+            const auto second =
+                backgaugeContactRank(*cache->gaugeFaces, positions.walls, turn * machine, *op.tools,
+                                     b.thicknessMm, stop);
+            cancelled(stop);
+            if (first != second) {
+                const bool gaugeSide = second && (!first || *second < *first);
+                const auto &handlingGauge = handling.reversed ? second : first;
+                if (handling.majorityInFront && handling.reversed != gaugeSide) {
+                    if (handlingGauge && handling.frontMm > handling.rearMm)
+                        return {handling.reversed};
+                    // shortcut: the 2:1 ratio orders unknown contacts until curved outlines have a
+                    // hint.
+                    if (!handlingGauge && handling.rearMm > 0 &&
+                        handling.frontMm >= 2 * handling.rearMm &&
+                        handling.rearMm + tolerance >= op.tools->backgauge->xMinMm)
+                        return {handling.reversed, true};
+                }
+                return {gaugeSide};
+            }
         }
-        Bnd_Box box;
-        double frontMaterial = 0, backMaterial = 0;
-        bool materialKnown = true;
-        for (std::size_t i = 0; i < wallBounds.size(); ++i) {
-            const auto bounds = wallBounds[i].Transformed(machine * positions.walls[i]);
-            box.Add(bounds);
-            // Whole walls strictly on one side give a cheap material-amount
-            // preference. A crossing/unknown wall falls back to the overhang
-            // hint; no Boolean or mesh is built for this heuristic.
-            if (bounds.IsVoid() || bounds.IsOpen() || !std::isfinite(wallVolumes[i]) ||
-                wallVolumes[i] <= 0)
-                materialKnown = false;
-            else if (bounds.CornerMax().X() <= 0)
-                frontMaterial += wallVolumes[i];
-            else if (bounds.CornerMin().X() >= 0)
-                backMaterial += wallVolumes[i];
-            else
-                materialKnown = false;
-        }
-        bool preferred = op.workpieceReversed;
-        if (materialKnown &&
-            std::abs(frontMaterial - backMaterial) > .01 * (frontMaterial + backMaterial))
-            preferred = backMaterial > frontMaterial;
-        else if (!box.IsVoid() && !box.IsOpen()) {
-            const double front = -box.CornerMin().X(), back = box.CornerMax().X();
-            if (std::abs(front - back) > std::max(.5, b.thicknessMm))
-                preferred = back > front;
-        }
-        frontPreferences.emplace(key, preferred);
-        return preferred; // Soft handling preference only; the same exact checker follows.
+        return {handling.reversed};
     }
     std::set<Mask> dead;
     std::vector<CheckedRouteStep> reversed;
     std::vector<TransitionKey> reversedKeys;
+    struct ConfirmedPath {
+        Mask remaining;
+        std::vector<CheckedRouteStep> steps;
+        std::vector<TransitionKey> keys;
+    };
+    std::optional<ConfirmedPath> savedPath;
     std::size_t attempts = 0;
     std::string lastFailure;
     std::optional<std::size_t> failedBend;
@@ -512,8 +553,17 @@ class RouteSearch {
         const unsigned timeLimit = pairedEndPhase && !reversed.empty()
                                        ? std::max(request.maximumTimeMs, pairedContinuationTimeMs)
                                        : request.maximumTimeMs;
-        if (attempts >= request.maximumChecks ||
-            std::chrono::steady_clock::now() - started > std::chrono::milliseconds(timeLimit))
+        const auto now = std::chrono::steady_clock::now();
+        // The next new build consumes this credit. Cache hits may still advance the branch.
+        const bool mayContinue =
+            !commonAssemblyPhase && progressContinuation && progressContinuation->lastConfirmed &&
+            progressContinuation->depth <= reversedKeys.size() &&
+            progressContinuation->builds == statistics.builtTransitions &&
+            now < progressContinuation->deadline &&
+            reversedKeys[progressContinuation->depth - 1] == *progressContinuation->lastConfirmed;
+        const bool outOfTrialTime = progressContinuation && now >= progressContinuation->deadline;
+        if (attempts >= request.maximumChecks || outOfTrialTime ||
+            (now - started > std::chrono::milliseconds(timeLimit) && !mayContinue))
             throw BendRouteError{BendRouteErrorCode::SearchLimit,
                                  lastFailure.empty() ? "Route search budget reached" : lastFailure,
                                  failedBend, attempts, lastOperationError};
@@ -669,6 +719,30 @@ class RouteSearch {
         lastOperationError.reset();
         failedBend.reset();
     }
+    void rememberConfirmedPath() {
+        if (earlyAssemblyOnly || !request.continueAfterProgress || !request.reuseCalculations ||
+            reversed.empty())
+            return;
+        const auto &last = reversed.back().step;
+        Mask remaining = reversedKeys.back().mask & ~(Mask{1} << last.bendIndex);
+        for (const auto &member : last.additionalBends)
+            remaining &= ~(Mask{1} << member.bendIndex);
+        if (!savedPath || std::popcount(remaining) < std::popcount(savedPath->remaining))
+            savedPath = ConfirmedPath{remaining, std::move(reversed), std::move(reversedKeys)};
+    }
+    bool resumeConfirmedPath(ConfirmedPath path) {
+        // The carried transitions already contain the exact tools, poses and frames.
+        reversed = std::move(path.steps);
+        reversedKeys = std::move(path.keys);
+        if (search(path.remaining))
+            return true;
+        resetRestrictedPath();
+        return false;
+    }
+    bool searchUnrestricted(Mask full) {
+        auto path = std::exchange(savedPath, std::nullopt);
+        return (path && resumeConfirmedPath(std::move(*path))) || search(full);
+    }
     void prepareEarlyStroke() {
         if (!request.automatic || !request.withTools || !request.assemblySearch ||
             request.assemblySearch->compactOnly || !request.rankCandidates ||
@@ -765,8 +839,7 @@ class RouteSearch {
                 return true;
             }
         } catch (const CommonAssemblyBudget &) {
-            // Only this restricted family is incomplete. The global budget and
-            // exact transition cache remain shared with the ordinary search.
+            rememberConfirmedPath();
         } catch (...) {
             statistics.commonAssemblyChecks += attempts - before;
             commonAssemblyPhase = false;
@@ -817,7 +890,7 @@ class RouteSearch {
                 return true;
             }
         } catch (const CommonAssemblyBudget &) {
-            // Exact transitions remain reusable by the ordinary search.
+            rememberConfirmedPath();
         } catch (...) {
             cleanup();
             throw;
@@ -942,7 +1015,7 @@ class RouteSearch {
         cache->stateOrder.remove(mask);
         cache->stateOrder.push_front(mask);
     }
-    std::shared_ptr<const State> state(Mask mask) {
+    std::shared_ptr<const RouteState> state(Mask mask) {
         if (auto found = cache->states.find(mask); found != cache->states.end()) {
             ++statistics.reusedStates;
             touchState(mask);
@@ -954,80 +1027,8 @@ class RouteSearch {
                                  "Intermediate state cache limit reached",
                                  {},
                                  attempts};
-        std::vector<double> progress(request.operations.size());
-        for (std::size_t i = 0; i < progress.size(); ++i)
-            progress[i] = (mask & (Mask{1} << i)) ? 1. : 0.;
-        const auto placements = routePlacement(*layout, progress);
-        const auto &maps = placements.walls;
-        std::vector<TopoDS_Shape> solids;
-        std::vector<FlatDisplayRegion> display;
-        std::vector<gp_Trsf> bendMaps(request.operations.size());
-        for (const auto &b : layout->bends) {
-            const auto parentInverse = layout->walls[b.parent].toFlat.Inverted();
-            const auto flatMap = maps[b.parent] * parentInverse;
-            bendMaps[b.bendIndex] = maps[b.parent];
-            const bool formed = (mask & (Mask{1} << b.bendIndex)) != 0;
-            solids.push_back(
-                moved(formed ? b.solid : b.flatSolid, formed ? maps[b.parent] : flatMap));
-            display.push_back({b.solid, placements.bends[b.bendIndex]});
-        }
-        for (std::size_t i = 0; i < layout->walls.size(); ++i) {
-            solids.push_back(moved(layout->walls[i].solid, maps[i]));
-            display.push_back(
-                {layout->walls[i].solid, [map = maps[i]](gp_Pnt p) { return p.Transformed(map); }});
-        }
-        auto geometry = fused(solids, tolerance, stop);
-        TopTools_IndexedMapOfShape components;
-        TopExp::MapShapes(geometry, TopAbs_SOLID, components);
-        check(components.Extent() == 1 && std::abs(volume(geometry) - expectedVolume) <= budget,
-              "Intermediate walls overlap or disconnect");
-        TopoDS_Shape skin;
-        std::vector<SheetSide> skinSides;
-        const auto &orientation = OcctDocumentAccess::sheetOrientation(*native);
-        if (native->metadata().closedCutouts.status == ClosedCutoutStatus::Filled) {
-            auto visible = flatCutoutDisplay(OcctDocumentAccess::shape(*native), display, {},
-                                             tolerance, stop, &orientation);
-            skin = std::move(visible.surface);
-            skinSides = std::move(visible.faceSides);
-        }
-        std::optional<SheetReference> reference;
-        if (orientation.available) {
-            std::vector<TopoDS_Shape> walls;
-            for (const auto &w : layout->walls)
-                walls.push_back(w.solid);
-            if (const auto at = sheetReferenceRegion(orientation.reference, walls, tolerance))
-                reference = movedSheetReference(orientation.reference, maps[*at]);
-        }
-        auto doc = OcctDocumentAccess::routeState(*native, geometry, skin, stop, reference,
-                                                  std::move(skinSides));
-        const auto &recognized = OcctDocumentAccess::simulationBends(*doc);
-        check(recognized.bends.size() == static_cast<std::size_t>(std::popcount(mask)) &&
-                  recognized.interiorContourDiagnostics.empty(),
-              "Cannot recover all remaining bend zones in the intermediate shape");
-        State result{doc, std::vector<std::optional<std::size_t>>(request.operations.size())};
-        const auto &original = OcctDocumentAccess::simulationBends(*native).bends;
-        std::set<std::size_t> assigned;
-        for (std::size_t i = 0; i < original.size(); ++i) {
-            if (!(mask & (Mask{1} << i)))
-                continue;
-            const auto a = point(original[i].axisStart).Transformed(bendMaps[i]);
-            const auto b = point(original[i].axisEnd).Transformed(bendMaps[i]);
-            for (std::size_t j = 0; j < recognized.bends.size(); ++j) {
-                const auto &next = recognized.bends[j];
-                const auto c = point(next.axisStart), d = point(next.axisEnd);
-                if (std::min(std::max(a.Distance(c), b.Distance(d)),
-                             std::max(a.Distance(d), b.Distance(c))) > tolerance * 30 ||
-                    std::abs(next.innerRadiusMm - original[i].innerRadiusMm) > tolerance * 10 ||
-                    std::abs(next.angleRadians - original[i].angleRadians) > 1.e-6)
-                    continue;
-                check(!result.indices[i] && !assigned.contains(j),
-                      "Ambiguous intermediate bend binding");
-                result.indices[i] = j;
-                assigned.insert(j);
-            }
-            check(result.indices[i].has_value(), "An intermediate bend lost its stable binding");
-        }
-        auto value = std::make_shared<const State>(std::move(result));
+        auto value = std::make_shared<const RouteState>(
+            buildRouteState(*native, *layout, mask, tolerance, expectedVolume, budget, stop));
         cache->states.emplace(mask, value);
         ++statistics.builtStates;
         touchState(mask);
@@ -1395,8 +1396,10 @@ class RouteSearch {
             materialBuilder.Add(material, region);
         const auto expected = moved(OcctDocumentAccess::simulationShape(*before->document),
                                     first.materialTransforms[*rootSide]);
+        const bool trimmed =
+            OcctDocumentAccess::simulationBends(*native).bends[op.bendIndex].trimmedEnds;
         const bool matchesPredecessor =
-            sameVolumeWithin(expected, material, tolerance, budget, stop);
+            sameVolumeWithin(expected, material, tolerance, budget, stop, /*runParallel=*/trimmed);
         cancelled(stop);
         check(matchesPredecessor, "Operation start does not match the complete preceding state");
         const CheckedTransition result{p, *rootSide};
@@ -1863,8 +1866,9 @@ class RouteSearch {
         auto bit = Mask{1} << op.bendIndex;
         for (const auto &member : additional)
             bit |= Mask{1} << member.bendIndex;
-        const bool preferred = preferredSide(mask, op, bit);
-        std::array<bool, 2> sides{preferred, !preferred};
+        const auto preference =
+            fixedPose ? FeedPreference{fixedPose->first} : preferredSide(mask, op, bit);
+        std::array<bool, 2> sides{preference.reversed, !preference.reversed};
         const auto prior = [&](bool side) {
             auto wanted = baseKey;
             wanted.fixedSecond = side;
@@ -1878,14 +1882,17 @@ class RouteSearch {
             }
             return std::pair{verdict, support};
         };
-        if (fixedPose)
-            sides = {fixedPose->first, fixedPose->first};
         if (!fixedPose && request.allowWorkpieceRotation && request.rankCandidates &&
             prior(sides[1]) < prior(sides[0]))
             std::swap(sides[0], sides[1]);
-        for (std::size_t choice = 0;
-             choice < (!fixedPose && request.allowWorkpieceRotation ? 2u : 1u); ++choice) {
-            const bool fixedSecond = sides[choice];
+        const std::size_t sideCount = !fixedPose && request.allowWorkpieceRotation ? 2 : 1;
+        std::vector<double> deferredOffsets;
+        PreparedBendOperationPtr deferredPreparation;
+        for (std::size_t visit = 0; visit <= sideCount; ++visit) {
+            const bool deferred = visit == sideCount;
+            if (deferred && deferredOffsets.empty())
+                break;
+            const bool fixedSecond = sides[deferred ? 0 : visit];
             auto resolved = additional;
             bool matching = true;
             for (std::size_t i = 0; i < resolved.size(); ++i) {
@@ -1895,11 +1902,19 @@ class RouteSearch {
             }
             if (!matching)
                 continue;
-            PreparedBendOperationPtr prepared;
+            auto prepared = deferred ? std::move(deferredPreparation) : PreparedBendOperationPtr{};
             const auto positions =
-                fixedPose ? std::vector<double>{fixedPose->second}
-                          : axialPlacements(mask, op, fixedSecond, required, additional, baseKey);
-            for (const double offset : positions) {
+                deferred    ? std::exchange(deferredOffsets, {})
+                : fixedPose ? std::vector<double>{fixedPose->second}
+                            : axialPlacements(mask, op, fixedSecond, required, additional, baseKey);
+            const bool singleProbe = visit == 0 && sideCount == 2 &&
+                                     fixedSecond == preference.reversed && preference.singleProbe;
+            const auto deferRemaining = [&](std::size_t position) {
+                deferredOffsets.assign(positions.begin() + position + 1, positions.end());
+                deferredPreparation = std::move(prepared);
+            };
+            for (std::size_t position = 0; position < positions.size(); ++position) {
+                const double offset = positions[position];
                 cancelled(stop);
                 if (dead.contains(mask ^ bit))
                     break;
@@ -1913,6 +1928,10 @@ class RouteSearch {
                     auto wanted = baseKey;
                     wanted.fixedSecond = fixedSecond;
                     wanted.axialOffset = offset;
+                    // A replay, even when its frames had to be rebuilt, earns no extra probe.
+                    const bool newVerdict =
+                        !request.reuseCalculations || !cache->verdicts.peek(wanted);
+                    const auto builds = statistics.builtTransitions;
                     auto preview = transition(mask, op, fixedSecond, additional, wanted, prepared);
                     if (request.onProgress)
                         request.onProgress(
@@ -1971,11 +1990,20 @@ class RouteSearch {
                         incomplete |= request.allowAxialPlacement &&
                                       (positions.size() > 1 ||
                                        axialPlacementHalfRange(*op.tools, required) > tolerance);
+                        const bool gaugeRefused =
+                            failure->code == BendPreviewErrorCode::BackgaugeUnavailable &&
+                            visit == 0 && sideCount == 2 && request.automatic &&
+                            request.rankCandidates && !reversedKeys.empty();
+                        if ((singleProbe || gaugeRefused) && position + 1 < positions.size()) {
+                            deferRemaining(position);
+                            break;
+                        }
                         continue;
                     }
                     // Do not retain a preparation for every depth of the route.
                     // The accepted preview owns its independent frames/components.
                     prepared.reset();
+                    deferredPreparation.reset();
                     for (auto &member : resolved)
                         member.workpieceOffsetMm = offset;
                     auto checked = std::get<CheckedTransition>(std::move(preview));
@@ -1990,6 +2018,15 @@ class RouteSearch {
                             std::shared_ptr<const core::ToolAssignment>(
                                 wanted.inputs, &*wanted.inputs->operation.assignment);
                     reversedKeys.push_back(wanted);
+                    if (newVerdict && statistics.builtTransitions != builds) {
+                        ++statistics.confirmedTransitions;
+                        if (progressContinuation && !commonAssemblyPhase &&
+                            depth >= progressContinuation->depth) {
+                            progressContinuation->depth = reversedKeys.size();
+                            progressContinuation->builds = statistics.builtTransitions;
+                            progressContinuation->lastConfirmed = wanted;
+                        }
+                    }
                     if (search(mask ^ bit))
                         return true;
                     reversed.pop_back();
@@ -2005,6 +2042,10 @@ class RouteSearch {
                     lastFailure = e.detail;
                     lastOperationError.reset();
                     failedBend = op.bendIndex;
+                    if (singleProbe && position + 1 < positions.size()) {
+                        deferRemaining(position);
+                        break;
+                    }
                 }
             }
         }
@@ -2140,6 +2181,9 @@ class RouteSearch {
 };
 } // namespace
 struct SingleBendPreviewBuilder::RouteCache : CacheData {};
+struct SingleBendPreviewBuilder::RouteContinuation {
+    std::optional<RouteSearch::ConfirmedPath> path;
+};
 SingleBendPreviewBuilder::SingleBendPreviewBuilder(std::shared_ptr<ToolGeometryCache> cache)
     : toolCache_(std::move(cache)) {}
 SingleBendPreviewBuilder::~SingleBendPreviewBuilder() = default;
@@ -2341,19 +2385,18 @@ SingleBendPreviewBuilder::buildRouteDraftWithPose(DocumentPtr document, RouteDra
             return result;
         }
         if (!work->flat) {
-            const auto result = FlatPatternBuilder().build(
-                document, {{core::SheetMaterial::Unknown, .5, 1}, request.manualThicknessMm}, stop);
+            const auto result = prepareRouteFlatPattern(document, request.manualThicknessMm, stop);
             if (const auto *e = std::get_if<FlatPatternError>(&result))
-                return BendRouteError{e->code == FlatPatternErrorCode::Cancelled
-                                          ? BendRouteErrorCode::Cancelled
-                                          : BendRouteErrorCode::Unsupported,
-                                      e->detail};
+                return sheetPreparationError(*e);
             cancelled(stop);
             work->flat = routeFlat(std::get<FlatPatternPtr>(result), analysis);
         }
         const bool reused = bool(work->draftBasis);
-        if (!work->draftBasis)
-            work->draftBasis = std::make_shared<RouteDraftBasis>(document, work->flat, stop);
+        if (!work->draftBasis) {
+            const auto &layout = OcctFlatPatternAccess::layout(*work->flat);
+            work->draftBasis = std::make_shared<RouteDraftBasis>(
+                document, std::shared_ptr<const SheetLayout>(work->flat, &layout), stop);
+        }
         const auto result = work->draftBasis->build(std::move(request), reused, stop, onPose);
         cancelled(stop);
         work->drafts.remember(result);
@@ -2373,11 +2416,12 @@ BendRouteResult SingleBendPreviewBuilder::buildRoute(DocumentPtr document, BendR
                                                      std::stop_token stop) const {
     return buildRouteImpl(std::move(document), std::move(request), stop, 0);
 }
-BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
-                                                         BendRouteRequest request,
-                                                         std::stop_token stop,
-                                                         unsigned pairedContinuationTimeMs,
-                                                         bool earlyAssemblyOnly) const {
+BendRouteResult
+SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document, BendRouteRequest request,
+                                         std::stop_token stop, unsigned pairedContinuationTimeMs,
+                                         bool earlyAssemblyOnly, bool rewardProgress,
+                                         RouteContinuation *checkpoint) const {
+    const auto trialStarted = std::chrono::steady_clock::now();
     GeometryCacheScope cacheScope(toolCache_, stop);
     try {
         cancelled(stop);
@@ -2480,6 +2524,7 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
                 totals.reusedStates += s.reusedStates;
                 totals.builtTransitions += s.builtTransitions;
                 totals.reusedTransitions += s.reusedTransitions;
+                totals.confirmedTransitions += s.confirmedTransitions;
                 totals.reusedRejections += s.reusedRejections;
                 totals.reorderedStates += s.reorderedStates;
                 totals.reusedFlatPattern |= s.reusedFlatPattern;
@@ -2532,18 +2577,47 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
                     earlyChoices = {first, *other};
             }
             const auto earlyTime = request.maximumTimeMs - request.maximumTimeMs / 3;
-            for (std::size_t pass = 0; pass < earlyChoices.size() + toolOrder.size(); ++pass) {
+            const auto timeBudget = std::chrono::milliseconds(request.maximumTimeMs);
+            bool continued = false;
+            struct TrialContinuation {
+                RouteContinuation checkpoint;
+                std::size_t choice = 0;
+            };
+            TrialContinuation bestPreferred, bestAlternative;
+            const bool preferredFirst = request.toolVariants[toolOrder.front()].preferredFirst;
+            std::size_t nextPass = 0;
+            while (true) {
+                cancelled(stop);
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started);
+                const auto spent =
+                    (elapsed - (continued ? timeBudget : std::chrono::milliseconds{0})).count();
+                const bool outOfTime = spent >= request.maximumTimeMs;
+                const bool exhausted = nextPass == earlyChoices.size() + toolOrder.size();
+                if (attempts >= request.maximumChecks || outOfTime || exhausted) {
+                    if (!continued && request.continueAfterProgress && request.reuseCalculations &&
+                        outOfTime && elapsed < 2 * timeBudget && (!exhausted || limited) &&
+                        attempts < request.maximumChecks && totals.confirmedTransitions > 0) {
+                        // The fallback can resume when its turn arrives, without taking priority.
+                        const auto &priority = preferredFirst ? bestPreferred : bestAlternative;
+                        if (priority.checkpoint.path) {
+                            const auto found =
+                                std::find(toolOrder.begin(), toolOrder.end(), priority.choice);
+                            std::rotate(toolOrder.begin(), found, std::next(found));
+                        }
+                        continued = true;
+                        limited = true;
+                        earlyChoices.clear();
+                        nextPass = 0;
+                        continue;
+                    }
+                    limited |= !exhausted;
+                    break;
+                }
+                const auto pass = nextPass++;
                 const bool early = pass < earlyChoices.size();
                 const auto slot = early ? pass : pass - earlyChoices.size();
                 const auto choice = early ? earlyChoices[slot] : toolOrder[slot];
-                cancelled(stop);
-                const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - started)
-                                       .count();
-                if (attempts >= request.maximumChecks || spent >= request.maximumTimeMs) {
-                    limited = true;
-                    break;
-                }
                 if (early && (spent >= earlyTime || attempts + n > earlyChecks))
                     continue;
                 auto trial = request;
@@ -2560,8 +2634,10 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
                 trial.toolVariants.clear();
                 if (request.onProgress)
                     trial.onProgress = [report = request.onProgress, choice,
-                                        count = request.toolVariants.size(),
-                                        attempts](BendRouteProgress p) {
+                                        count = request.toolVariants.size(), attempts,
+                                        continued](BendRouteProgress p) {
+                        if (continued && p.phase != BendRoutePhase::Checking)
+                            return;
                         p.variant = choice;
                         p.variants = count;
                         p.checkedOperations += attempts;
@@ -2596,8 +2672,20 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
                 // A promising shared assembly can finish its existing path before
                 // another profile takes the worker. Reserve time for alternatives.
                 const auto continuation = shares > 1 ? timeLeft - timeLeft / 5 : 0;
-                auto result = buildRouteImpl(document, std::move(trial), stop,
-                                             early ? 0 : continuation, early);
+                const bool canResume = request.continueAfterProgress && request.reuseCalculations &&
+                                       !early && !request.toolVariants[choice].bendIndex;
+                auto &best =
+                    request.toolVariants[choice].preferredFirst ? bestPreferred : bestAlternative;
+                RouteContinuation saved;
+                if (continued && choice == best.choice)
+                    saved.path = std::exchange(best.checkpoint.path, std::nullopt);
+                auto result =
+                    buildRouteImpl(document, std::move(trial), stop, early ? 0 : continuation,
+                                   early, !early && slot == 0, canResume ? &saved : nullptr);
+                if (!continued && saved.path &&
+                    (!best.checkpoint.path || std::popcount(saved.path->remaining) <
+                                                  std::popcount(best.checkpoint.path->remaining)))
+                    best = {std::move(saved), choice};
                 if (const auto *error = std::get_if<BendRouteError>(&result);
                     error && error->code == BendRouteErrorCode::InvalidInput &&
                     error->operationError == BendPreviewErrorCode::ToolTooShort &&
@@ -2762,16 +2850,11 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
         cancelled(stop);
         const bool reusedFlat = bool(work->flat);
         if (!work->flat) {
-            FlatPatternRequest flatRequest{{core::SheetMaterial::Unknown, .5, 1},
-                                           request.manualThicknessMm};
-            auto flatResult = FlatPatternBuilder().build(document, flatRequest, stop);
+            auto flatResult = prepareRouteFlatPattern(document, request.manualThicknessMm, stop);
             if (const auto *e = std::get_if<FlatPatternError>(&flatResult)) {
                 if (e->code == FlatPatternErrorCode::Cancelled)
                     discardRouteCache();
-                return BendRouteError{e->code == FlatPatternErrorCode::Cancelled
-                                          ? BendRouteErrorCode::Cancelled
-                                          : BendRouteErrorCode::Unsupported,
-                                      e->detail};
+                return sheetPreparationError(*e);
             }
             cancelled(stop);
             work->flat = routeFlat(std::get<FlatPatternPtr>(std::move(flatResult)),
@@ -2786,6 +2869,10 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
         search.request = std::move(request);
         search.stop = stop;
         search.pairedContinuationTimeMs = pairedContinuationTimeMs;
+        // Include layout preparation in the reserve for the next pair.
+        if (rewardProgress && pairedContinuationTimeMs)
+            search.progressContinuation.emplace(RouteSearch::ProgressContinuation{
+                trialStarted + std::chrono::milliseconds(pairedContinuationTimeMs)});
         search.earlyAssemblyOnly = earlyAssemblyOnly;
         search.inputs.resize(n);
         for (auto operation : search.request.operations) {
@@ -2826,12 +2913,20 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
             minimumLength = std::min(minimumLength, bend.lengthMm);
         search.budget = std::max(1.e-5, minimumLength * analysis.bends.front().thicknessMm *
                                             analysis.lengthToleranceMm * 2.);
-        State original{native, std::vector<std::optional<std::size_t>>(n)};
+        RouteState original{native, std::vector<std::optional<std::size_t>>(n)};
         for (std::size_t i = 0; i < n; ++i)
             original.indices[i] = i;
         const auto full = (Mask{1} << n) - 1;
-        work->states.try_emplace(full, std::make_shared<const State>(std::move(original)));
+        work->states.try_emplace(full, std::make_shared<const RouteState>(std::move(original)));
         search.touchState(full);
+        if (search.request.automatic && search.request.withTools && search.request.rankCandidates &&
+            search.request.allowWorkpieceRotation && !work->gaugeFaces &&
+            std::ranges::any_of(search.request.operations,
+                                [](const auto &op) { return op.tools && op.tools->backgauge; })) {
+            auto references = backgaugeRankingFaces(*native, *search.layout, stop);
+            cancelled(stop);
+            work->gaugeFaces = std::move(references);
+        }
         search.referenceAxes.resize(n);
         for (std::size_t i = 0; i < n; ++i)
             search.referenceAxes[i] = normalBendAxis(*native, i);
@@ -2915,12 +3010,21 @@ BendRouteResult SingleBendPreviewBuilder::buildRouteImpl(DocumentPtr document,
         if (search.request.onProgress)
             search.request.onProgress({BendRoutePhase::ToolCandidate, 0, 0, 0, std::nullopt});
         try {
-            found = earlyAssemblyOnly
-                        ? search.tryCommonAssembly(full)
-                        : search.tryCommonHornAssemblies(full, true) ||
-                              search.tryCommonAssembly(full) ||
-                              search.tryCommonHornAssemblies(full) || search.search(full);
+            if (checkpoint && checkpoint->path) {
+                auto path = std::exchange(checkpoint->path, std::nullopt);
+                found = search.resumeConfirmedPath(std::move(*path));
+            }
+            if (!found)
+                found = earlyAssemblyOnly ? search.tryCommonAssembly(full)
+                                          : search.tryCommonHornAssemblies(full, true) ||
+                                                search.tryCommonAssembly(full) ||
+                                                search.tryCommonHornAssemblies(full) ||
+                                                search.searchUnrestricted(full);
         } catch (BendRouteError &e) {
+            if (checkpoint && e.code == BendRouteErrorCode::SearchLimit) {
+                search.rememberConfirmedPath();
+                checkpoint->path = std::move(search.savedPath);
+            }
             e.statistics = search.statistics;
             throw;
         }

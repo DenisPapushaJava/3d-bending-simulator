@@ -18,7 +18,7 @@ bool validBackgaugeSetup(const BackgaugeSetup &s) noexcept {
            range(s.zMinMm, s.zMaxMm) && std::isfinite(s.fingerWidthMm) && s.fingerWidthMm >= 1 &&
            s.fingerWidthMm <= 1000 && std::isfinite(s.minimumSpacingMm) &&
            s.minimumSpacingMm >= 0 && s.minimumSpacingMm <= 10000 && std::isfinite(s.retractMm) &&
-           s.retractMm >= 0 && s.retractMm <= 500;
+           s.retractMm >= 0 && s.retractMm <= maximumBackgaugeRetractionMm;
 }
 namespace {
 using Interval = std::array<double, 2>;

@@ -528,6 +528,28 @@ bool DocumentSession::setDrawingSettings(std::uint64_t revision, ProjectDrawingS
     return true;
 }
 
+int DocumentSession::partQuantity() const {
+    return drawing_ ? drawing_->quantity : 0;
+}
+bool DocumentSession::setPartQuantity(std::uint64_t revision, int quantity) {
+    if (!validPartQuantity(quantity) || quantity == partQuantity())
+        return false;
+    auto settings = drawing_.value_or(ProjectDrawingSettings{});
+    settings.quantity = quantity;
+    return setDrawingSettings(revision, std::move(settings));
+}
+
+std::string DocumentSession::partMaterialGrade() const {
+    return drawing_ ? drawing_->material : std::string{};
+}
+bool DocumentSession::setPartMaterialGrade(std::uint64_t revision, std::string grade) {
+    if (grade.size() > maximumPartMaterialBytes || grade == partMaterialGrade())
+        return false;
+    auto settings = drawing_.value_or(ProjectDrawingSettings{});
+    settings.material = std::move(grade);
+    return setDrawingSettings(revision, std::move(settings));
+}
+
 bool DocumentSession::markSaved(std::uint64_t editRevision, std::filesystem::path path) {
     if (!document_ || editRevision != editRevision_) {
         return false;
@@ -605,10 +627,13 @@ bool DocumentSession::hasPartInputs() const {
 
 bool DocumentSession::setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
                                     std::optional<double> manualThicknessMm,
-                                    core::UnfoldSettings settings) {
+                                    core::UnfoldSettings settings, std::optional<int> quantity,
+                                    std::optional<std::string> grade) {
     if (!document_ || active_ || revision != revision_ || editRevision != editRevision_ ||
         !core::validUnfoldSettings(settings) ||
-        (settings.material == core::SheetMaterial::Unknown && !settings.manualK))
+        (settings.material == core::SheetMaterial::Unknown && !settings.manualK) ||
+        (quantity && !validPartQuantity(*quantity)) ||
+        (grade && grade->size() > maximumPartMaterialBytes))
         return false;
     const auto &metadata = document_->metadata();
     if (metadata.sheetProfile && manualThicknessMm)
@@ -628,6 +653,10 @@ bool DocumentSession::setPartInputs(std::uint64_t revision, std::uint64_t editRe
         modified_ = true;
         ++editRevision_;
     }
+    if (quantity)
+        setPartQuantity(revision, *quantity);
+    if (grade)
+        setPartMaterialGrade(revision, std::move(*grade));
     return true;
 }
 } // namespace bending::application

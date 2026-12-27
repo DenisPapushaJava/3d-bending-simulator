@@ -26,9 +26,11 @@ struct FlatCutoutDisplay {
     std::vector<std::vector<application::PointMm>> contours;
     std::vector<SheetSide> faceSides;
 };
+enum class FlatDisplayUse { FlatPattern, RouteSkin };
 // Display approximation of the original skin, independent of the filled calculation solid.
 FlatCutoutDisplay flatCutoutDisplay(const TopoDS_Shape &source,
                                     const std::vector<FlatDisplayRegion> &regions, gp_Vec shift,
                                     double tolerance, std::stop_token stop,
-                                    const SheetOrientationData * = nullptr);
+                                    const SheetOrientationData * = nullptr,
+                                    FlatDisplayUse = FlatDisplayUse::FlatPattern);
 } // namespace bending::cad

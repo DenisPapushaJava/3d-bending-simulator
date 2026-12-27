@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bending/core/PressTools.h"
+#include "bending/core/ToolGeometryValues.h"
 #include "bending/core/ToolSegments.h"
 
 #include <optional>
@@ -9,11 +10,6 @@
 
 namespace bending::core {
 enum class ToolKind { Punch, Die };
-struct DrawingPoint {
-    double x = 0;
-    double y = 0;
-    bool operator==(const DrawingPoint &) const = default;
-};
 struct DrawingEdge {
     DrawingPoint start;
     DrawingPoint end;

@@ -1,5 +1,8 @@
+#include "RouteDraftGeometry.h"
+#include "SheetGeometry.h"
 #include "ToolFixtures.h"
 #include "TrayFixtures.h"
+#include "TrimmedBend.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/cad/StepImporter.h"
 #include "bending/cad/occt/DocumentAccess.h"
@@ -8,6 +11,7 @@
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepGProp.hxx>
+#include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <STEPControl_Writer.hxx>
@@ -16,7 +20,9 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
+#include <utility>
 using namespace bending;
 using namespace bending::application;
 namespace {
@@ -28,6 +34,25 @@ double volume(const TopoDS_Shape &s) {
     GProp_GProps p;
     BRepGProp::VolumeProperties(s, p);
     return std::abs(p.Mass());
+}
+void checkTrimmedSectorReuse(const DocumentPtr &source, const cad::SheetLayout &layout,
+                             RouteDraftRequest request) {
+    auto countedLayout = std::make_shared<cad::SheetLayout>(layout);
+    auto &buildSector = countedLayout->bends.front().solidAtProgress;
+    std::size_t builds = 0;
+    buildSector = [build = std::move(buildSector), &builds](double progress, std::stop_token stop) {
+        ++builds;
+        return build(progress, stop);
+    };
+    request.withTools = false;
+    cad::RouteDraftBasis basis(source, countedLayout, {});
+    const auto first = basis.build(request, false, {}, {});
+    require(first->visual->frameCount() == 21 && builds > 0,
+            "Cold trimmed draft did not build moving sectors");
+    const auto coldBuilds = builds;
+    const auto repeated = basis.build(request, true, {}, {});
+    require(repeated->visual->frameCount() == first->visual->frameCount() && builds == coldBuilds,
+            "Repeating a trimmed draft rebuilt its sectors");
 }
 RouteDraftPtr run(cad::SingleBendPreviewBuilder &builder, const DocumentPtr &doc,
                   const RouteDraftRequest &request) {
@@ -188,6 +213,24 @@ int main(int argc, char **argv) {
             require(trimmed && trimmed->metadata().bendAnalysis.bends.size() == 1,
                     "Load asymmetric end fixture");
             const auto &trimmedBend = trimmed->metadata().bendAnalysis.bends.front();
+            require(trimmedBend.trimmedEnds, "Fixture lost its trimmed bend ends");
+            const auto prepared = cad::prepareRouteFlatPattern(trimmed, {}, {});
+            if (const auto *error = std::get_if<FlatPatternError>(&prepared))
+                throw std::runtime_error(error->detail);
+            const auto &layout =
+                cad::OcctFlatPatternAccess::layout(*std::get<FlatPatternPtr>(prepared));
+            require(layout.bends.size() == 1, "Prepared trimmed fixture lost its bend sector");
+            const auto &region = layout.bends.front();
+            std::stop_source interrupted;
+            interrupted.request_stop();
+            bool stopped = false;
+            try {
+                static_cast<void>(region.solidAtProgress(.5, interrupted.get_token()));
+            } catch (const cad::TrimmedBendError &) {
+                stopped = true;
+            }
+            require(stopped && !region.solidAtProgress(.5, {}).IsNull(),
+                    "Prepared trimmed solid did not honor the current frame cancellation");
             auto pair = tool_fixture::pair(16);
             pair.punch.lengthMm = pair.die.lengthMm = 77;
             RouteDraftRequest compact;
@@ -199,6 +242,7 @@ int main(int argc, char **argv) {
                                           {trimmedBend.angleRadians, trimmedBend.innerRadiusMm},
                                           core::toolParameters(pair),
                                           pair});
+            checkTrimmedSectorReuse(trimmed, layout, compact);
             cad::SingleBendPreviewBuilder compactBuilder;
             const auto compactDraft = [&] {
                 auto result = compactBuilder.buildRouteDraft(trimmed, compact, {});
@@ -228,6 +272,26 @@ int main(int argc, char **argv) {
                 require(warmCompact->reusedVisual && !warmCompact->toolLengths &&
                             warmCompact->visual->uncoveredToolLengthMm() == std::array{0., 0.},
                         "A valid compact draft lost the working strip");
+                if (!reversed) {
+                    const auto &prior =
+                        cad::OcctPreviewAccess::frame(*warmCompact->visual, 10).shape;
+                    std::ostringstream before;
+                    BRepTools::Write(prior, before);
+                    compact.operations[0].id = "B1-repeat";
+                    const auto repeat = compactDraft();
+                    compact.operations[0].id = "B1";
+                    const auto &again = cad::OcctPreviewAccess::frame(*repeat->visual, 10).shape;
+                    std::ostringstream after, returned;
+                    BRepTools::Write(prior, after);
+                    BRepTools::Write(again, returned);
+                    require(!repeat->reusedVisual && repeat->reusedBasis && !prior.IsSame(again) &&
+                                before.str() == after.str() && before.str() == returned.str(),
+                            "Replayed trimmed sector changed a frame or its original geometry");
+                    for (std::size_t i = 0; i < repeat->visual->frameCount(); ++i)
+                        require(warmCompact->visual->collisionAtFrame(i) ==
+                                    repeat->visual->collisionAtFrame(i),
+                                "Replayed geometry changed a trimmed sector collision");
+                }
                 compact.maximumEndSupportLossMm = 3;
                 require(compactDraft()->toolLengths.has_value(),
                         "A cached compact draft bypassed the stricter end limit");

@@ -1,4 +1,5 @@
 #pragma once
+#include "TrimmedBend.h"
 #include "bending/application/Document.h"
 #include "bending/cad/occt/SheetOrientation.h"
 #include "bending/core/BendTarget.h"
@@ -55,8 +56,8 @@ struct PreparedBendWorkpiece {
     simulation::SingleBend model;
     FrameBasis basis, sourceBasis;
     simulation::BendSection sourceSection;
-    std::vector<application::RecognizedBend> jointZones;
-    std::vector<TopoDS_Shape> jointSectors;
+    std::optional<TrimmedBendMotion> trimmedMotion;
+    std::vector<std::optional<TrimmedBendMotion>> jointMotions;
     std::vector<std::pair<double, double>> supportIntervals;
     bool nonRadialEnds;
     bool partitionedWalls;

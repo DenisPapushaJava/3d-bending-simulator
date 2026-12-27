@@ -17,6 +17,14 @@
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "BENDING_WARNINGS_AS_ERRORS": "ON" }
     },
     {
+      "name": "asan",
+      "displayName": "Linux AddressSanitizer and UndefinedBehaviorSanitizer",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/asan",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": { "BENDING_ENABLE_SANITIZERS": "ON" }
+    },
+    {
       "name": "core",
       "displayName": "Domain only — no Qt or OCCT",
       "generator": "Ninja",
@@ -37,11 +45,30 @@
       "targets": ["bending_simulator"]
     },
     { "name": "release", "configurePreset": "release", "jobs": 2 },
-    { "name": "core", "configurePreset": "core", "jobs": 2 }
+    { "name": "core", "configurePreset": "core", "jobs": 2 },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "jobs": 4,
+      "targets": [
+        "punch_assembly_tests", "tool_catalog_tests", "tool_shape_tests", "tool_segments_tests",
+        "backgauge_tests", "unfold_rule_tests", "sheet_profile_tests", "core_tests",
+        "simulation_tests", "application_tests", "import_controller_tests",
+        "cad_import_tests", "bend_sector_ownership_tests", "route_draft_tests"
+      ]
+    }
   ],
   "testPresets": [
     { "name": "dev", "configurePreset": "dev", "output": { "outputOnFailure": true } },
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
-    { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } }
+    { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "environment": { "UBSAN_OPTIONS": "print_stacktrace=1" },
+      "filter": { "include": { "name": "^(core\\..*|simulation\\.single-bend|application\\.(document-session|import-controller)|cad\\.(step-import|bend-sector-ownership|route-draft))$" } },
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    }
   ]
 }

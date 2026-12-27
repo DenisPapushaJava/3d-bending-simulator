@@ -179,6 +179,8 @@ class ImportController::Impl {
     };
     struct RadiusInputEdit {
         std::function<void(QString)> completion;
+        std::optional<int> quantity;
+        std::optional<std::string> grade;
     };
     struct RadiusKey {
         DocumentPtr original;
@@ -239,13 +241,13 @@ class ImportController::Impl {
     std::optional<BendRouteError> draftError;
     std::optional<RouteDraftPose> draftPose;
     std::uint64_t draftId = 0;
-    bool runningDraft = false;
     struct DraftJob {
         DocumentPtr document;
         RouteDraftRequest request;
         std::shared_ptr<const SingleBendPreviewBuilder> builder;
         std::uint64_t id, revision, edit;
     };
+    std::shared_ptr<const DraftJob> runningDraft;
     std::optional<DraftJob> pendingDraft;
     struct DraftPrefetch {
         DraftJob job;
@@ -442,13 +444,13 @@ void ImportController::Impl::dispatchRadius() {
     pendingRadius.reset();
     if (!currentRadiusSource(job.source))
         return;
-    const auto &key = job.key;
+    const auto &requestedKey = job.key;
     // Keep the original proof when applying a variant replaces the displayed flat.
-    if (session.document() == key.original && flatRequest == key.request)
-        rememberRadiusSource(key, flat);
+    if (session.document() == requestedKey.original && flatRequest == requestedKey.request)
+        rememberRadiusSource(requestedKey, flat);
     FlatPatternPtr preparedSource;
-    if (radiusSourceFlat && radiusSourceFlat->document == key.original &&
-        radiusSourceFlat->request == key.request)
+    if (radiusSourceFlat && radiusSourceFlat->document == requestedKey.original &&
+        radiusSourceFlat->request == requestedKey.request)
         preparedSource = radiusSourceFlat->flat;
     cancelPrefetch();
     cancelFlatJob();
@@ -541,10 +543,11 @@ void ImportController::Impl::dispatchRadius() {
                                 radiusDraft->result = std::move(result);
                         } else if (variant) {
                             auto updated = session;
-                            const auto &flat = work->key.request;
-                            if (updated.setPartInputs(work->source.revision,
-                                                      work->source.editRevision,
-                                                      flat.manualThicknessMm, flat.settings))
+                            const auto &radiusFlatInputs = work->key.request;
+                            if (updated.setPartInputs(
+                                    work->source.revision, work->source.editRevision,
+                                    radiusFlatInputs.manualThicknessMm, radiusFlatInputs.settings,
+                                    work->inputEdit->quantity, work->inputEdit->grade))
                                 error = publishRadiusVariant(*variant, std::move(updated));
                             else
                                 error = QStringLiteral("Параметры детали изменились.");
@@ -631,25 +634,26 @@ void ImportController::Impl::dispatchPrefetch() {
 void ImportController::Impl::dispatchDraft() {
     if (stopping || running || !pendingDraft)
         return;
-    auto job = std::move(*pendingDraft);
+    const auto work = std::make_shared<const DraftJob>(std::move(*pendingDraft));
     pendingDraft.reset();
-    beginForeground(&job);
+    beginForeground(work.get());
     const auto token = stop.get_token();
-    running = runningDraft = true;
-    if (activePrefetch && sameDraft(activePrefetch->job, job) &&
+    running = true;
+    runningDraft = work;
+    if (activePrefetch && sameDraft(activePrefetch->job, *work) &&
         !activePrefetch->stop.stop_requested()) {
-        activePrefetch->promotedId = job.id;
+        activePrefetch->promotedId = work->id;
         draftPose = activePrefetch->pose;
     }
     QMetaObject::invokeMethod(
         worker,
-        [this, job = std::move(job), token]() mutable {
+        [this, work, token] {
             RouteDraftResult result = BendRouteError{BendRouteErrorCode::Cancelled, "Cancelled"};
             try {
                 if (!token.stop_requested())
-                    result = job.builder->buildRouteDraftWithPose(
-                        job.document, job.request, token,
-                        [this, id = job.id, revision = job.revision, edit = job.edit,
+                    result = work->builder->buildRouteDraftWithPose(
+                        work->document, work->request, token,
+                        [this, id = work->id, revision = work->revision, edit = work->edit,
                          token](RouteDraftPose pose) {
                             QMetaObject::invokeMethod(
                                 owner,
@@ -669,8 +673,10 @@ void ImportController::Impl::dispatchDraft() {
             }
             QMetaObject::invokeMethod(
                 owner,
-                [this, job = std::move(job), token, result = std::move(result)] {
-                    running = runningDraft = false;
+                [this, work, token, result = std::move(result)] {
+                    const auto &job = *work;
+                    running = false;
+                    runningDraft.reset();
                     if (stopping)
                         return;
                     if (job.id == draftId && job.revision == session.revision() &&
@@ -1005,6 +1011,11 @@ void ImportController::cancel() {
         impl_->stop.request_stop();
         return;
     }
+    if (impl_->runningDraft || impl_->pendingDraft) {
+        impl_->invalidateDraft();
+        emit stateChanged();
+        return;
+    }
     cancelDocumentWork();
 }
 
@@ -1308,6 +1319,22 @@ QString ImportController::saveError() const {
 }
 bool ImportController::setDrawingSettings(std::uint64_t revision, ProjectDrawingSettings settings) {
     if (impl_->stopping || !impl_->session.setDrawingSettings(revision, std::move(settings)))
+        return false;
+    QMetaObject::invokeMethod(this, [this] { emit stateChanged(); }, Qt::QueuedConnection);
+    return true;
+}
+
+bool ImportController::setPartQuantity(std::uint64_t revision, int quantity) {
+    if (impl_->stopping || isPreparingBendRadiusVariant() ||
+        !impl_->session.setPartQuantity(revision, quantity))
+        return false;
+    QMetaObject::invokeMethod(this, [this] { emit stateChanged(); }, Qt::QueuedConnection);
+    return true;
+}
+
+bool ImportController::setPartMaterialGrade(std::uint64_t revision, std::string grade) {
+    if (impl_->stopping || isPreparingBendRadiusVariant() ||
+        !impl_->session.setPartMaterialGrade(revision, std::move(grade)))
         return false;
     QMetaObject::invokeMethod(this, [this] { emit stateChanged(); }, Qt::QueuedConnection);
     return true;
@@ -1697,6 +1724,12 @@ bool ImportController::prepareRouteDraft(RouteDraftRequest request,
     }
     Impl::DraftJob wanted{session.document(), std::move(request),    builder, 0,
                           session.revision(), session.editRevision()};
+    const auto sameCurrentJob = [&](const Impl::DraftJob &job) {
+        return job.id == s->draftId && Impl::sameDraft(job, wanted);
+    };
+    if ((s->pendingDraft && sameCurrentJob(*s->pendingDraft)) ||
+        (s->runningDraft && !s->stop.stop_requested() && sameCurrentJob(*s->runningDraft)))
+        return true;
     s->cancelPrefetch(&wanted);
     if (previous && previous != builder)
         previous->discardRouteCache();
@@ -1995,12 +2028,15 @@ namespace bending::ui {
 bool ImportController::setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
                                      std::optional<double> manualThicknessMm,
                                      core::UnfoldSettings settings,
-                                     std::function<void(QString)> completion) {
+                                     std::function<void(QString)> completion,
+                                     std::optional<int> quantity,
+                                     std::optional<std::string> grade) {
     auto &state = *impl_;
     if (state.stopping || hasWork())
         return false;
     auto updated = state.session;
-    if (!updated.setPartInputs(revision, editRevision, manualThicknessMm, settings))
+    if (!updated.setPartInputs(revision, editRevision, manualThicknessMm, settings, quantity,
+                               grade))
         return false;
     if (editRevision != updated.editRevision()) {
         const auto &metadata = state.session.document()->metadata();
@@ -2023,14 +2059,14 @@ bool ImportController::setPartInputs(std::uint64_t revision, std::uint64_t editR
                 if (!state.radiusBuilder || !recipe->source)
                     return false;
                 state.clearRadius();
-                state.pendingRadius =
-                    Impl::RadiusJob{state.currentRadiusSource(),
-                                    {recipe->source,
-                                     state.radiusBuilder,
-                                     {std::move(settings), manualThicknessMm, false},
-                                     recipe->radii},
-                                    {},
-                                    Impl::RadiusInputEdit{std::move(completion)}};
+                state.pendingRadius = Impl::RadiusJob{
+                    state.currentRadiusSource(),
+                    {recipe->source,
+                     state.radiusBuilder,
+                     {std::move(settings), manualThicknessMm, false},
+                     recipe->radii},
+                    {},
+                    Impl::RadiusInputEdit{std::move(completion), quantity, std::move(grade)}};
                 state.dispatchRadius();
                 emit stateChanged();
                 return true;
@@ -2043,6 +2079,8 @@ bool ImportController::setPartInputs(std::uint64_t revision, std::uint64_t editR
         state.invalidateDrawing();
         if (oldManual != state.session.manualThicknessMm())
             state.invalidatePreview();
+    } else if (updated.drawingRevision() != state.session.drawingRevision()) {
+        state.session = std::move(updated);
     }
     emit stateChanged();
     if (completion)

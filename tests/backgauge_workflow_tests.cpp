@@ -103,7 +103,8 @@ int main(int argc, char **argv) {
                                 std::chrono::steady_clock::now() - start)
                                 .count();
         require(p->backgauge() && p->backgauge()->status == application::BackgaugeStatus::Checked &&
-                    p->backgauge()->checkedPositions == p->frameCount(),
+                    p->backgauge()->checkedPositions == p->frameCount() &&
+                    p->backgauge()->appliedRetractionMm == pair.backgauge->retractMm,
                 "Missing backgauge scope");
         const auto &frame = cad::OcctPreviewAccess::frame(*p, 0);
         require(std::count_if(frame.machine.begin(), frame.machine.end(),
@@ -152,8 +153,49 @@ int main(int argc, char **argv) {
         require(conflict.diagnostic && conflict.frameIndex &&
                     conflict.diagnostic->machineCollisionAtFrame(*conflict.frameIndex) &&
                     conflict.diagnostic->frameCount() == *conflict.frameIndex + 1 &&
-                    !conflict.diagnostic->punchRetraction(),
+                    !conflict.diagnostic->punchRetraction() && conflict.diagnostic->backgauge() &&
+                    conflict.diagnostic->backgauge()->appliedRetractionMm == 0,
                 "Backgauge collision has no stopping frame");
+        auto shortWithdrawal = pair;
+        shortWithdrawal.backgauge->retractMm = .005;
+        const auto recovered =
+            preview(builder->buildAssignedToolMotion(doc, 0, target, shortWithdrawal, {}));
+        const auto *recoveredGauge = recovered->backgauge();
+        require(recoveredGauge && recoveredGauge->status == application::BackgaugeStatus::Checked &&
+                    recoveredGauge->placement && recoveredGauge->addedRetractionPositions == 4 &&
+                    recoveredGauge->checkedPositions == recovered->frameCount() &&
+                    recoveredGauge->setup == *shortWithdrawal.backgauge &&
+                    recoveredGauge->appliedRetractionMm > recoveredGauge->setup.retractMm &&
+                    recoveredGauge->placement->xMm + recoveredGauge->appliedRetractionMm <=
+                        recoveredGauge->setup.xMaxMm,
+                "Adaptive withdrawal lost the requested setup or did not finish in X travel");
+        const auto &parkedFrame =
+            cad::OcctPreviewAccess::frame(*recovered, recovered->frameCount() - 1);
+        const auto parkedX = recoveredGauge->placement->xMm + recoveredGauge->appliedRetractionMm;
+        require(
+            std::count_if(
+                parkedFrame.machine.begin(), parkedFrame.machine.end(),
+                [&](const auto &component) {
+                    return component.gauging &&
+                           std::abs(
+                               component.shape.Location().Transformation().TranslationPart().X() -
+                               parkedX) < 1.e-7;
+                }) == 2,
+            "Preview does not use the checked adaptive withdrawal");
+
+        const auto recoveredX = recoveredGauge->placement->xMm;
+        shortWithdrawal.backgauge->xMinMm = recoveredX - .1;
+        shortWithdrawal.backgauge->xMaxMm = recoveredX + .0051;
+        const auto limited = builder->buildAssignedToolMotion(doc, 0, target, shortWithdrawal, {});
+        const auto *limitedError = std::get_if<application::BendPreviewError>(&limited);
+        require(limitedError &&
+                    limitedError->code == application::BendPreviewErrorCode::MachineIntersection &&
+                    limitedError->diagnostic && limitedError->frameIndex &&
+                    limitedError->diagnostic->backgauge() &&
+                    limitedError->diagnostic->backgauge()->appliedRetractionMm ==
+                        shortWithdrawal.backgauge->retractMm,
+                "An out-of-travel retry hid the original collision");
+
         auto impossible = pair;
         const auto gaugeX = p->backgauge()->placement->xMm;
         impossible.backgauge->xMinMm = gaugeX - .1;

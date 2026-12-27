@@ -79,11 +79,6 @@ std::optional<Point2Mm> mapBendPoint(const SingleBend &m, Point2Mm p,
         target.angleRadians > m.angleRadians + 1.0e-10) {
         return {};
     }
-    const auto canonical =
-        singleBendSection(m, std::clamp(target.angleRadians / m.angleRadians, 0.0, 1.0));
-    if (!canonical) {
-        return {};
-    }
     // For 5..175 degrees the two flanges and sector occupy the polar interval
     // [-pi/2, angle+pi/2]. Unwrap before classifying obtuse moving flanges.
     double phi = std::atan2(p.x, m.innerRadiusMm - p.y);
@@ -94,6 +89,11 @@ std::optional<Point2Mm> mapBendPoint(const SingleBend &m, Point2Mm p,
     if (phi <= 0) {
         mapped = p;
     } else if (phi >= m.angleRadians) {
+        const auto canonical =
+            singleBendSection(m, std::clamp(target.angleRadians / m.angleRadians, 0.0, 1.0));
+        if (!canonical) {
+            return {};
+        }
         const auto end = singleBendSection(m, 1)->innerArc[2];
         const double c = std::cos(m.angleRadians), s = std::sin(m.angleRadians);
         const double along = (p.x - end.x) * c + (p.y - end.y) * s;

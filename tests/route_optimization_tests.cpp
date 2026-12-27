@@ -6,8 +6,13 @@
 #include "bending/cad/StepImporter.h"
 #include "bending/cad/occt/FlatPatternAccess.h"
 #include "bending/cad/occt/PreviewAccess.h"
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
 #include <GProp_GProps.hxx>
 #include <STEPControl_Writer.hxx>
 #include <algorithm>
@@ -180,7 +185,95 @@ void verdictCache(const std::filesystem::path &folder, bool measureOnly) {
     equivalent(baseline, run(optimized, doc, request, "after-limited-rejections"));
     require(doc->sourceStep() == source, "Source was modified");
 }
+void reachableGaugeSide(const std::filesystem::path &folder) {
+    const auto file = folder / "asymmetric-gauge.step";
+    const auto shape =
+        BRepAlgoAPI_Cut(fixtures::bentStrip(4, 2, std::numbers::pi / 2, 300, true, 60),
+                        BRepPrimAPI_MakeBox(gp_Pnt(-90, -10, -1), 65, 20, 302).Shape())
+            .Shape();
+    STEPControl_Writer writer;
+    require(writer.Transfer(shape, STEPControl_AsIs) == IFSelect_RetDone &&
+                writer.Write(file.string().c_str()) == IFSelect_RetDone,
+            "Write asymmetric gauge fixture failed");
+    const auto doc = resultDocument(cad::StepImporter{}.load(file, {}, {}));
+    require(doc && doc->metadata().bendAnalysis.bends.size() == 1,
+            "Asymmetric gauge fixture import failed");
+    auto pair = tool_fixture::tangPair();
+    pair.punch.lengthMm = pair.die.lengthMm = 300;
+    pair.backgauge.emplace();
+    pair.backgauge->xMinMm = 50;
+    pair.backgauge->xMaxMm = 90;
+    pair.backgauge->rMinMm = -1;
+    pair.backgauge->rMaxMm = 1;
+
+    auto request = requestFor(doc, true);
+    request.manualExtraction = true;
+    request.maximumChecks = 1;
+    request.operations.front().assignment = pair;
+    request.operations.front().tools = core::toolParameters(pair);
+    request.rankCandidates = false;
+    cad::SingleBendPreviewBuilder reference;
+    const auto withoutRank = reference.buildRoute(doc, request, {});
+    const auto *error = std::get_if<BendRouteError>(&withoutRank);
+    require(error && error->code == BendRouteErrorCode::SearchLimit &&
+                error->operationError == BendPreviewErrorCode::BackgaugeUnavailable,
+            "Front material preference should try the unreachable edge first");
+
+    request.rankCandidates = true;
+    cad::SingleBendPreviewBuilder builder;
+    const auto route = success(builder.buildRoute(doc, request, {}));
+    const auto *report = route->steps.front().preview->backgauge();
+    require(route->evaluatedOperations == 1 && report &&
+                report->status == BackgaugeStatus::Checked && report->placement &&
+                report->placement->kind == core::GaugeReferenceKind::StraightEdge,
+            "Gauge hint did not try the reachable straight edge within a single check");
+}
+void ergonomicGaugeSide(const std::filesystem::path &folder) {
+    const auto channel =
+        BRepAlgoAPI_Cut(fixtures::channel(300, 70, 200),
+                        BRepPrimAPI_MakeBox(gp_Pnt(-10, 21, -1), 12, 185, 302).Shape())
+            .Shape();
+    // The short formed wall still offers two contacts after clipping its corner.
+    const auto corner =
+        BRepBuilderAPI_MakePolygon({-7, 18, -2}, {-7, 24, -2}, {-7, 24, 4}, true).Wire();
+    const auto shape =
+        BRepAlgoAPI_Cut(
+            channel,
+            BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(corner).Face(), gp_Vec(4, 0, 0)).Shape())
+            .Shape();
+    const auto file = folder / "clipped-gauge-wall.step";
+    STEPControl_Writer writer;
+    require(writer.Transfer(shape, STEPControl_AsIs) == IFSelect_RetDone &&
+                writer.Write(file.string().c_str()) == IFSelect_RetDone,
+            "Write clipped gauge wall failed");
+    const auto doc = resultDocument(cad::StepImporter{}.load(file, {}, {}));
+    require(doc && doc->metadata().bendAnalysis.bends.size() == 2,
+            "Clipped gauge wall import failed");
+    auto pair = tool_fixture::tangPair();
+    pair.machineModel = core::MachineModel::None;
+    pair.punch.lengthMm = pair.die.lengthMm = 300;
+    pair.backgauge.emplace();
+    auto request = requestFor(doc, true);
+    request.manualExtraction = true;
+    request.maximumChecks = 2;
+    for (auto &operation : request.operations) {
+        operation.assignment = pair;
+        operation.tools = core::toolParameters(pair);
+    }
+    cad::SingleBendPreviewBuilder builder;
+    const auto route = success(builder.buildRoute(doc, request, {}));
+    const auto *gauge = route->steps.back().preview->backgauge();
+    require(route->evaluatedOperations == 2 && gauge && gauge->placement &&
+                gauge->status == BackgaugeStatus::Checked &&
+                gauge->placement->kind == core::GaugeReferenceKind::RightAngleWall &&
+                gauge->placement->contactXmm < 100,
+            "The short formed wall must get the first exact probe despite the missing hint");
+}
 void backgaugeCache(const std::filesystem::path &folder, bool measureOnly) {
+    if (!measureOnly) {
+        reachableGaugeSide(folder);
+        ergonomicGaugeSide(folder);
+    }
     const auto file = folder / "gauged.step";
     STEPControl_Writer writer;
     require(writer.Transfer(fixtures::bentStrip(4, 2, std::numbers::pi / 2, 300, true, 60),

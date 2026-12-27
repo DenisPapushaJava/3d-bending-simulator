@@ -1,5 +1,6 @@
 #include "FlatCutProfileBuilder.h"
 #include "BendRadiusCutouts.h"
+#include "ShapeVolumeDifference.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -10,14 +11,19 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepTools.hxx>
 #include <BRepTools_WireExplorer.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <GC_MakeArcOfCircle.hxx>
+#include <GeomConvert.hxx>
 #include <GeomConvert_BSplineCurveToBezierCurve.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <Geom_BSplineSurface.hxx>
 #include <Geom_BezierCurve.hxx>
+#include <Geom_Ellipse.hxx>
+#include <Geom_TrimmedCurve.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
@@ -50,6 +56,7 @@ PointMm xy(const gp_Pnt &point) {
 constexpr double maximumChordError = .0099; // Leave .0001 mm for existing wire joins.
 constexpr double maximumLinearJoinRepairMm = .001;
 constexpr std::size_t maximumCutVertices = 32768;
+constexpr int maximumSplinePoles = 4096;
 
 bool appendBezier(const Handle(Geom_BezierCurve) & arc, bool reversed, unsigned depth,
                   double chordError, std::vector<FlatCutVertex> &vertices, std::stop_token stop) {
@@ -88,13 +95,30 @@ bool appendBezier(const Handle(Geom_BezierCurve) & arc, bool reversed, unsigned 
            appendBezier(reversed ? left : right, reversed, depth + 1, chordError, vertices, stop);
 }
 
-bool appendSpline(const BRepAdaptor_Curve &curve, bool reversed, double tolerance,
-                  double chordError, std::vector<FlatCutVertex> &vertices, std::stop_token stop) {
-    const auto spline = curve.BSpline();
-    if (spline->IsPeriodic() || spline->NbPoles() > 4096)
+bool appendCertifiedChords(const BRepAdaptor_Curve &curve, bool reversed, double tolerance,
+                           double chordError, std::vector<FlatCutVertex> &vertices,
+                           std::stop_token stop) {
+    double first = curve.FirstParameter(), last = curve.LastParameter();
+    Handle(Geom_BSplineCurve) spline;
+    if (curve.GetType() == GeomAbs_Ellipse) {
+        const auto ellipse = curve.Ellipse();
+        const double sweep = last - first;
+        if (!ellipse.Axis().Direction().IsParallel(vertical, angleTolerance) ||
+            !std::isfinite(sweep) || sweep <= angleTolerance || sweep >= fullTurn - angleTolerance)
+            return false;
+        // The rational spline represents the original ellipse exactly. Its
+        // parameter range can differ from the angular interval of the edge.
+        const Handle(Geom_Ellipse) basis = new Geom_Ellipse(ellipse);
+        const Handle(Geom_TrimmedCurve) arc = new Geom_TrimmedCurve(basis, first, last);
+        spline = GeomConvert::CurveToBSplineCurve(arc);
+        first = spline->FirstParameter();
+        last = spline->LastParameter();
+    } else {
+        spline = curve.BSpline();
+    }
+    if (spline->IsPeriodic() || spline->NbPoles() > maximumSplinePoles)
         return false;
-    GeomConvert_BSplineCurveToBezierCurve spans(spline, curve.FirstParameter(),
-                                                curve.LastParameter(), 1.e-10);
+    GeomConvert_BSplineCurveToBezierCurve spans(spline, first, last, 1.e-10);
     for (int i = 1; i <= spans.NbArcs(); ++i) {
         const auto arc = spans.Arc(reversed ? spans.NbArcs() + 1 - i : i);
         for (int j = 1; j <= arc->NbPoles(); ++j)
@@ -121,8 +145,10 @@ bool repairCutJoin(const CurveEnd &current, const CurveEnd &following, PointMm &
                    double tolerance, bool allowSplineJoin) {
     const auto a = BRepAdaptor_Curve(current.edge).GetType();
     const auto b = BRepAdaptor_Curve(following.edge).GetType();
-    const bool splineJoin = allowSplineJoin && ((a == GeomAbs_BSplineCurve && b == GeomAbs_Line) ||
-                                                (b == GeomAbs_BSplineCurve && a == GeomAbs_Line));
+    const bool splineJoin =
+        allowSplineJoin &&
+        ((a == GeomAbs_BSplineCurve && (b == GeomAbs_Line || b == GeomAbs_BSplineCurve)) ||
+         (a == GeomAbs_Line && b == GeomAbs_BSplineCurve));
     if (!splineJoin && (a != GeomAbs_Line || b != GeomAbs_Line))
         return false;
     const auto vertex = TopExp::LastVertex(current.edge, true);
@@ -162,18 +188,19 @@ std::optional<FlatCutLoop> readLoop(const TopoDS_Wire &wire, double tolerance,
             !std::isfinite(end.Y()))
             return {};
         const auto vertex = loop.vertices.size();
-        if (approximated && curve.GetType() == GeomAbs_BSplineCurve) {
+        const auto type = curve.GetType();
+        if (approximated && (type == GeomAbs_BSplineCurve || type == GeomAbs_Ellipse)) {
             const double chordError =
                 maximumCutError ? std::min(maximumChordError, *maximumCutError * .75)
                                 : (allowSplineJoin ? splineJoinBudget : maximumChordError);
-            if (!appendSpline(curve, reversed, tolerance, chordError, loop.vertices, stop))
+            if (!appendCertifiedChords(curve, reversed, tolerance, chordError, loop.vertices, stop))
                 return {};
             *approximated = true;
             ends.push_back({vertex, end, edge});
             continue;
         }
         double bulge = 0;
-        if (curve.GetType() == GeomAbs_Circle) {
+        if (type == GeomAbs_Circle) {
             const auto circle = curve.Circle();
             if (!circle.Axis().Direction().IsParallel(vertical, angleTolerance))
                 return {};
@@ -184,8 +211,7 @@ std::optional<FlatCutLoop> readLoop(const TopoDS_Wire &wire, double tolerance,
                 return {};
             bulge =
                 std::tan(sweep / 4) * ((circle.Axis().Direction().Z() < 0) != reversed ? -1 : 1);
-        } else if (curve.GetType() != GeomAbs_Line ||
-                   std::abs(curve.Line().Direction().Z()) > angleTolerance)
+        } else if (type != GeomAbs_Line || std::abs(curve.Line().Direction().Z()) > angleTolerance)
             return {};
         if (start.Distance(end) <= 1.e-8)
             return {};
@@ -358,14 +384,15 @@ struct Mouth {
     int face;
     TopoDS_Wire wire;
 };
-struct Openings {
-    std::vector<TopoDS_Wire> through;
-    std::size_t blind = 0;
-    bool prismatic = true;
-};
 struct ThroughOpening {
     TopoDS_Wire wire;
     bool prismatic = false;
+    bool splineWalls = false;
+};
+struct Openings {
+    std::vector<ThroughOpening> through;
+    std::size_t blind = 0;
+    bool prismatic = true;
 };
 
 bool coaxial(const gp_Ax1 &a, const gp_Ax1 &b, double tolerance) {
@@ -399,20 +426,77 @@ std::optional<gp_Circ> completeCircle(const TopoDS_Wire &wire, double tolerance)
     return std::abs(std::abs(sweep) - fullTurn) <= angleTolerance ? circle : std::nullopt;
 }
 
+bool verticalSplineWall(const BRepAdaptor_Surface &surface, double thickness, double tolerance) {
+    const int uPoles = surface.NbUPoles(), vPoles = surface.NbVPoles();
+    const bool linearU = uPoles == 2 && surface.UDegree() == 1 && !surface.IsUPeriodic();
+    const bool linearV = vPoles == 2 && surface.VDegree() == 1 && !surface.IsVPeriodic();
+    if ((!linearU && !linearV) || uPoles > maximumSplinePoles || vPoles > maximumSplinePoles)
+        return false;
+    const auto spline = surface.BSpline();
+    const auto translatedRows = [&](bool alongU) {
+        const bool reversed = spline->Pole(1, 1).Z() > spline->Pole(uPoles, vPoles).Z();
+        const double firstHeight = reversed ? thickness : 0.;
+        const double lastHeight = reversed ? 0. : thickness;
+        const double limit = std::min(tolerance, 1.e-4);
+        for (int i = 1; i <= (alongU ? vPoles : uPoles); ++i) {
+            const int firstU = alongU ? 1 : i, lastU = alongU ? 2 : i;
+            const int firstV = alongU ? i : 1, lastV = alongU ? i : 2;
+            const auto &a = spline->Pole(firstU, firstV);
+            const auto &b = spline->Pole(lastU, lastV);
+            const double weight = spline->Weight(firstU, firstV);
+            // Equal weights and translated poles certify the whole ruled surface.
+            if (!(std::isfinite(weight) && weight > 0. && weight == spline->Weight(lastU, lastV) &&
+                  std::abs(a.Z() - firstHeight) <= limit && std::abs(b.Z() - lastHeight) <= limit &&
+                  std::hypot(a.X() - b.X(), a.Y() - b.Y()) <= limit))
+                return false;
+        }
+        return true;
+    };
+    return (linearU && translatedRows(true)) || (linearV && translatedRows(false));
+}
+
+bool matchingSplineMouths(const TopoDS_Wire &lower, const TopoDS_Wire &upper, double thickness,
+                          double tolerance, std::stop_token stop) {
+    if (stop.stop_requested() || !(thickness > std::min(tolerance, 1.e-4)))
+        return false;
+    // Compare the actual trimmed openings, using their two planar cuts as solids.
+    gp_Trsf flatten;
+    flatten.SetTranslation(gp_Vec(0, 0, -thickness));
+    const gp_Pln plane(gp_Pnt(0, 0, 0), vertical);
+    BRepBuilderAPI_MakeFace a(plane, lower, true);
+    BRepBuilderAPI_MakeFace b(
+        plane, TopoDS::Wire(BRepBuilderAPI_Transform(upper, flatten, true).Shape()), true);
+    if (stop.stop_requested() || !a.IsDone() || !b.IsDone())
+        return false;
+    const gp_Vec sweep(0, 0, thickness);
+    auto first = BRepPrimAPI_MakePrism(a.Face(), sweep).Shape();
+    auto second = BRepPrimAPI_MakePrism(b.Face(), sweep).Shape();
+    return BRepCheck_Analyzer(first).IsValid() && BRepCheck_Analyzer(second).IsValid() &&
+           sameVolumeWithin(first, second, std::min(tolerance, 1.e-4), 0., stop);
+}
+
 ThroughOpening throughWire(const TopoDS_Wire &lower, const TopoDS_Wire &upper,
-                           const std::vector<TopoDS_Face> &sides, double tolerance) {
+                           const std::vector<TopoDS_Face> &sides, double thickness,
+                           double tolerance, std::stop_token stop) {
     bool prismatic = true;
+    bool splineWalls = false;
     for (const auto &face : sides) {
         const BRepAdaptor_Surface s(face, false);
-        prismatic &= (s.GetType() == GeomAbs_Plane &&
-                      std::abs(s.Plane().Axis().Direction().Z()) <= angleTolerance) ||
-                     (s.GetType() == GeomAbs_Cylinder &&
-                      s.Cylinder().Axis().Direction().IsParallel(vertical, angleTolerance)) ||
-                     (s.GetType() == GeomAbs_SurfaceOfExtrusion &&
-                      s.Direction().IsParallel(vertical, angleTolerance));
+        const auto type = s.GetType();
+        splineWalls |= type == GeomAbs_BSplineSurface;
+        prismatic &=
+            (type == GeomAbs_Plane &&
+             std::abs(s.Plane().Axis().Direction().Z()) <= angleTolerance) ||
+            (type == GeomAbs_Cylinder &&
+             s.Cylinder().Axis().Direction().IsParallel(vertical, angleTolerance)) ||
+            (type == GeomAbs_SurfaceOfExtrusion &&
+             s.Direction().IsParallel(vertical, angleTolerance)) ||
+            (type == GeomAbs_BSplineSurface && verticalSplineWall(s, thickness, tolerance));
     }
+    if (prismatic && splineWalls && !matchingSplineMouths(lower, upper, thickness, tolerance, stop))
+        return {};
     if (prismatic)
-        return {lower, true};
+        return {lower, true, splineWalls};
 
     // A countersink is accepted only around a genuine complete cylindrical
     // bore. Its larger coaxial entrance never becomes an extra cut.
@@ -549,13 +633,16 @@ std::optional<Openings> recoverOpenings(const TopoDS_Shape &original, const Clos
                 .Transformed(map)
                 .Z();
         };
-        if (mappedHeight(mouths[0]) > mappedHeight(mouths[1]))
+        double lowerHeight = mappedHeight(mouths[0]), upperHeight = mappedHeight(mouths[1]);
+        if (lowerHeight > upperHeight) {
             std::swap(mouths[0], mouths[1]);
-        if (std::abs(mappedHeight(mouths[0])) > tolerance ||
-            std::abs(mappedHeight(mouths[1]) - thickness) > tolerance)
+            std::swap(lowerHeight, upperHeight);
+        }
+        const double gap = upperHeight - lowerHeight;
+        if (std::abs(lowerHeight) > tolerance || std::abs(upperHeight - thickness) > tolerance)
             return {};
         gp_Trsf shift;
-        shift.SetTranslation(gp_Vec(0, 0, -mappedHeight(mouths[0])));
+        shift.SetTranslation(gp_Vec(0, 0, -lowerHeight));
         const auto transform = shift * map;
         const auto lower =
             TopoDS::Wire(BRepBuilderAPI_Transform(mouths[0].wire, transform, true).Shape());
@@ -565,11 +652,11 @@ std::optional<Openings> recoverOpenings(const TopoDS_Shape &original, const Clos
         for (int index : component)
             sides.push_back(
                 TopoDS::Face(BRepBuilderAPI_Transform(faces(index), transform, true).Shape()));
-        auto opening = throughWire(lower, upper, sides, tolerance);
+        auto opening = throughWire(lower, upper, sides, gap, tolerance, stop);
         if (opening.wire.IsNull())
             return {};
         openings.prismatic &= opening.prismatic;
-        openings.through.push_back(std::move(opening.wire));
+        openings.through.push_back(std::move(opening));
     }
     return openings;
 }
@@ -591,9 +678,9 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
     const auto outer = BRepTools::OuterWire(face);
     if (outer.IsNull())
         return {};
-    const bool joinSplineLines = joinPolicy == CutJoinPolicy::SplineLine;
+    const bool allowSplineJoin = joinPolicy == CutJoinPolicy::LinearAndSpline;
     bool approximated = false;
-    auto exterior = readLoop(outer, tolerance, &approximated, stop, joinSplineLines);
+    auto exterior = readLoop(outer, tolerance, &approximated, stop, allowSplineJoin);
     if (!exterior)
         return {};
     std::size_t approximatedVertices = approximated ? exterior->vertices.size() : 0;
@@ -613,7 +700,7 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
             return {};
         const auto wire = TopoDS::Wire(w.Value());
         bool innerApproximated = false;
-        auto loop = readLoop(wire, tolerance, &innerApproximated, stop, joinSplineLines,
+        auto loop = readLoop(wire, tolerance, &innerApproximated, stop, allowSplineJoin,
                              maximumInnerCutError);
         if (!loop)
             return {};
@@ -662,12 +749,26 @@ buildFlatCutProfile(const TopoDS_Face &flat, const TopoDS_Shape &original,
             return result;
         BRepBuilderAPI_MakeFace check(face);
         const double normal = BRepAdaptor_Surface(face).Plane().Axis().Direction().Z();
-        for (auto &wire : openings->through) {
+        for (auto &opening : openings->through) {
             if (stop.stop_requested())
                 return {};
-            auto loop = readLoop(wire, tolerance);
+            bool openingApproximated = false;
+            auto wire = std::move(opening.wire);
+            auto loop =
+                readLoop(wire, tolerance, opening.splineWalls ? &openingApproximated : nullptr,
+                         stop, allowSplineJoin);
             if (!loop)
                 return {};
+            if (openingApproximated) {
+                if (loop->vertices.size() > maximumCutVertices - approximatedVertices)
+                    return {};
+                approximatedVertices += loop->vertices.size();
+                wire = makeCutWire(*loop, stop);
+                if (wire.IsNull())
+                    return {};
+                // The DXF may sample a spline, while the display keeps the source opening.
+                stock.face = nullptr;
+            }
             double area = signedArea(*loop);
             if (loop->radiusMm > 0) {
                 const auto edge = BRepTools_WireExplorer(wire).Current();

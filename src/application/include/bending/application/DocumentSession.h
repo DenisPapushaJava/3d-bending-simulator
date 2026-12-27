@@ -64,7 +64,9 @@ class DocumentSession final {
     }
     // One revision-checked transaction for the part-input form. nullopt preserves auto origin.
     bool setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
-                       std::optional<double> manualThicknessMm, core::UnfoldSettings);
+                       std::optional<double> manualThicknessMm, core::UnfoldSettings,
+                       std::optional<int> partQuantity = {},
+                       std::optional<std::string> partMaterialGrade = {});
     [[nodiscard]] bool hasPartInputs() const;
     [[nodiscard]] const core::UnfoldSettings &unfoldSettings() const {
         return unfold_;
@@ -94,6 +96,10 @@ class DocumentSession final {
     }
     [[nodiscard]] const BendPreparation *bend(std::size_t recognizedIndex) const;
     bool setDrawingSettings(std::uint64_t revision, ProjectDrawingSettings);
+    [[nodiscard]] int partQuantity() const;
+    bool setPartQuantity(std::uint64_t revision, int quantity);
+    [[nodiscard]] std::string partMaterialGrade() const;
+    bool setPartMaterialGrade(std::uint64_t revision, std::string grade);
     [[nodiscard]] const std::optional<ProjectDrawingSettings> &drawingSettings() const {
         return drawing_;
     }

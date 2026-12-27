@@ -7,6 +7,7 @@
 #include <gp_Ax3.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
+#include <stop_token>
 
 namespace bending::cad {
 // Immutable decomposition in the unnormalised common flat frame. Used by the
@@ -23,7 +24,7 @@ struct SheetBendRegion {
     // Original coordinates -> partial bend, parent wall fixed. Same K=0.5 model as routes.
     std::function<gp_Pnt(gp_Pnt, double)> atProgress;
     std::function<gp_Trsf(double)> childAtProgress;
-    std::function<TopoDS_Shape(double)> solidAtProgress;
+    std::function<TopoDS_Shape(double, std::stop_token)> solidAtProgress;
     gp_Ax3 sectionAxes;
 };
 struct SheetLayout {
