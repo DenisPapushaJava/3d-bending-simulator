@@ -30,12 +30,14 @@ enum class ImportErrorCode {
     PresentationFailed,
     InvalidProject,
     UnsupportedProjectVersion,
-    UnexpectedFailure
+    UnexpectedFailure,
+    BendRadiusAxialReliefAvailable
 };
 struct ImportError {
     ImportErrorCode code;
     std::string detail;
     std::vector<ImportDiagnostic> diagnostics;
+    std::optional<std::size_t> sourceBendIndex{}; // Original zone of a failed radius edit.
 };
 struct OpenedProject {
     DocumentPtr document;
@@ -45,7 +47,10 @@ struct OpenedProject {
     core::UnfoldSettings unfold{};
     std::optional<ProjectDrawingSettings> drawing = {};
     ProjectDxf dxf = {};
+    double sheetProfileOrientationRadians = 0.;
+    std::optional<core::PreferredDieGroove> preferredDieGroove = {};
 };
+[[nodiscard]] bool validSheetProfileOrientation(double radians) noexcept;
 [[nodiscard]] std::optional<std::string> projectSettingsError(const OpenedProject &project);
 using ImportResult = std::variant<DocumentPtr, OpenedProject, ImportError>;
 [[nodiscard]] inline DocumentPtr resultDocument(const ImportResult &result) {

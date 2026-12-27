@@ -378,13 +378,34 @@ void axialDimensions(const std::vector<RecognizedBend> &bends, const gp_Ax2 &fra
         }
     }
 }
+
+void validateSectionEdits(const std::vector<DrawingSectionEdit> &edits) {
+    for (auto edit = edits.begin(); edit != edits.end(); ++edit) {
+        const auto &bends = edit->bends;
+        if (bends.empty() || !std::is_sorted(bends.begin(), bends.end()) ||
+            std::adjacent_find(bends.begin(), bends.end()) != bends.end() ||
+            (edit->fraction &&
+             (!std::isfinite(*edit->fraction) || *edit->fraction < 0 || *edit->fraction > 1)) ||
+            std::any_of(edits.begin(), edit,
+                        [&](const auto &earlier) { return earlier.bends == bends; }))
+            throw DrawingError{"Не удалось сопоставить настройки с исходным сечением"};
+    }
+}
 } // namespace
+
+void discardUnavailableRecoveredSectionEdits(std::vector<DrawingSectionEdit> &edits,
+                                             std::size_t missingBend) {
+    validateSectionEdits(edits);
+    // The recovered bend follows all original bend indices. The saved edit remains in the project.
+    std::erase_if(edits, [&](const auto &edit) { return edit.bends.back() == missingBend; });
+}
 
 void prepareClassicalDrawing(const TopoDS_Shape &shape, const TopTools_IndexedMapOfShape &faces,
                              const std::vector<RecognizedBend> &bends,
                              const std::array<gp_Ax2, 3> &frames, BendingDrawing &drawing,
                              double tolerance, std::size_t &budget, std::stop_token stop,
-                             const std::vector<DrawingSectionEdit> &edits) {
+                             const std::vector<DrawingSectionEdit> &edits,
+                             std::optional<std::size_t> recoveredBend) {
     if (!drawing.classicalViews)
         return;
     tolerance = std::max(1e-5, tolerance);
@@ -414,19 +435,13 @@ void prepareClassicalDrawing(const TopoDS_Shape &shape, const TopTools_IndexedMa
                 hasObliqueSectionNeighbour(i, bends))
                 obliqueBends.push_back(i);
         }
+    validateSectionEdits(edits);
     std::vector<bool> applied(edits.size());
-    for (std::size_t i = 0; i < edits.size(); ++i) {
-        const auto &edit = edits[i];
-        if (edit.bends.empty() || edit.bends != key(edit.bends) ||
-            std::adjacent_find(edit.bends.begin(), edit.bends.end()) != edit.bends.end() ||
-            (edit.fraction &&
-             (!std::isfinite(*edit.fraction) || *edit.fraction < 0 || *edit.fraction > 1)) ||
-            std::any_of(edits.begin(), edits.begin() + i,
-                        [&](const auto &e) { return e.bends == edit.bends; }) ||
-            (std::none_of(drawing.profiles.begin(), drawing.profiles.end(),
-                          [&](const auto &p) { return key(p.bends) == edit.bends; }) &&
-             !(edit.bends.size() == 1 && std::find(obliqueBends.begin(), obliqueBends.end(),
-                                                   edit.bends.front()) != obliqueBends.end())))
+    for (const auto &edit : edits) {
+        if (std::none_of(drawing.profiles.begin(), drawing.profiles.end(),
+                         [&](const auto &p) { return key(p.bends) == edit.bends; }) &&
+            !(edit.bends.size() == 1 && std::find(obliqueBends.begin(), obliqueBends.end(),
+                                                  edit.bends.front()) != obliqueBends.end()))
             throw DrawingError{"Не удалось сопоставить настройки с исходным сечением"};
     }
     const auto prepare = [&](const DrawingProfile &original, bool oblique) {
@@ -441,6 +456,9 @@ void prepareClassicalDrawing(const TopoDS_Shape &shape, const TopTools_IndexedMa
             });
             const bool manual = edit != edits.end() && edit->fraction.has_value();
             const bool reversed = edit != edits.end() && edit->reversed;
+            const bool recoveredProfile =
+                recoveredBend && std::find(original.bends.begin(), original.bends.end(),
+                                           *recoveredBend) != original.bends.end();
             const gp_Dir positionAxis(original.normal.x, original.normal.y, original.normal.z);
             std::optional<ActualSection> best;
             DrawingProfile measured = original;
@@ -462,13 +480,15 @@ void prepareClassicalDrawing(const TopoDS_Shape &shape, const TopTools_IndexedMa
                 if (!oblique) {
                     if (candidate->segments.size() != original.segments.size())
                         continue;
-                    bool same = true;
-                    for (std::size_t i = 0; i < original.segments.size(); ++i)
-                        same =
-                            same && std::abs(candidate->segments[i].dimension.valueMm -
-                                             original.segments[i].dimension.valueMm) <= tolerance;
-                    if (!same && !manual)
-                        continue; // Moving a section must not silently shorten a rounded flange.
+                    // A recovered profile can use a clearer source slice, with sizes
+                    // measured at that slice. Ordinary profiles keep their reference sizes.
+                    if (!manual && !recoveredProfile &&
+                        !std::equal(candidate->segments.begin(), candidate->segments.end(),
+                                    original.segments.begin(), [&](const auto &a, const auto &b) {
+                                        return std::abs(a.dimension.valueMm -
+                                                        b.dimension.valueMm) <= tolerance;
+                                    }))
+                        continue;
                 }
                 std::optional<ActualSection> actual;
                 try {

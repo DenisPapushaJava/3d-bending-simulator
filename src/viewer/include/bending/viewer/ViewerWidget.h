@@ -63,7 +63,7 @@ class ViewerWidget final : public QWidget {
     void setOrientation(Orientation orientation);
     // Empty result means accepted. Geometry is prepared by the importer before publication.
     [[nodiscard]] QString presentDocument(std::shared_ptr<const application::Document> document,
-                                          quint64 revision);
+                                          quint64 revision, bool keepPartViews = false);
     void clearDocument(quint64 revision);
     void highlightFaces(const std::vector<std::size_t> &indices, quint64 revision);
     // Distinguishes the bend zone from its adjacent planar flanges.

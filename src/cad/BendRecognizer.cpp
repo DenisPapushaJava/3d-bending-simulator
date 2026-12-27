@@ -1,5 +1,6 @@
 #include "BendRecognizer.h"
 #include "ShapeVolumeDifference.h"
+#include "StraightSplineRail.h"
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -12,7 +13,9 @@
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <Geom2dAdaptor_Curve.hxx>
+#include <Geom2dConvert_BSplineCurveToBezierCurve.hxx>
 #include <Geom2d_BSplineCurve.hxx>
+#include <Geom2d_BezierCurve.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
@@ -30,6 +33,7 @@
 #include <cmath>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <utility>
@@ -75,6 +79,67 @@ gp_Dir radialAt(const gp_Cylinder &cylinder, const gp_Pnt &p) {
     return gp_Dir(offset - axis * offset.Dot(axis));
 }
 
+double bezierBackwardVariationBound(std::vector<double> poles, int remainingSplits) {
+    // The derivative's Bernstein weights are nonnegative and have equal
+    // integrals. Summing the backward pole steps bounds the curve's reversal.
+    double bound = 0.;
+    for (std::size_t i = 1; i < poles.size(); ++i)
+        bound += std::max(0., poles[i - 1] - poles[i]);
+    if (bound == 0. || remainingSplits == 0)
+        return bound;
+
+    // De Casteljau subdivision tightens the bound on the same curve.
+    auto left = poles;
+    auto right = poles;
+    for (std::size_t k = 1; k < poles.size(); ++k) {
+        const auto last = poles.size() - 1 - k;
+        for (std::size_t i = 0; i <= last; ++i)
+            poles[i] = std::midpoint(poles[i], poles[i + 1]);
+        left[k] = poles.front();
+        right[last] = poles[last];
+    }
+    return bezierBackwardVariationBound(std::move(left), remainingSplits - 1) +
+           bezierBackwardVariationBound(std::move(right), remainingSplits - 1);
+}
+
+constexpr int maximumEndSplinePoles = 128;
+
+bool withinEndReversalTolerance(const Handle(Geom2d_BSplineCurve) & spline, double startU,
+                                double sign, double span, double radius, double localTolerance,
+                                std::stop_token stop) {
+    constexpr int maximumSplits = 3;
+    constexpr double roundoffMm = 1.e-12;
+    try {
+        Geom2dConvert_BSplineCurveToBezierCurve spans(spline);
+        if (spans.NbArcs() < 1 || spans.NbArcs() > maximumEndSplinePoles)
+            return false;
+        double bound = 0.;
+        double previousEnd = 0.;
+        for (int i = 1; i <= spans.NbArcs(); ++i) {
+            if (stop.stop_requested())
+                return false;
+            const auto arc = spans.Arc(i);
+            std::vector<double> poles;
+            poles.reserve(static_cast<std::size_t>(arc->NbPoles()));
+            for (int pole = 1; pole <= arc->NbPoles(); ++pole) {
+                const double position = sign * (arc->Pole(pole).X() - startU);
+                if (!std::isfinite(position))
+                    return false;
+                poles.push_back(position);
+            }
+            bound += std::max(0., previousEnd - poles.front());
+            previousEnd = poles.back();
+            bound += bezierBackwardVariationBound(std::move(poles), maximumSplits);
+            if (!(bound * radius + roundoffMm <= localTolerance))
+                return false;
+        }
+        bound += std::max(0., previousEnd - span);
+        return bound * radius + roundoffMm <= localTolerance;
+    } catch (const Standard_Failure &) {
+        return false;
+    }
+}
+
 struct EndBounds {
     int face;
     double minimumV;
@@ -84,12 +149,14 @@ struct EndBounds {
     double maximumU;
     TopoDS_Vertex firstU;
     TopoDS_Vertex lastU;
+    bool axialStep;
+    bool requiresChainProof;
 };
-// A monotone graph v(u) across the entire sector. Non-rational spline poles
-// bound v by the convex-hull property; no sampled curve is treated as proof.
+// The control hull bounds the original pcurve, including any axial step.
 std::optional<EndBounds> inspectEnd(const TopoDS_Edge &edge, const TopoDS_Face &face,
-                                    int adjacentFace, bool normalPlanarCap, double u0, double u1,
-                                    double tolerance, bool partial = false) {
+                                    int adjacentFace, bool normalPlanarCap, bool axialStep,
+                                    double u0, double u1, double radius, double tolerance,
+                                    std::stop_token stop) {
     double first, last;
     const auto curve = BRep_Tool::CurveOnSurface(edge, face, first, last);
     if (curve.IsNull() || !std::isfinite(first) || !std::isfinite(last) || last <= first) {
@@ -104,30 +171,51 @@ std::optional<EndBounds> inspectEnd(const TopoDS_Edge &edge, const TopoDS_Face &
     }
     const double minimumU = std::min(a.X(), b.X());
     const double maximumU = std::max(a.X(), b.X());
-    if (partial ? (minimumU < u0 - angularTolerance || maximumU > u1 + angularTolerance ||
-                   maximumU - minimumU <= angularTolerance)
-                : (std::abs(minimumU - u0) > angularTolerance ||
-                   std::abs(maximumU - u1) > angularTolerance))
+    const double span = maximumU - minimumU;
+    if (minimumU < u0 - angularTolerance || maximumU > u1 + angularTolerance)
         return {};
+    const double localTolerance = std::min(tolerance, BRep_Tool::Tolerance(edge));
+    if (axialStep) {
+        if (adaptor.GetType() != GeomAbs_Line || span > angularTolerance ||
+            span * radius > localTolerance || minimumU <= u0 + angularTolerance ||
+            maximumU >= u1 - angularTolerance || std::abs(a.Y() - b.Y()) <= localTolerance)
+            return {};
+    } else if (span <= angularTolerance) {
+        return {};
+    }
     double minimumV = std::min(a.Y(), b.Y());
     double maximumV = std::max(a.Y(), b.Y());
+    bool requiresChainProof = axialStep;
     if (adaptor.GetType() == GeomAbs_BSplineCurve) {
         const auto source = adaptor.BSpline();
-        if (source->IsRational() || source->IsPeriodic() || source->NbPoles() > 128) {
+        if (source->IsRational() || source->IsPeriodic() ||
+            source->NbPoles() > maximumEndSplinePoles) {
             return {};
         }
         const auto spline = Handle(Geom2d_BSplineCurve)::DownCast(source->Copy());
         spline->Segment(first, last);
         const double sign = b.X() > a.X() ? 1.0 : -1.0;
+        double previous = a.X();
+        double progress = 0.0;
+        double maximumAngularDeviation = 0.0;
         for (int i = 1; i <= spline->NbPoles(); ++i) {
             const auto pole = spline->Pole(i);
-            if (!std::isfinite(pole.X()) || !std::isfinite(pole.Y()) ||
-                (i > 1 && sign * (pole.X() - spline->Pole(i - 1).X()) <= 0.0)) {
+            if (!std::isfinite(pole.X()) || !std::isfinite(pole.Y()))
                 return {};
-            }
+            requiresChainProof |= i > 1 && sign * (pole.X() - previous) <= 0.0;
+            previous = pole.X();
+            const double advance = sign * (pole.X() - a.X());
+            // A monotone control polygon within the local edge tolerance
+            // bounds the whole angular reversal without modifying the pcurve.
+            progress = std::clamp(advance, progress, span);
+            maximumAngularDeviation =
+                std::max(maximumAngularDeviation, std::abs(advance - progress));
             minimumV = std::min(minimumV, pole.Y());
             maximumV = std::max(maximumV, pole.Y());
         }
+        if (requiresChainProof && maximumAngularDeviation * radius > localTolerance &&
+            !withinEndReversalTolerance(spline, a.X(), sign, span, radius, localTolerance, stop))
+            return {};
     } else if (adaptor.GetType() != GeomAbs_Line) {
         return {};
     }
@@ -135,28 +223,36 @@ std::optional<EndBounds> inspectEnd(const TopoDS_Edge &edge, const TopoDS_Face &
     auto lastU = TopExp::LastVertex(edge);
     if (b.X() < a.X())
         std::swap(firstU, lastU);
-    return EndBounds{
-        adjacentFace, minimumV, maximumV, normalPlanarCap && maximumV - minimumV <= tolerance,
-        minimumU,     maximumU, firstU,   lastU};
+    return EndBounds{adjacentFace, minimumV,
+                     maximumV,     normalPlanarCap && maximumV - minimumV <= tolerance,
+                     minimumU,     maximumU,
+                     firstU,       lastU,
+                     axialStep,    requiresChainProof};
 }
 
 bool joinEnds(std::vector<EndBounds> &caps, double u0, double u1, double v0, double v1,
               double tolerance, double radius, const std::vector<Rail> &rails) {
+    const auto railAt = [&](const TopoDS_Vertex &vertex) -> const Rail * {
+        if (vertex.IsNull())
+            return nullptr;
+        for (const auto &rail : rails)
+            if (vertex.IsSame(TopExp::FirstVertex(rail.edge)) ||
+                vertex.IsSame(TopExp::LastVertex(rail.edge)))
+                return &rail;
+        return nullptr;
+    };
     const auto onRail = [&](const TopoDS_Vertex &vertex, double mismatch) {
-        if (caps.size() <= 2 || vertex.IsNull())
+        const auto *rail = caps.size() > 2 ? railAt(vertex) : nullptr;
+        if (!rail)
             return false;
-        for (const auto &rail : rails) {
-            const auto first = TopExp::FirstVertex(rail.edge);
-            const auto last = TopExp::LastVertex(rail.edge);
-            if (first.IsNull() || last.IsNull() || (!vertex.IsSame(first) && !vertex.IsSame(last)))
-                continue;
-            // UVBounds includes both ends of this rail. The uncertainty
-            // at the opposite end can move the reported global extremum.
-            const double local = std::max(BRep_Tool::Tolerance(first), BRep_Tool::Tolerance(last));
-            if (mismatch * radius <= std::min(tolerance, local))
-                return true;
-        }
-        return false;
+        const auto first = TopExp::FirstVertex(rail->edge);
+        const auto last = TopExp::LastVertex(rail->edge);
+        if (first.IsNull() || last.IsNull())
+            return false;
+        // UVBounds includes both ends of this rail. The uncertainty
+        // at the opposite end can move the reported global extremum.
+        const double local = std::max(BRep_Tool::Tolerance(first), BRep_Tool::Tolerance(last));
+        return mismatch * radius <= std::min(tolerance, local);
     };
     std::array<std::vector<EndBounds>, 2> groups;
     for (const auto &piece : caps) {
@@ -167,12 +263,49 @@ bool joinEnds(std::vector<EndBounds> &caps, double u0, double u1, double v0, dou
         else
             return false;
     }
+    const bool proveChain =
+        std::ranges::any_of(caps, [](const auto &piece) { return piece.requiresChainProof; });
     std::vector<EndBounds> joined;
     for (auto &pieces : groups) {
         if (pieces.empty())
             return false;
-        std::sort(pieces.begin(), pieces.end(),
-                  [](const auto &a, const auto &b) { return a.minimumU < b.minimumU; });
+        if (proveChain) {
+            // Equal U does not order an axial step relative to its neighbors.
+            // Walk the original vertices from one tangent rail to the other.
+            const Rail *startRail = nullptr;
+            TopoDS_Vertex vertex;
+            for (auto position = pieces.begin(); position != pieces.end(); ++position) {
+                auto next = pieces.end();
+                for (auto piece = position; piece != pieces.end(); ++piece) {
+                    if (piece->firstU.IsNull() || piece->lastU.IsNull())
+                        return false;
+                    const bool connects =
+                        position == pieces.begin()
+                            ? railAt(piece->firstU) != nullptr
+                            : vertex.IsSame(piece->firstU) ||
+                                  (piece->axialStep && vertex.IsSame(piece->lastU));
+                    if (!connects)
+                        continue;
+                    if (next != pieces.end())
+                        return false;
+                    next = piece;
+                }
+                if (next == pieces.end())
+                    return false;
+                std::iter_swap(position, next);
+                if (position == pieces.begin())
+                    startRail = railAt(position->firstU);
+                else if (position->axialStep && vertex.IsSame(position->lastU))
+                    std::swap(position->firstU, position->lastU);
+                vertex = position->lastU;
+            }
+            const auto *endRail = railAt(vertex);
+            if (!endRail || startRail == endRail)
+                return false;
+        } else {
+            std::sort(pieces.begin(), pieces.end(),
+                      [](const auto &a, const auto &b) { return a.minimumU < b.minimumU; });
+        }
         auto end = pieces.front();
         double cursor = u0;
         TopoDS_Vertex previous;
@@ -210,7 +343,7 @@ bool joinEnds(std::vector<EndBounds> &caps, double u0, double u1, double v0, dou
 std::optional<Patch> inspectPatch(const TopoDS_Face &face, std::size_t index,
                                   const TopTools_IndexedMapOfShape &faces,
                                   const TopTools_IndexedDataMapOfShapeListOfShape &neighbors,
-                                  double tolerance) {
+                                  double tolerance, std::stop_token stop) {
     BRepAdaptor_Surface surface(face, false);
     const auto cylinder = surface.Cylinder();
     double u0, u1, v0, v1;
@@ -270,8 +403,14 @@ std::optional<Patch> inspectPatch(const TopoDS_Face &face, std::size_t index,
         const auto &other = adjacent.First().IsSame(face) ? adjacent.Last() : adjacent.First();
         BRepAdaptor_Surface otherSurface(TopoDS::Face(other), false);
         BRepAdaptor_Curve curve(edge);
-        if (curve.GetType() == GeomAbs_Line &&
-            parallel(curve.Line().Direction(), cylinder.Axis().Direction())) {
+        const auto axis = cylinder.Axis().Direction();
+        const bool axialRail =
+            curve.GetType() == GeomAbs_Line
+                ? parallel(curve.Line().Direction(), axis)
+                : otherSurface.GetType() == GeomAbs_Plane &&
+                      straightSplineRail(curve, edge, axis, tolerance, angularTolerance);
+        bool axialStep = false;
+        if (axialRail) {
             if (otherSurface.GetType() != GeomAbs_Plane) {
                 return {};
             }
@@ -280,23 +419,26 @@ std::optional<Patch> inspectPatch(const TopoDS_Face &face, std::size_t index,
             const auto radial = radialAt(cylinder, p);
             // A cylindrical hole or an arbitrary round corner is not enough: both
             // generators must join tangent planar flanges.
-            if (!parallel(radial, plane.Axis().Direction()) ||
-                std::abs(plane.Distance(cylinder.Location()) - cylinder.Radius()) > tolerance) {
-                return {};
+            const double axisDistance = plane.Distance(cylinder.Location());
+            if (parallel(radial, plane.Axis().Direction()) &&
+                std::abs(axisDistance - cylinder.Radius()) <= tolerance) {
+                rails.push_back(
+                    {radial, plane, static_cast<std::size_t>(faces.FindIndex(other)), edge});
+                continue;
             }
-            rails.push_back(
-                {radial, plane, static_cast<std::size_t>(faces.FindIndex(other)), edge});
-        } else {
-            const bool normalPlanarCap =
-                otherSurface.GetType() == GeomAbs_Plane &&
-                parallel(otherSurface.Plane().Axis().Direction(), cylinder.Axis().Direction());
-            const auto cap = inspectEnd(edge, face, faces.FindIndex(other), normalPlanarCap, u0, u1,
-                                        tolerance, true);
-            if (!cap) {
+            axialStep = curve.GetType() == GeomAbs_Line &&
+                        plane.Axis().Direction().IsNormal(axis, angularTolerance) &&
+                        axisDistance <= std::min(tolerance, BRep_Tool::Tolerance(edge));
+            if (!axialStep)
                 return {};
-            }
-            caps.push_back(*cap);
         }
+        const bool normalPlanarCap = otherSurface.GetType() == GeomAbs_Plane &&
+                                     parallel(otherSurface.Plane().Axis().Direction(), axis);
+        const auto cap = inspectEnd(edge, face, faces.FindIndex(other), normalPlanarCap, axialStep,
+                                    u0, u1, cylinder.Radius(), tolerance, stop);
+        if (!cap)
+            return {};
+        caps.push_back(*cap);
     }
     std::vector<int> capFaces;
     for (const auto &cap : caps)
@@ -354,15 +496,62 @@ std::optional<Patch> inspectPatch(const TopoDS_Face &face, std::size_t index,
                  std::move(boundaryFaces)};
 }
 
-std::optional<RecognizedBend> match(const Patch &inner, const Patch &outer, double tolerance) {
+bool sharePlanarEnds(const Patch &inner, const Patch &outer,
+                     const TopTools_IndexedMapOfShape &faces, double tolerance) {
+    const auto planeFor = [&](int id) -> std::optional<gp_Pln> {
+        if (id <= 0 || id > faces.Extent())
+            return {};
+        const BRepAdaptor_Surface surface(TopoDS::Face(faces(id)), false);
+        if (surface.GetType() != GeomAbs_Plane)
+            return {};
+        const auto plane = surface.Plane();
+        if (!parallel(plane.Axis().Direction(), inner.cylinder.Axis().Direction()))
+            return {};
+        return plane;
+    };
+    // Both skins must already touch a common real face at each end. A new plane
+    // inferred from a split edge is not enough to establish the connection.
+    std::array<std::optional<gp_Pln>, 2> shared;
+    for (const int id : inner.caps) {
+        if (!std::binary_search(outer.caps.begin(), outer.caps.end(), id))
+            continue;
+        const auto plane = planeFor(id);
+        if (!plane)
+            return false;
+        if (plane->Distance(inner.start) <= tolerance)
+            shared[0] = plane;
+        else if (plane->Distance(inner.end) <= tolerance)
+            shared[1] = plane;
+        else
+            return false;
+    }
+    if (!shared[0] || !shared[1])
+        return false;
+    const auto belongsToEnd = [&](int id) {
+        const auto plane = planeFor(id);
+        return plane && std::ranges::any_of(shared, [&](const auto &end) {
+                   return parallel(plane->Axis().Direction(), end->Axis().Direction()) &&
+                          end->Distance(plane->Location()) <= tolerance &&
+                          plane->Distance(end->Location()) <= tolerance;
+               });
+    };
+    return std::ranges::all_of(inner.caps, belongsToEnd) &&
+           std::ranges::all_of(outer.caps, belongsToEnd);
+}
+
+std::optional<RecognizedBend> match(const Patch &inner, const Patch &outer,
+                                    const TopTools_IndexedMapOfShape &faces, double tolerance,
+                                    bool allowPlanarEnds = false) {
     const double thickness = outer.cylinder.Radius() - inner.cylinder.Radius();
     if (inner.outward || !outer.outward || thickness <= 20.0 * tolerance ||
         !parallel(inner.cylinder.Axis().Direction(), outer.cylinder.Axis().Direction()) ||
         gp_Lin(inner.cylinder.Axis()).Distance(outer.cylinder.Location()) > tolerance ||
-        inner.caps != outer.caps ||
         !inner.middleRadial.IsEqual(outer.middleRadial, angularTolerance)) {
         return {};
     }
+    const bool sameCaps = inner.caps == outer.caps;
+    if (!sameCaps && !allowPlanarEnds)
+        return {};
     const bool sameEnds = inner.start.Distance(outer.start) <= tolerance &&
                           inner.end.Distance(outer.end) <= tolerance;
     const bool reversedEnds = inner.start.Distance(outer.end) <= tolerance &&
@@ -380,6 +569,9 @@ std::optional<RecognizedBend> match(const Patch &inner, const Patch &outer, doub
     const double straightLength = coreTo - coreFrom;
     const bool sameSpan =
         (sameEnds || reversedEnds) && std::abs(inner.length - outer.length) <= tolerance;
+    if (!sameCaps && (!sameSpan || inner.trimmedEnds || outer.trimmedEnds ||
+                      !sharePlanarEnds(inner, outer, faces, tolerance)))
+        return {};
     if ((!sameSpan && !inner.trimmedEnds && !outer.trimmedEnds) ||
         straightLength <= 20.0 * tolerance) {
         return {};
@@ -712,7 +904,7 @@ BendAnalysis recognizeBends(const TopoDS_Shape &shape, double maximumToleranceMm
             }
             const auto &face = TopoDS::Face(faces(i));
             if (const auto patch = inspectPatch(face, static_cast<std::size_t>(i), faces, neighbors,
-                                                result.lengthToleranceMm)) {
+                                                result.lengthToleranceMm, stop)) {
                 patches.push_back(*patch);
             }
         }
@@ -724,9 +916,33 @@ BendAnalysis recognizeBends(const TopoDS_Shape &shape, double maximumToleranceMm
                 return BendAnalysis{};
             }
             for (std::size_t j = 0; j < patches.size(); ++j) {
-                if (match(patches[i], patches[j], result.lengthToleranceMm)) {
+                if (match(patches[i], patches[j], faces, result.lengthToleranceMm)) {
                     partners[i].push_back(j);
                     partners[j].push_back(i);
+                }
+            }
+        }
+        // Keep the original face-ID matches. Try split planar ends only between
+        // skins left out of that pass, and record every match to reject ambiguity.
+        if (std::ranges::any_of(patches, [](const auto &patch) {
+                return !patch.trimmedEnds && patch.caps.size() > 2;
+            })) {
+            std::vector<std::size_t> unmatched;
+            for (std::size_t i = 0; i < patches.size(); ++i)
+                if (partners[i].empty() && !patches[i].trimmedEnds)
+                    unmatched.push_back(i);
+            for (const auto i : unmatched) {
+                if (stop.stop_requested())
+                    return {};
+                if (patches[i].outward)
+                    continue;
+                for (const auto j : unmatched) {
+                    if (patches[j].outward &&
+                        (patches[i].caps.size() > 2 || patches[j].caps.size() > 2) &&
+                        match(patches[i], patches[j], faces, result.lengthToleranceMm, true)) {
+                        partners[i].push_back(j);
+                        partners[j].push_back(i);
+                    }
                 }
             }
         }
@@ -738,7 +954,8 @@ BendAnalysis recognizeBends(const TopoDS_Shape &shape, double maximumToleranceMm
             }
             const auto j = partners[i].front();
             if (partners[j].size() == 1) {
-                auto candidate = *match(patches[i], patches[j], result.lengthToleranceMm);
+                auto candidate =
+                    *match(patches[i], patches[j], faces, result.lengthToleranceMm, true);
                 if (!drawing)
                     candidate.preferWorkpieceReversed = preferWorkpieceReversed(
                         candidate, patches[i], faces, result.lengthToleranceMm);

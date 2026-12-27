@@ -117,19 +117,80 @@ void sourceFaceOwnership() {
     TopExp::MapShapes(split.surface, TopAbs_FACE, fragments);
     require(fragments.Extent() == 2 && split.faceSides.size() == 3 && split.contours.empty(),
             "The split cap lost a piece or turned a generated seam into a cutout");
-    bool rejected = false;
-    try {
-        (void)flatCutoutDisplay(cap, regions(.03), {}, .001, {});
-    } catch (const bending::application::FlatPatternError &error) {
-        rejected = error.detail == "Split source surface has an open seam after unfolding";
+    for (auto use : {FlatDisplayUse::FlatPattern, FlatDisplayUse::RouteSkin}) {
+        bool rejected = false;
+        try {
+            (void)flatCutoutDisplay(cap, regions(.03), {}, .001, {}, nullptr, use);
+        } catch (const bending::application::FlatPatternError &error) {
+            rejected = error.detail == "Split source surface has an open seam after unfolding";
+        }
+        require(rejected, "Disagreeing maps were accepted at a split source seam");
     }
-    require(rejected, "Disagreeing maps were accepted at a split source seam");
+}
+void sourceNodeOwnership() {
+    using namespace bending::cad;
+    BRepBuilderAPI_MakePolygon polygon;
+    for (const auto &point :
+         {gp_Pnt(0, 0, 0), gp_Pnt(.995, 0, 0), gp_Pnt(1, 1, 0), gp_Pnt(0, 1, 0)})
+        polygon.Add(point);
+    polygon.Close();
+    const auto face = BRepBuilderAPI_MakeFace(polygon.Wire()).Face();
+    const std::vector<FlatDisplayRegion> regions{
+        {BRepPrimAPI_MakeBox(1, 1, 1).Shape(), [](gp_Pnt p) { return p; }},
+        {BRepPrimAPI_MakeBox(gp_Pnt(1, 0, 0), 1, 1, 1).Shape(),
+         [](gp_Pnt p) { return p.Translated(gp_Vec(0, 0, 2 * (1 - p.X()))); }}};
+    // The loose classifier reaches the near-rail vertex, where the maps differ by .01 mm.
+    const auto display =
+        flatCutoutDisplay(face, regions, {}, .001, {}, nullptr, FlatDisplayUse::RouteSkin);
+    TopTools_IndexedMapOfShape faces;
+    TopExp::MapShapes(display.surface, TopAbs_FACE, faces);
+    require(faces.Extent() == 1, "A loose neighbour split a face owned by one region");
+    TopLoc_Location location;
+    const auto mesh = BRep_Tool::Triangulation(TopoDS::Face(faces(1)), location);
+    require(!mesh.IsNull(), "Missing route skin mesh");
+    bool nearRail = false, onRail = false;
+    for (int i = 1; i <= mesh->NbNodes(); ++i) {
+        const auto point = mesh->Node(i).Transformed(location.Transformation());
+        require(std::abs(point.Z()) < 1.e-7, "The loose neighbour moved a source node");
+        nearRail |= std::abs(point.X() - .995) < 1.e-7;
+        onRail |= std::abs(point.X() - 1.) < 1.e-7;
+    }
+    require(nearRail && onRail, "The remapped mesh lost a near-rail or shared node");
+}
+void threeWaySourceNodeOwnership() {
+    using namespace bending::cad;
+    const gp_Pln plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+    const auto face = BRepBuilderAPI_MakeFace(plane, 0, 1, 0, 1).Face();
+    const std::vector<FlatDisplayRegion> regions{
+        {BRepPrimAPI_MakeBox(1, 1, 1).Shape(), [](gp_Pnt p) { return p; }},
+        {BRepPrimAPI_MakeBox(gp_Pnt(1, 0, 0), 1, 1, 1).Shape(),
+         [](gp_Pnt p) { return p.Translated(gp_Vec(0, 0, .015 * p.Y())); }},
+        {BRepPrimAPI_MakeBox(gp_Pnt(0, 1, 0), 1, 1, 1).Shape(),
+         [](gp_Pnt p) { return p.Translated(gp_Vec(0, 0, .03 * p.X())); }}};
+    std::array order{0, 1, 2};
+    do {
+        const std::vector reordered{regions[order[0]], regions[order[1]], regions[order[2]]};
+        for (auto use : {FlatDisplayUse::FlatPattern, FlatDisplayUse::RouteSkin}) {
+            const auto display = flatCutoutDisplay(face, reordered, {}, .001, {}, nullptr, use);
+            TopTools_IndexedMapOfShape faces;
+            TopExp::MapShapes(display.surface, TopAbs_FACE, faces);
+            require(faces.Extent() == 1, "A three-way seam changed the source face count");
+            TopLoc_Location location;
+            const auto mesh = BRep_Tool::Triangulation(TopoDS::Face(faces(1)), location);
+            require(!mesh.IsNull() && mesh->NbNodes() >= 4, "Missing three-way seam mesh");
+            for (int i = 1; i <= mesh->NbNodes(); ++i)
+                require(std::abs(mesh->Node(i).Z()) < 1.e-7,
+                        "An intermediate map hid the disagreement at a three-way seam");
+        }
+    } while (std::next_permutation(order.begin(), order.end()));
 }
 } // namespace
 int main() {
     using namespace bending;
     try {
         sourceFaceOwnership();
+        sourceNodeOwnership();
+        threeWaySourceNodeOwnership();
         for (const auto *name : {"bend-zone-hole-6mm.step", "bend-zone-pocket-6mm.step",
                                  "profiled-bend-6mm.step", "channel-zone-hole-2mm.step"}) {
             const auto loaded =

@@ -1,5 +1,6 @@
 #include "bending/cad/BendingDrawingBuilder.h"
 #include "BendRecognizer.h"
+#include "CrossBendCutouts.h"
 #include "DrawingIsometricFill.h"
 #include "DrawingOpenings.h"
 #include "DrawingProfiles.h"
@@ -2041,51 +2042,88 @@ std::optional<VariableSections> variableSections(const TopoDS_Shape &shape,
     }
     return result;
 }
-void prepareFlatDrawing(BendingDrawing &drawing, DocumentPtr document,
-                        const DrawingRequest &request, gp_Dir frontUp, std::size_t &budget,
-                        std::stop_token stop) {
+std::optional<FlatPatternResult> readyFlatDrawingSource(const DocumentPtr &document,
+                                                        const DrawingRequest &request) {
     if (!request.unfoldSettings || isPlanarCutCandidate(document->metadata().bendAnalysis))
-        return;
-    if (request.preparedFlatError) {
-        drawing.flatPatternError = request.preparedFlatError;
-        return;
-    }
+        return FlatPatternResult{FlatPatternPtr{}};
+    if (request.preparedFlatError)
+        return FlatPatternResult{*request.preparedFlatError};
     const auto &metadata = document->metadata();
     const auto &settings = *request.unfoldSettings;
-    auto flat = request.preparedFlatPattern;
-    if (!flat || !OcctFlatPatternAccess::belongsTo(*flat, *document) ||
-        flat->info().settings != settings ||
-        (request.manualThicknessMm &&
-         std::abs(flat->info().thicknessMm - *request.manualThicknessMm) >
-             std::max(1e-6, metadata.bendAnalysis.lengthToleranceMm))) {
-        auto flatResult =
-            FlatPatternBuilder{}.build(document, {settings, request.manualThicknessMm}, stop);
-        if (const auto *error = std::get_if<FlatPatternError>(&flatResult)) {
-            if (error->code == FlatPatternErrorCode::Cancelled)
-                throw DrawingError{"Cancelled", true};
-            drawing.flatPatternError = *error;
-            flat.reset();
-        } else
-            flat = std::get<FlatPatternPtr>(std::move(flatResult));
+    const auto &prepared = request.preparedFlatPattern;
+    if (prepared && OcctFlatPatternAccess::belongsTo(*prepared, *document) &&
+        canUseFlatPatternOnDrawing(prepared->info()) && prepared->info().settings == settings &&
+        (!request.manualThicknessMm ||
+         std::abs(prepared->info().thicknessMm - *request.manualThicknessMm) <=
+             std::max(1e-6, metadata.bendAnalysis.lengthToleranceMm)))
+        return FlatPatternResult{prepared};
+    return {};
+}
+bool canRecoverDrawingBend(const CadDocument &source, std::stop_token stop) {
+    const auto &analysis = OcctDocumentAccess::simulationBends(source);
+    if (analysis.status != BendRecognitionStatus::Completed || analysis.bends.empty() ||
+        !analysis.interiorContourDiagnostics.empty() ||
+        analysis.bends.size() >= maximumFlatBendSegments)
+        return false;
+    return prepareCrossBendCutouts(OcctDocumentAccess::simulationShape(source),
+                                   std::max(1e-6, analysis.lengthToleranceMm), stop, false)
+               .count != 0;
+}
+FlatPatternResult buildFlatDrawingSource(const DocumentPtr &document, const DrawingRequest &request,
+                                         std::stop_token stop) {
+    try {
+        return FlatPatternBuilder{}.build(
+            document, {*request.unfoldSettings, request.manualThicknessMm}, stop);
+    } catch (const Standard_Failure &error) {
+        return FlatPatternError{FlatPatternErrorCode::Failed,
+                                error.GetMessageString() ? error.GetMessageString()
+                                                         : "Flat pattern preparation failed"};
+    } catch (const std::runtime_error &error) {
+        return FlatPatternError{FlatPatternErrorCode::Failed, error.what()};
+    }
+}
+void prepareFlatDrawing(BendingDrawing &drawing, const FlatPatternResult &source, gp_Dir frontUp,
+                        std::size_t &budget, std::stop_token stop) {
+    if (const auto *error = std::get_if<FlatPatternError>(&source)) {
+        if (error->code == FlatPatternErrorCode::Cancelled)
+            throw DrawingError{"Cancelled", true};
+        drawing.flatPatternError = *error;
+        return;
+    }
+    const auto &flat = std::get<FlatPatternPtr>(source);
+    if (flat && !canUseFlatPatternOnDrawing(flat->info())) {
+        drawing.flatPatternError =
+            FlatPatternError{FlatPatternErrorCode::UnsupportedGeometry,
+                             "The restored blank has openings without a verified drawing contour"};
+        return;
     }
     if (flat) {
         drawing.preparedFlatPattern = flat;
         DrawingFlatPattern unfolded;
         unfolded.info = flat->info();
         auto &info = unfolded.info;
+        const bool restored = info.ignoredCrossBendCutouts != 0;
         bool topFound = false;
-        for (TopExp_Explorer e(OcctFlatPatternAccess::geometry(*flat), TopAbs_FACE); e.More();
-             e.Next()) {
-            const auto face = TopoDS::Face(e.Current());
-            BRepAdaptor_Surface surface(face);
-            if (surface.GetType() != GeomAbs_Plane ||
-                std::abs(std::abs(surface.Plane().Axis().Direction().Z()) - 1) > 1e-7 ||
-                std::abs(surface.Plane().Location().Z() - info.thicknessMm) > 1e-5)
-                continue;
-            if (topFound)
-                throw DrawingError{"Multiple top contours in the flat pattern"};
-            contours(face, false, unfolded.view, budget, stop);
+        if (restored) {
+            const auto &cutFace = OcctFlatPatternAccess::drawingCutFace(*flat);
+            if (cutFace.IsNull())
+                throw DrawingError{"Missing verified face of the restored blank"};
+            contours(cutFace, false, unfolded.view, budget, stop);
             topFound = true;
+        } else {
+            for (TopExp_Explorer e(OcctFlatPatternAccess::geometry(*flat), TopAbs_FACE); e.More();
+                 e.Next()) {
+                const auto face = TopoDS::Face(e.Current());
+                BRepAdaptor_Surface surface(face);
+                if (surface.GetType() != GeomAbs_Plane ||
+                    std::abs(std::abs(surface.Plane().Axis().Direction().Z()) - 1) > 1e-7 ||
+                    std::abs(surface.Plane().Location().Z() - info.thicknessMm) > 1e-5)
+                    continue;
+                if (topFound)
+                    throw DrawingError{"Multiple top contours in the flat pattern"};
+                contours(face, false, unfolded.view, budget, stop);
+                topFound = true;
+            }
         }
         if (!topFound || unfolded.view.paths.empty())
             throw DrawingError{"Missing verified flat contour"};
@@ -2212,15 +2250,16 @@ void prepareFlatDrawing(BendingDrawing &drawing, DocumentPtr document,
             unfolded.dimensionsWithoutWitnesses += dimensions->end() - kept;
             dimensions->erase(kept, dimensions->end());
         }
-        for (const auto &contour : OcctFlatPatternAccess::openingContours(*flat)) {
-            budget += contour.size();
-            if (budget > 200000)
-                throw DrawingError{"Drawing projection exceeds 200000 points"};
-            DrawingPath path;
-            for (const auto &p : contour)
-                path.points.push_back(orient({p.x, p.y}));
-            v.paths.push_back(std::move(path));
-        }
+        if (!restored)
+            for (const auto &contour : OcctFlatPatternAccess::openingContours(*flat)) {
+                budget += contour.size();
+                if (budget > 200000)
+                    throw DrawingError{"Drawing projection exceeds 200000 points"};
+                DrawingPath path;
+                for (const auto &p : contour)
+                    path.points.push_back(orient({p.x, p.y}));
+                v.paths.push_back(std::move(path));
+            }
         drawing.flatPattern = std::move(unfolded);
     }
 }
@@ -2398,6 +2437,38 @@ DrawingResult BendingDrawingBuilder::build(DocumentPtr document, DrawingRequest 
                         std::max(bendAnalysis.lengthToleranceMm, measurements.lengthToleranceMm);
             }
         }
+        auto flatSource = tube ? std::nullopt : readyFlatDrawingSource(document, request);
+        std::optional<std::size_t> recoveredBend;
+        if (!tube && bendAnalysis.bends.size() == metadata.bendAnalysis.bends.size()) {
+            const auto nextBend = bendAnalysis.bends.size();
+            const bool mayHaveSavedEdit = std::any_of(
+                request.sectionEdits.begin(), request.sectionEdits.end(), [&](const auto &edit) {
+                    return !edit.bends.empty() && edit.bends.back() == nextBend;
+                });
+            const bool canBuildEarly =
+                !flatSource && request.unfoldSettings &&
+                core::validUnfoldSettings(*request.unfoldSettings) &&
+                (request.unfoldSettings->manualK ||
+                 request.unfoldSettings->material != core::SheetMaterial::Unknown);
+            // Only a section that can recover an additional bend needs the blank first.
+            const bool buildEarly = canBuildEarly && canRecoverDrawingBend(*source, stop);
+            if (buildEarly)
+                flatSource = buildFlatDrawingSource(document, request, stop);
+            const auto *flat = flatSource ? std::get_if<FlatPatternPtr>(&*flatSource) : nullptr;
+            const auto *restored = flat && *flat && canUseFlatPatternOnDrawing((*flat)->info())
+                                       ? OcctFlatPatternAccess::restoredDrawingBend(**flat)
+                                       : nullptr;
+            if (restored) {
+                recoveredBend = nextBend;
+                bendAnalysis.bends.push_back(*restored);
+                drawingOnlyRecognition = true;
+            } else if (mayHaveSavedEdit &&
+                       (buildEarly || (!canBuildEarly && canRecoverDrawingBend(*source, stop)))) {
+                discardUnavailableRecoveredSectionEdits(request.sectionEdits, nextBend);
+            }
+        }
+        if (stop.stop_requested())
+            throw DrawingError{"Cancelled", true};
 
         // A parallel bend axis makes the left view a useful true profile of the bend.
         if (tube && !request.baseFace && !tube->sideFace) {
@@ -2987,12 +3058,14 @@ DrawingResult BendingDrawingBuilder::build(DocumentPtr document, DrawingRequest 
         if (drawing->variableProfile != DrawingVariableProfile::Measured)
             prepareClassicalDrawing(shape, faces, bendAnalysis.bends, classicalFrames, *drawing,
                                     bendAnalysis.lengthToleranceMm, budget, stop,
-                                    request.sectionEdits);
+                                    request.sectionEdits, recoveredBend);
         else if (!request.sectionEdits.empty())
             throw DrawingError{"Для этого типа сечения ручная настройка пока недоступна"};
         if (!tube) {
             try {
-                prepareFlatDrawing(*drawing, document, request, frames[0].v, budget, stop);
+                if (!flatSource)
+                    flatSource = buildFlatDrawingSource(document, request, stop);
+                prepareFlatDrawing(*drawing, *flatSource, frames[0].v, budget, stop);
             } catch (const DrawingError &error) {
                 if (error.cancelled)
                     throw;

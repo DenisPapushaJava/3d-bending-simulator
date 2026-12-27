@@ -519,6 +519,49 @@ int main(int argc, char **argv) {
         wait([&] { return !controller.hasWork(); });
         require(!controller.bendRoute() && !controller.session().document(),
                 "Stale route was applied after close");
+        if (partialSupport) {
+            // The support fixture clips a flange. Use a separate cut through
+            // the cylindrical end to check both entry points on a trimmed bend.
+            const auto trimmedPath = folder.path() + "/trimmed-channel.step";
+            STEPControl_Writer writer;
+            require(writer.Transfer(fixtures::cornerTrimmedChannel(), STEPControl_AsIs) ==
+                            IFSelect_RetDone &&
+                        writer.Write(trimmedPath.toUtf8().constData()) == IFSelect_RetDone,
+                    "Trimmed channel fixture write");
+            window.openStep(trimmedPath);
+            wait([&] { return !controller.hasWork(); });
+            const auto &document = controller.session().document();
+            require(bool(document), "Trimmed channel did not open");
+            const auto &zones = document->metadata().bendAnalysis.bends;
+            const auto trimmed = std::find_if(zones.begin(), zones.end(),
+                                              [](const auto &bend) { return bend.trimmedEnds; });
+            auto *list = window.findChild<QListView *>("bendList");
+            auto *motion = window.findChild<QPushButton *>("prepareBendPreview");
+            auto *check = window.findChild<QPushButton *>("checkBend");
+            require(trimmed != zones.end() && zones.size() > 1 && list &&
+                        list->model()->rowCount() == static_cast<int>(zones.size()) && motion &&
+                        check,
+                    "The channel did not expose a trimmed bend and the check controls");
+            stage->click();
+            wait([&] { return !controller.hasWork(); });
+            window.findChild<QAction *>("recommendToolsQuick")->trigger();
+            list->setCurrentIndex(
+                list->model()->index(static_cast<int>(trimmed - zones.begin()), 0));
+            wait([&] { return !controller.hasWork(); });
+            require(check->isEnabled() && !motion->isEnabled(),
+                    "Selecting a trimmed bend blocked the full route or allowed single motion");
+            for (const auto *name : {"partReadiness", "toolSetupStatus", "bendCheckSummary"}) {
+                const auto *label = window.findChild<QLabel *>(QString::fromLatin1(name));
+                require(label && !label->text().contains(
+                                     QStringLiteral("Сейчас проверяется одна полная")),
+                        "Legacy single-bend restriction is shown for an available full route");
+            }
+            check->click();
+            require(controller.isPreparingRoute(),
+                    "The trimmed bend did not dispatch to the route");
+            controller.closeDocument();
+            wait([&] { return !controller.hasWork(); });
+        }
         controller.shutdown();
         std::cout << "3D route navigation, reorder, playback frames, save/reopen and stale replies "
                      "passed\n";

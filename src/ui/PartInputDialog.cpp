@@ -1,6 +1,7 @@
 #include "PartInputDialog.h"
 #include "MaterialPresets.h"
 #include "MeasurementText.h"
+#include "PartQuantityInput.h"
 #include "bending/ui/ImportController.h"
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -11,6 +12,7 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QToolButton>
@@ -21,6 +23,9 @@
 
 namespace bending::ui {
 namespace {
+bool sameCategory(const core::UnfoldSettings &a, const core::UnfoldSettings &b) {
+    return a.material == b.material && a.customMaterialName == b.customMaterialName;
+}
 class ThicknessInput final : public QDoubleSpinBox {
   public:
     using QDoubleSpinBox::QDoubleSpinBox;
@@ -41,6 +46,11 @@ QString mm(double v) {
 QString factorText(double k) {
     return QLocale().toString(k, 'g', QLocale::FloatingPointShortest);
 }
+std::optional<double> automaticThickness(const application::Document &document) {
+    const auto &metadata = document.metadata();
+    return metadata.sheetProfile ? std::optional{metadata.sheetProfile->thicknessMm}
+                                 : application::suggestThickness(metadata.thickness);
+}
 QString fileName(const std::filesystem::path &path) {
 #ifdef _WIN32
     return QString::fromStdWString(path.filename().native());
@@ -50,32 +60,37 @@ QString fileName(const std::filesystem::path &path) {
 }
 } // namespace
 
-QString partInputsSummary(const application::DocumentSession &session) {
-    if (!session.document())
-        return QStringLiteral("Материал и толщина появятся после загрузки.");
+QString partInputsSummary(const application::DocumentSession &session, bool includeK) {
+    const auto document = session.document();
+    if (!document)
+        return QStringLiteral("Материал и толщина");
     const auto &settings = session.unfoldSettings();
+    auto material = materialName(settings);
+    if (material.isEmpty())
+        material = QStringLiteral("Материал не указан");
     const auto thickness =
-        session.manualThicknessMm()
-            ? session.manualThicknessMm()
-            : application::suggestThickness(session.document()->metadata().thickness);
-    return QStringLiteral("%1 · t %2\n%3")
-        .arg(settings.material == core::SheetMaterial::Unknown &&
-                     settings.customMaterialName.empty()
-                 ? QStringLiteral("Материал не указан")
-                 : materialName(settings),
-             thickness ? mm(*thickness) + QStringLiteral(" мм") : QStringLiteral("не определена"),
-             settings.manualK ? QStringLiteral("Постоянный K = %1")
-                                    .arg(QLocale().toString(*settings.manualK, 'g', 4))
-                              : QStringLiteral("Справочный пресет · теоретический расчёт"));
+        session.manualThicknessMm() ? session.manualThicknessMm() : automaticThickness(*document);
+    const auto thicknessText = thickness
+                                   ? nonzeroMeasurementText(*thickness) + QStringLiteral(" мм")
+                                   : QStringLiteral("Толщина не определена");
+    if (!includeK)
+        return QStringLiteral("%1 · %2").arg(material, thicknessText);
+
+    const auto k = settings.manualK ? QStringLiteral("K %1").arg(factorText(*settings.manualK))
+                   : settings.material == core::SheetMaterial::Unknown
+                       ? QStringLiteral("K не задан")
+                       : QStringLiteral("K по материалу");
+    return QStringLiteral("%1\n%2 · %3").arg(material, thicknessText, k);
 }
 
 PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     : QDialog(parent), controller_(controller), document_(controller.session().document()),
       revision_(controller.session().revision()),
       editRevision_(controller.session().editRevision()),
-      manual_(controller.session().manualThicknessMm()),
-      automatic_(application::suggestThickness(document_->metadata().thickness)),
-      settings_(controller.session().unfoldSettings()) {
+      manual_(controller.session().manualThicknessMm()), automatic_(automaticThickness(*document_)),
+      settings_(controller.session().unfoldSettings()),
+      initialQuantity_(controller.session().partQuantity()),
+      initialGrade_(QString::fromStdString(controller.session().partMaterialGrade())) {
     setObjectName(QStringLiteral("partInputDialog"));
     setWindowTitle(QStringLiteral("Исходные данные детали"));
     setWindowModality(Qt::WindowModal);
@@ -83,11 +98,15 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     setMinimumWidth(460);
     auto *layout = new QVBoxLayout(this);
     layout->setSpacing(12);
-    auto *name = new QLabel(fileName(document_->metadata().sourcePath), this);
+    const bool drawnPart = document_->metadata().sheetProfile.has_value();
+    const auto &source = document_->metadata().sourcePath;
+    auto *name = new QLabel(fileName(drawnPart ? source.stem() : source), this);
     name->setTextFormat(Qt::PlainText);
     name->setWordWrap(true);
     layout->addWidget(name);
-    auto *intro = new QLabel(QStringLiteral("Выберите материал и проверьте толщину."), this);
+    auto *intro = new QLabel(drawnPart ? QStringLiteral("Толщина задаётся в редакторе профиля.")
+                                       : QStringLiteral("Выберите материал и проверьте толщину."),
+                             this);
     intro->setWordWrap(true);
     layout->addWidget(intro);
     auto *form = new QFormLayout;
@@ -114,6 +133,11 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
         material_->setItemText(0, QStringLiteral("Без категории (из проекта)"));
     material_->setCurrentIndex(selected);
     form->addRow(QStringLiteral("Материал"), material_);
+    grade_ = new QComboBox(this);
+    grade_->setObjectName(QStringLiteral("partMaterialGrade"));
+    grade_->setAccessibleName(QStringLiteral("Марка материала"));
+    refreshGrades(initialGrade_);
+    form->addRow(QStringLiteral("Марка"), grade_);
     auto *rule = new QHBoxLayout;
     factor_ = new QLineEdit(this);
     factor_->setObjectName(QStringLiteral("partUnfoldK"));
@@ -134,7 +158,12 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     thickness_->setSuffix(QStringLiteral(" мм"));
     thickness_->setSpecialValueText(QStringLiteral("Не определена"));
     thickness_->setValue(manual_.value_or(automatic_.value_or(0.)));
+    thickness_->setReadOnly(drawnPart);
+    if (drawnPart)
+        thickness_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     form->addRow(QStringLiteral("Толщина"), thickness_);
+    quantity_ = new PartQuantityInput(this, QStringLiteral("partQuantity"), initialQuantity_);
+    form->addRow(QStringLiteral("Количество, шт."), quantity_);
     layout->addLayout(form);
     origin_ = new QLabel(this);
     origin_->setObjectName(QStringLiteral("partThicknessOrigin"));
@@ -143,7 +172,7 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     auto *automatic = new QPushButton(QStringLiteral("Вернуть измеренную толщину"), this);
     automaticButton_ = automatic;
     automatic->setObjectName(QStringLiteral("partAutomaticThickness"));
-    automatic->setVisible(automatic_.has_value());
+    automatic->setVisible(!drawnPart && automatic_.has_value());
     layout->addWidget(automatic);
     const auto &bends = document_->metadata().bendAnalysis.bends;
     QString summary = QStringLiteral("Распознано зон сгибов: %1").arg(bends.size());
@@ -190,6 +219,7 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     connect(toggle, &QToolButton::toggled, advanced, &QWidget::setVisible);
     error_ = new QLabel(this);
     error_->setObjectName(QStringLiteral("partInputError"));
+    error_->setTextFormat(Qt::PlainText);
     error_->setWordWrap(true);
     error_->setStyleSheet(QStringLiteral("color:#9D2828;"));
     layout->addWidget(error_);
@@ -202,17 +232,68 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
     view->setObjectName(QStringLiteral("partInputViewOnly"));
     layout->addWidget(buttons);
     connect(view, &QPushButton::clicked, this, &QDialog::reject);
-    connect(continue_, &QPushButton::clicked, this, [this] {
-        applying_ = true;
-        const bool applied =
-            controller_.setPartInputs(revision_, editRevision_, manual_, settings_);
-        applying_ = false;
-        if (applied)
-            accept();
-        else
-            reject(); // Replaced document or changed inputs; never apply a stale draft.
+    connect(this, &QDialog::rejected, this, [this] {
+        if (applying_ && controller_.isPreparingBendRadiusVariant())
+            controller_.cancel();
     });
-    connect(material_, &QComboBox::currentIndexChanged, this, [this](int) { applyMaterialRule(); });
+    connect(continue_, &QPushButton::clicked, this, [this] {
+        quantity_->interpretText();
+        const auto quantity = quantity_->value() != initialQuantity_
+                                  ? std::optional{quantity_->value()}
+                                  : std::nullopt;
+        const auto gradeText = grade_->currentData().toString();
+        const auto grade = gradeText != initialGrade_ ||
+                                   !sameCategory(settings_, controller_.session().unfoldSettings())
+                               ? std::optional{gradeText.toStdString()}
+                               : std::nullopt;
+        applying_ = true;
+        const QPointer dialog(this);
+        const bool accepted = controller_.setPartInputs(
+            revision_, editRevision_, manual_, settings_,
+            [dialog](QString error) {
+                if (!dialog || !dialog->isVisible())
+                    return;
+                dialog->applying_ = false;
+                if (error.isEmpty()) {
+                    dialog->accept();
+                } else if (dialog->controller_.session().revision() != dialog->revision_ ||
+                           dialog->controller_.session().editRevision() != dialog->editRevision_) {
+                    dialog->reject();
+                } else {
+                    for (auto *field : {static_cast<QWidget *>(dialog->material_),
+                                        static_cast<QWidget *>(dialog->thickness_),
+                                        static_cast<QWidget *>(dialog->factor_)})
+                        field->setEnabled(true);
+                    dialog->quantity_->setEnabled(true);
+                    dialog->grade_->setEnabled(dialog->grade_->count() > 1);
+                    dialog->refreshDraft();
+                    dialog->error_->setText(std::move(error));
+                }
+            },
+            quantity, grade);
+        if (!accepted) {
+            applying_ = false;
+            reject();
+        } else if (applying_) {
+            for (auto *field :
+                 {static_cast<QWidget *>(material_), static_cast<QWidget *>(thickness_),
+                  static_cast<QWidget *>(factor_)})
+                field->setEnabled(false);
+            quantity_->setEnabled(false);
+            grade_->setEnabled(false);
+            automaticButton_->setEnabled(false);
+            categoryFactorButton_->setEnabled(false);
+            continue_->setEnabled(false);
+            error_->setText(QStringLiteral("Перестраиваем деталь с новым коэффициентом K…"));
+        }
+    });
+    connect(material_, &QComboBox::currentIndexChanged, this, [this](int) {
+        applyMaterialRule();
+        const auto &active = controller_.session();
+        refreshGrades(sameCategory(settings_, active.unfoldSettings())
+                          ? QString::fromStdString(active.partMaterialGrade())
+                          : QString{});
+    });
     connect(categoryFactorButton_, &QPushButton::clicked, this, [this] { applyMaterialRule(); });
     connect(factor_, &QLineEdit::textChanged, this, [this](const QString &value) {
         const auto input = value.trimmed();
@@ -242,13 +323,31 @@ PartInputDialog::PartInputDialog(ImportController &controller, QWidget *parent)
         refreshDraft();
     });
     connect(&controller_, &ImportController::stateChanged, this, [this] {
-        if (!applying_ && (controller_.hasWork() || controller_.session().revision() != revision_ ||
-                           controller_.session().editRevision() != editRevision_))
+        if (applying_)
+            return;
+        const auto &active = controller_.session();
+        if (controller_.hasWork() || active.revision() != revision_ ||
+            active.editRevision() != editRevision_) {
             reject();
+            return;
+        }
+        if (quantity_->value() == initialQuantity_) {
+            initialQuantity_ = active.partQuantity();
+            quantity_->showQuantity(initialQuantity_);
+        }
+        if (sameCategory(settings_, active.unfoldSettings()) &&
+            grade_->currentData().toString() == initialGrade_) {
+            const auto grade = QString::fromStdString(active.partMaterialGrade());
+            if (initialGrade_ != grade) {
+                initialGrade_ = grade;
+                refreshGrades(grade);
+            }
+        }
     });
     refreshDraft();
     material_->setFocus();
 }
+
 std::optional<core::UnfoldSettings> PartInputDialog::selectedMaterialRule() const {
     const auto name = material_->currentText();
     const auto presets = materialPresets();
@@ -278,6 +377,17 @@ void PartInputDialog::applyMaterialRule() {
     refreshFactor();
     refreshDraft();
 }
+void PartInputDialog::refreshGrades(const QString &grade) {
+    grade_->clear();
+    grade_->addItem(QStringLiteral("Не указана"), QString{});
+    for (const auto &name : materialGrades(settings_))
+        if (!name.isEmpty() && grade_->findData(name) < 0)
+            grade_->addItem(name, name);
+    if (!grade.isEmpty() && grade_->findData(grade) < 0)
+        grade_->addItem(grade, grade);
+    grade_->setCurrentIndex(grade_->findData(grade));
+    grade_->setEnabled(grade_->count() > 1);
+}
 void PartInputDialog::refreshFactor() {
     const QSignalBlocker blocker(factor_);
     validFactor_ = true;
@@ -292,7 +402,9 @@ void PartInputDialog::refreshDraft() {
     const auto validation =
         thickness ? validateThickness(*thickness, analysis) : ThicknessValidation::Invalid;
     QString origin;
-    if (manual_) {
+    if (document_->metadata().sheetProfile) {
+        origin = QStringLiteral("Из эскиза");
+    } else if (manual_) {
         origin = QStringLiteral("Задана вручную");
         if (automatic_ && analysis.status != ThicknessStatus::Detected &&
             std::abs(*manual_ - *automatic_) > analysis.toleranceMm)

@@ -40,6 +40,21 @@ inline QIcon fit() {
     });
 }
 
+inline QIcon bendDirection(bool turnLeft) {
+    return detail::make([turnLeft](QPainter &painter) {
+        const double y = turnLeft ? 18. : 6.;
+        const QPointF corner(17., y);
+        auto pen = painter.pen();
+        pen.setWidthF(2.2);
+        pen.setColor(QColor("#64748B"));
+        painter.setPen(pen);
+        painter.drawLine(QPointF(4., y), corner);
+        pen.setColor(QColor("#087F83"));
+        painter.setPen(pen);
+        painter.drawLine(corner, QPointF(corner.x(), 24. - y));
+    });
+}
+
 inline QIcon paper(const QString &label) {
     return detail::make([label](QPainter &painter) {
         const QRectF sheet(2, 4, 20, 16);
@@ -79,6 +94,33 @@ inline QIcon rotate90(bool clockwise) {
         arrow.lineTo(20, 9);
         arrow.lineTo(15, 9);
         painter.drawPath(arrow);
+    });
+}
+
+inline QIcon mirror(bool verticalAxis) {
+    return detail::make([verticalAxis](QPainter &painter) {
+        painter.translate(12, 12);
+        if (verticalAxis)
+            painter.rotate(90.);
+
+        QPainterPath silhouette;
+        silhouette.moveTo(-7., -8.5);
+        silhouette.quadTo(-8.5, -9., -8.1, -7.5);
+        silhouette.lineTo(-7.3, -4.5);
+        silhouette.quadTo(-7., -3.2, -5.7, -3.2);
+        silhouette.lineTo(6.7, -3.2);
+        silhouette.quadTo(8.7, -3.2, 7.5, -4.6);
+        silhouette.lineTo(-7., -8.5);
+        silhouette.closeSubpath();
+
+        const auto color = painter.pen().color();
+        auto lighter = color;
+        lighter.setAlpha(133);
+        painter.fillPath(silhouette, lighter);
+        painter.scale(1., -1.);
+        painter.fillPath(silhouette, color);
+        for (const int x : {-10, -4, 2, 8})
+            painter.drawLine(QPointF(x, 0), QPointF(x + 2.5, 0));
     });
 }
 

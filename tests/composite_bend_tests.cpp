@@ -15,6 +15,7 @@
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepFill.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib.hxx>
@@ -167,8 +168,22 @@ void check(const application::DocumentPtr &doc) {
     const auto resultRoute = builder.buildRoute(doc, route, {});
     if (const auto *e = std::get_if<application::BendRouteError>(&resultRoute))
         throw std::runtime_error(e->detail);
-    require(std::get<application::BendRoutePtr>(resultRoute)->steps.size() == 1,
-            "Full route lost a trimmed operation");
+    const auto checkedRoute = std::get<application::BendRoutePtr>(resultRoute);
+    require(checkedRoute->steps.size() == 1, "Full route lost a trimmed operation");
+    const auto &checkedPreview = *checkedRoute->steps.front().preview;
+    bool sawForming = false;
+    for (std::size_t i = 0; i < checkedPreview.frameCount(); ++i) {
+        const auto *state = checkedPreview.pressState(i);
+        if (!state || state->phase != simulation::PressPhase::Bending)
+            continue;
+        sawForming = true;
+        const auto &frame = cad::OcctPreviewAccess::frame(checkedPreview, i);
+        const BRepExtrema_DistShapeShape contact(frame.regions[1], frame.tools[1]);
+        require(contact.IsDone() &&
+                    contact.Value() <= doc->metadata().bendAnalysis.lengthToleranceMm,
+                "Accepted forming frame has no exact punch–sheet contact");
+    }
+    require(sawForming, "Checked route omitted forming frames");
     assignment = tool_fixture::pair(16, .8, 80);
     request.operations[0].assignment = assignment;
     request.operations[0].tools = core::toolParameters(assignment);

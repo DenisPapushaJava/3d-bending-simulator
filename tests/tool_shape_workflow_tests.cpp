@@ -2,6 +2,7 @@
 #include "ToolFixtures.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/cad/StepImporter.h"
+#include "bending/core/ToolSelection.h"
 #include "bending/project/ProjectFiles.h"
 #include "bending/ui/ImportController.h"
 #include "bending/ui/MainWindow.h"
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 using namespace bending;
 namespace {
 void require(bool v, const std::string &why) {
@@ -150,6 +152,22 @@ int main(int argc, char **argv) {
                     route->selectedToolVariant == 1 && route->statistics.testedToolVariants == 1 &&
                     route->statistics.shapeRankedToolVariants == 2,
                 "Ranking lost stable variant identity or did not avoid the broad die trial");
+        auto preferredRequest = request;
+        preferredRequest.toolVariants = {{pair, {}}, {wide, {}}};
+        preferredRequest.toolVariants.back().preferredFirst = true;
+        std::vector<std::size_t> attemptedVariants;
+        preferredRequest.onProgress = [&](application::BendRouteProgress progress) {
+            if (progress.phase == application::BendRoutePhase::ToolCandidate)
+                attemptedVariants.push_back(progress.variant);
+        };
+        cad::SingleBendPreviewBuilder preferredBuilder;
+        const auto preferred = success(preferredBuilder.buildRoute(doc, preferredRequest, {}));
+        require(attemptedVariants == std::vector<std::size_t>{1, 0} &&
+                    preferred->statistics.shapeRankedToolVariants == 2 &&
+                    preferred->statistics.testedToolVariants == 2 &&
+                    preferred->selectedToolVariant == 0,
+                "Exact trials must begin with the preferred pair and accept a valid fallback "
+                "by its original request index");
         for (std::size_t i = 0; i < 2; ++i) {
             const auto &p = route->steps[i].preview;
             const auto &baseline = control->steps[i];

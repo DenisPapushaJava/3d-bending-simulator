@@ -9,6 +9,7 @@
 #include "RouteGeometry.h"
 #include "SheetOrientation.h"
 #include "bending/cad/occt/DocumentAccess.h"
+#include "bending/cad/occt/FlatPatternAccess.h"
 #include "bending/cad/occt/MachineAssembly.h"
 #include "bending/core/ToolGeometry.h"
 #include <BRepAlgoAPI_Common.hxx>
@@ -20,6 +21,7 @@
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <BinTools.hxx>
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <Poly_Triangulation.hxx>
@@ -35,8 +37,12 @@
 #include <cstdint>
 #include <gp_Lin.hxx>
 #include <limits>
+#include <list>
 #include <numbers>
 #include <span>
+#include <sstream>
+#include <string>
+#include <utility>
 namespace bending::cad {
 namespace {
 void cancelled(std::stop_token stop) {
@@ -111,10 +117,64 @@ double intersectionVolume(const TopoDS_Shape &a, const TopoDS_Shape &b, const Bn
         *overlap = common;
     return std::abs(p.Mass());
 }
+struct DraftSectorCache {
+    struct Entry {
+        std::size_t bend;
+        double progress;
+        std::string geometry;
+    };
+    std::list<Entry> entries;
+    std::size_t usedBytes = 0;
+
+    TopoDS_Shape sector(const SheetBendRegion &region, double progress, std::stop_token stop) {
+        const auto found = std::find_if(entries.begin(), entries.end(), [&](const Entry &entry) {
+            return entry.bend == region.bendIndex && entry.progress == progress;
+        });
+        if (found != entries.end()) {
+            try {
+                std::istringstream input(found->geometry, std::ios::binary);
+                TopoDS_Shape shape;
+                BinTools::Read(shape, input);
+                if (input && !shape.IsNull()) {
+                    cancelled(stop);
+                    entries.splice(entries.begin(), entries, found);
+                    return shape;
+                }
+            } catch (const Standard_Failure &) {
+                // An unavailable payload still allows a fresh exact build.
+            }
+            usedBytes -= found->geometry.capacity();
+            entries.erase(found);
+        }
+        auto shape = region.solidAtProgress(progress, stop);
+        cancelled(stop);
+        try {
+            std::ostringstream output(std::ios::binary);
+            // Store only the exact private body. Each preview reads independent topology.
+            BinTools::Write(shape, output, false, false, BinTools_FormatVersion_CURRENT);
+            auto geometry = std::move(output).str();
+            // shortcut: 128 local frames and 32 MiB of payloads, revisit after measuring larger
+            // routes.
+            constexpr std::size_t byteBudget = 32 * 1024 * 1024, frameBudget = 128;
+            if (output && !geometry.empty() && geometry.capacity() <= byteBudget) {
+                cancelled(stop);
+                entries.push_front({region.bendIndex, progress, std::move(geometry)});
+                usedBytes += entries.front().geometry.capacity();
+                while (usedBytes > byteBudget || entries.size() > frameBudget) {
+                    usedBytes -= entries.back().geometry.capacity();
+                    entries.pop_back();
+                }
+            }
+        } catch (const Standard_Failure &) {
+            // An uncacheable body is still usable in the current draft.
+        }
+        return shape;
+    }
+};
 } // namespace
 struct RouteDraftBasis::Impl {
     application::DocumentPtr source;
-    application::FlatPatternPtr flat;
+    std::shared_ptr<const SheetLayout> layout;
     std::vector<Face> faces;
     std::vector<std::uint32_t> nodeRegions;
     std::vector<TopoDS_Shape> regionSolids;
@@ -122,14 +182,16 @@ struct RouteDraftBasis::Impl {
     std::vector<gp_Pnt> labelPoints;
     std::vector<bool> referenceReversed;
     std::optional<std::size_t> referenceWall;
+    DraftSectorCache trimmedSectors;
 };
 RouteDraftBasis::~RouteDraftBasis() = default;
-RouteDraftBasis::RouteDraftBasis(application::DocumentPtr source, application::FlatPatternPtr flat,
+RouteDraftBasis::RouteDraftBasis(application::DocumentPtr source,
+                                 std::shared_ptr<const SheetLayout> preparedLayout,
                                  std::stop_token stop)
     : impl_(std::make_unique<Impl>()) {
     impl_->source = std::move(source);
-    impl_->flat = std::move(flat);
-    const auto &layout = OcctFlatPatternAccess::layout(*impl_->flat);
+    impl_->layout = std::move(preparedLayout);
+    const auto &layout = *impl_->layout;
     const auto &native = dynamic_cast<const CadDocument &>(*impl_->source);
     try {
         const auto &bends = impl_->source->metadata().bendAnalysis.bends;
@@ -221,7 +283,7 @@ RouteDraftBasis::build(application::RouteDraftRequest request, bool reused, std:
                        const application::RouteDraftPoseObserver &onPose) const {
     using namespace application;
     cancelled(stop);
-    const auto &layout = OcctFlatPatternAccess::layout(*impl_->flat);
+    const auto &layout = *impl_->layout;
     const auto &analysis = impl_->source->metadata().bendAnalysis;
     const auto n = request.operations.size();
     const auto strokes = routeDraftStrokes(request, analysis);
@@ -495,6 +557,7 @@ RouteDraftBasis::build(application::RouteDraftRequest request, bool reused, std:
             material.push_back(
                 layout.walls[w].solid.Moved(TopLoc_Location(machine * placement.walls[w])));
         for (const auto &b : layout.bends) {
+            cancelled(stop);
             const double v = progress[b.bendIndex];
             TopoDS_Shape solid;
             gp_Trsf map;
@@ -502,7 +565,12 @@ RouteDraftBasis::build(application::RouteDraftRequest request, bool reused, std:
                 solid = b.flatSolid;
                 map = placement.walls[b.parent] * layout.walls[b.parent].toFlat.Inverted();
             } else {
-                solid = v == 1 ? b.solid : b.solidAtProgress(v);
+                if (v == 1)
+                    solid = b.solid;
+                else if (analysis.bends[b.bendIndex].trimmedEnds)
+                    solid = impl_->trimmedSectors.sector(b, v, stop);
+                else
+                    solid = b.solidAtProgress(v, stop);
                 map = placement.walls[b.parent];
             }
             material.push_back(solid.Moved(TopLoc_Location(machine * map)));

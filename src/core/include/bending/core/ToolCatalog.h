@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bending/core/PressTools.h"
+#include "bending/core/ToolGeometryValues.h"
 #include "bending/core/ToolSegments.h"
 
 #include <optional>
@@ -9,11 +10,6 @@
 
 namespace bending::core {
 enum class ToolKind { Punch, Die };
-struct DrawingPoint {
-    double x = 0;
-    double y = 0;
-    bool operator==(const DrawingPoint &) const = default;
-};
 struct DrawingEdge {
     DrawingPoint start;
     DrawingPoint end;
@@ -56,6 +52,14 @@ struct ToolPreset {
     bool operator==(const ToolPreset &) const = default;
 };
 using ToolCatalog = std::vector<ToolPreset>;
+struct PreferredDieGroove {
+    std::string dieId;
+    double openingMm = 0.;
+    bool operator==(const PreferredDieGroove &) const = default;
+};
+[[nodiscard]] bool validPreferredDieGroove(const PreferredDieGroove &);
+[[nodiscard]] std::optional<std::size_t> preferredDieGrooveIndex(const ToolPreset &,
+                                                                 const PreferredDieGroove &);
 [[nodiscard]] inline bool hasHornGeometry(const ToolPreset &tool) {
     return tool.segments && hasHornGeometry(*tool.segments);
 }

@@ -111,8 +111,8 @@ int main(int argc, char **argv) {
                         std::abs(application::routeStrokeLengthMm(analysis, *grouped) - 120) < .001,
                     "The interrupted stroke lost its full axial span");
             auto *list = window.findChild<QListView *>("bendList");
-            require(list && list->model()->rowCount() == 2,
-                    "The part still lists separate zones of the interrupted stroke");
+            require(list && list->isVisible() && list->model()->rowCount() == 2,
+                    "The part must expose its grouped stroke directly in the bend list");
             application::RouteDraftRequest draft;
             for (const auto index : controller.session().orderedBends()) {
                 const auto *entry = controller.session().bend(index);

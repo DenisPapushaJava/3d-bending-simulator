@@ -1,10 +1,12 @@
 #pragma once
 #include "bending/application/ToolProfileImport.h"
 
+#include "bending/application/BendRadiusBuilder.h"
 #include "bending/application/BendingDrawing.h"
 #include "bending/application/DocumentSession.h"
 #include "bending/application/FlatPattern.h"
 #include "bending/application/ProjectWriter.h"
+#include "bending/application/SheetProfileBuilder.h"
 #include "bending/application/SingleBendPreview.h"
 
 #include <QObject>
@@ -24,6 +26,22 @@ class ImportController final : public QObject {
                      Presenter presenter, QObject *parent = nullptr);
     ~ImportController() override;
     void open(std::filesystem::path path);
+    bool prepareSheetProfile(std::shared_ptr<const application::SheetProfileBuilder>,
+                             std::filesystem::path name, core::SheetProfile,
+                             application::SheetProfilePublication);
+    bool setBendRadiusDraft(std::shared_ptr<const application::BendRadiusBuilder>,
+                            std::span<const std::optional<double>> radiusMm,
+                            std::optional<application::BendRadiusAxialRelief> relief = {});
+    bool prepareBendRadiusVariant();
+    void setBendRadiusBuilder(std::shared_ptr<const application::BendRadiusBuilder>);
+    [[nodiscard]] bool isPreparingBendRadiusVariant() const;
+    [[nodiscard]] const std::optional<application::BendRadiusResult> &bendRadiusProposal() const;
+    bool applyBendRadiusVariant();
+    void cancelBendRadiusDraft();
+    [[nodiscard]] bool isBendRadiusEditing() const;
+    bool setSheetProfileOrientationRadians(double radians);
+    bool setSheetProfileRadiusPolicy(core::SheetProfileRadiusPolicy);
+    bool setPreferredDieGroove(std::optional<core::PreferredDieGroove>);
     // Cancelling a placement check preserves the last verified route.
     void cancel();
     void closeDocument();
@@ -46,6 +64,8 @@ class ImportController final : public QObject {
     bool setBendTarget(std::size_t recognizedIndex, std::optional<core::BendTarget> target);
     bool setBendTarget(std::span<const std::size_t> zones, std::optional<core::BendTarget> target);
     bool setDrawingSettings(std::uint64_t revision, application::ProjectDrawingSettings);
+    bool setPartQuantity(std::uint64_t revision, int quantity);
+    bool setPartMaterialGrade(std::uint64_t revision, std::string grade);
     void saveProject(std::filesystem::path path,
                      std::shared_ptr<const application::ProjectWriter> writer);
     [[nodiscard]] bool isSaving() const;
@@ -101,7 +121,13 @@ class ImportController final : public QObject {
     void cancelDrawing();
     bool setUnfoldSettings(core::UnfoldSettings);
     bool setPartInputs(std::uint64_t revision, std::uint64_t editRevision,
-                       std::optional<double> manualThicknessMm, core::UnfoldSettings);
+                       std::optional<double> manualThicknessMm, core::UnfoldSettings,
+                       std::function<void(QString)> completion = {},
+                       std::optional<int> partQuantity = {},
+                       std::optional<std::string> partMaterialGrade = {});
+    [[nodiscard]] std::size_t crossBendCutouts() const;
+    [[nodiscard]] bool allowCrossBendCutouts() const;
+    bool setAllowCrossBendCutouts(bool allow);
     bool prepareFlatPattern(std::shared_ptr<const application::FlatPatternBuilder>);
     bool prefetchFlatPattern(std::shared_ptr<const application::FlatPatternBuilder>);
     [[nodiscard]] bool canPrepareFlatPattern() const;

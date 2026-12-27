@@ -1,6 +1,4 @@
 #include "FlatDxfPreview.h"
-#include "FlatDxfExport.h"
-#include "FlatDxfGeometry.h"
 
 #include <QFontMetricsF>
 #include <QGraphicsPathItem>
@@ -133,22 +131,108 @@ FlatDxfPreview::Curve FlatDxfPreview::curve(const application::FlatCutVertex &st
     return result;
 }
 
-void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern) {
-    if (pattern_ == pattern)
+const application::FlatPatternInfo &FlatDxfPreview::patternInfo() const {
+    return nominalPattern_ ? *nominalPattern_ : pattern_->info();
+}
+
+void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern, bool nominalCircleHoles) {
+    const bool samePattern = pattern_ == pattern;
+    if (samePattern && nominalCircleHoles_ == nominalCircleHoles)
         return;
     pattern_ = std::move(pattern);
+    nominalCircleHoles_ = nominalCircleHoles;
+    nominalPattern_ = pattern_ && nominalCircleHoles_ ? flatDxfNominalHolePattern(pattern_->info())
+                                                      : std::nullopt;
     scene()->clear();
-    bends_ = nullptr;
+    cut_ = bends_ = nullptr;
     outline_.clear();
     circles_.clear();
+    fullBendLines_.clear();
+    shortBendLines_.clear();
     bendLines_.clear();
+    markLayout_.reset();
+    notchDiameterMm_.reset();
+    notchLayout_ = {};
+    notchFit_.reset();
+    bendMarkCount_ = 0;
     drawingBounds_ = {};
     axesIndicator_->hide();
     clearMeasurement();
-    if (!pattern_ || !pattern_->info().cutProfile)
+    if (!pattern_ || !patternInfo().cutProfile)
         return;
 
-    const auto frame = flatDxfFrame(pattern_->info());
+    baseFrame_ = flatDxfFrame(patternInfo());
+    cut_ = scene()->addPath(QPainterPath{}, cosmeticPen(palette().text().color(), 1.4));
+    updateCutGeometry(nullptr);
+    bends_ = scene()->addPath(QPainterPath{});
+    fullBendLines_ = dxfBendLines(patternInfo());
+    updateBendLines();
+    if (!samePattern)
+        fitDrawing();
+}
+
+void FlatDxfPreview::setOrientation(int clockwiseQuarterTurns, bool mirrorX, bool mirrorY) {
+    const bool rotated = clockwiseQuarterTurns_ != clockwiseQuarterTurns;
+    if (!rotated && mirrorX_ == mirrorX && mirrorY_ == mirrorY)
+        return;
+    const auto previousFrame = frame_;
+    const auto previousView =
+        cut_ && !fitted_ ? mapToScene(viewport()->rect()).boundingRect() : QRectF{};
+    clockwiseQuarterTurns_ = clockwiseQuarterTurns;
+    mirrorX_ = mirrorX;
+    mirrorY_ = mirrorY;
+    if (!cut_)
+        return;
+    updateCutGeometry(notchLayout_.exterior ? &*notchLayout_.exterior : nullptr);
+    updateBendLines();
+    if (rotated && fitted_) {
+        fitDrawing();
+    } else if (!previousView.isEmpty() && !drawingBounds_.isEmpty()) {
+        const auto previousCentre = previousView.center();
+        const auto anchor = previousFrame.unmap({previousCentre.x(), -previousCentre.y(), 0});
+        auto centre = scenePoint(frame_.map(anchor));
+        if (!previousView.translated(centre - previousCentre).intersects(drawingBounds_))
+            centre = {std::clamp(centre.x(), drawingBounds_.left(), drawingBounds_.right()),
+                      std::clamp(centre.y(), drawingBounds_.top(), drawingBounds_.bottom())};
+        centerOn(centre);
+    }
+    clearMeasurement();
+}
+
+const DxfBendNotchLayout *FlatDxfPreview::setBendNotches(std::optional<double> diameterMm) {
+    if (!cut_)
+        return nullptr;
+    if (notchDiameterMm_ != diameterMm) {
+        const bool hadNotches = notchLayout_.exterior.has_value();
+        notchDiameterMm_ = diameterMm;
+        notchLayout_ =
+            diameterMm ? prepareDxfBendNotches(patternInfo(), *diameterMm) : DxfBendNotchLayout{};
+        const auto *exterior = notchLayout_.exterior ? &*notchLayout_.exterior : nullptr;
+        if (exterior || hadNotches) {
+            updateCutGeometry(exterior);
+            if (clockwiseQuarterTurns_ != 0 || mirrorX_ || mirrorY_)
+                updateBendLines();
+            clearMeasurement();
+        }
+    }
+    return diameterMm ? &notchLayout_ : nullptr;
+}
+
+bool FlatDxfPreview::canFitBendNotches(double diameterMm) {
+    if (!pattern_)
+        return false;
+    if (notchDiameterMm_ == diameterMm)
+        return notchLayout_.exterior.has_value();
+    if (!notchFit_ || notchFit_->first != diameterMm) {
+        const auto fits = prepareDxfBendNotches(patternInfo(), diameterMm).exterior.has_value();
+        notchFit_ = std::pair{diameterMm, fits};
+    }
+    return notchFit_->second;
+}
+
+void FlatDxfPreview::updateCutGeometry(const application::FlatCutLoop *exterior) {
+    outline_.clear();
+    circles_.clear();
     QPainterPath cutPath;
     std::optional<QRectF> bounds;
     const auto include = [&](QPointF p) {
@@ -158,9 +242,16 @@ void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern) {
             bounds->setCoords(std::min(bounds->left(), p.x()), std::min(bounds->top(), p.y()),
                               std::max(bounds->right(), p.x()), std::max(bounds->bottom(), p.y()));
     };
-    for (const auto &loop : pattern_->info().cutProfile->loops) {
+    const auto &loops = patternInfo().cutProfile->loops;
+    frame_ = baseFrame_;
+    if (!loops.empty())
+        frame_ = orientedDxfFrame(baseFrame_, exterior ? *exterior : loops.front(),
+                                  clockwiseQuarterTurns_, mirrorX_, mirrorY_)
+                     .value_or(baseFrame_);
+    for (std::size_t loopIndex = 0; loopIndex < loops.size(); ++loopIndex) {
+        const auto &loop = loopIndex == 0 && exterior ? *exterior : loops[loopIndex];
         if (loop.radiusMm > 0) {
-            const auto circle = circleAt(scenePoint(frame.map(loop.centre)), loop.radiusMm);
+            const auto circle = circleAt(scenePoint(frame_.map(loop.centre)), loop.radiusMm);
             circles_.push_back(circle);
             cutPath.addEllipse(circle);
             include(circle.topLeft());
@@ -169,11 +260,11 @@ void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern) {
         }
         if (loop.vertices.empty())
             continue;
-        cutPath.moveTo(scenePoint(frame.map(loop.vertices.front().point)));
+        cutPath.moveTo(scenePoint(frame_.map(loop.vertices.front().point)));
         for (std::size_t i = 0; i < loop.vertices.size(); ++i) {
             const auto &vertex = loop.vertices[i];
             const auto &next = loop.vertices[(i + 1) % loop.vertices.size()].point;
-            const auto edge = curve({frame.map(vertex.point), vertex.bulge}, frame.map(next));
+            const auto edge = curve(frame_.mapVertex(vertex), frame_.map(next));
             include(edge.chord.p1());
             if (edge.sweep != 0) {
                 cutPath.arcTo(edge.circle, edge.start, edge.sweep);
@@ -190,30 +281,47 @@ void FlatDxfPreview::setPattern(application::FlatPatternPtr pattern) {
         }
         cutPath.closeSubpath();
     }
-    scene()->addPath(cutPath, cosmeticPen(palette().text().color(), 1.4));
+    cut_->setPath(cutPath);
     drawingBounds_ = bounds.value_or(QRectF{});
     axesIndicator_->setVisible(!drawingBounds_.isEmpty());
-
-    QPainterPath bendPath;
-    for (const auto &segment : dxfBendLines(pattern_->info())) {
-        const QLineF line(scenePoint(frame.map({segment.x1(), segment.y1(), 0})),
-                          scenePoint(frame.map({segment.x2(), segment.y2(), 0})));
-        bendLines_.push_back(line);
-        bendPath.moveTo(line.p1());
-        bendPath.lineTo(line.p2());
-    }
-    bends_ = scene()->addPath(bendPath);
-    fitDrawing();
 }
 
-void FlatDxfPreview::setBends(bool visible, const QColor &color) {
+const DxfBendMarkLayout &FlatDxfPreview::bendMarkLayout() {
+    if (!markLayout_)
+        markLayout_ = pattern_ ? prepareDxfBendMarks(patternInfo()) : DxfBendMarkLayout{};
+    return *markLayout_;
+}
+
+void FlatDxfPreview::updateBendLines() {
+    const auto &segments = bendMarkCount_ ? shortBendLines_ : fullBendLines_;
+    QPainterPath path;
+    bendLines_.clear();
+    bendLines_.reserve(segments.size());
+    for (const auto &segment : segments) {
+        const QLineF line(scenePoint(frame_.map({segment.x1(), segment.y1(), 0})),
+                          scenePoint(frame_.map({segment.x2(), segment.y2(), 0})));
+        bendLines_.push_back(line);
+        path.moveTo(line.p1());
+        path.lineTo(line.p2());
+    }
+    bends_->setPath(path);
+}
+
+void FlatDxfPreview::setBends(bool visible, const QColor &color, int markCount) {
     if (!bends_)
         return;
-    if (bends_->isVisible() != visible) {
+    const bool changed = visible && bendMarkCount_ != markCount;
+    if (changed) {
+        bendMarkCount_ = markCount;
+        if (markCount)
+            shortBendLines_ = bendMarkLayout().lines(markCount);
+        else
+            shortBendLines_.clear();
+        updateBendLines();
+    }
+    if (changed || bends_->isVisible() != visible) {
         bends_->setVisible(visible);
         clearMeasurement();
-        if (fitted_)
-            fitDrawing();
     }
     bends_->setPen(cosmeticPen(color, 1.4));
 }

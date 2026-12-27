@@ -3,6 +3,7 @@
 #include <QLineF>
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <set>
 #include <stdexcept>
 
@@ -97,6 +98,109 @@ void checkTubeBreakScale() {
         checkProjections(*tube, *plan, choices);
     }
 }
+void checkCrowdedA4ProjectionFamily() {
+    auto drawing = std::make_shared<application::BendingDrawing>();
+    rectangle(drawing->views[0], 1000, 300);
+    rectangle(drawing->views[1], 1000, 216);
+    rectangle(drawing->views[2], 216, 300);
+    for (int i = 0; i < 20; ++i) {
+        const double x = 150 + 35 * i;
+        drawing->views[0].holeDimensions.push_back({{0, 120}, {x, 120}, x, ""});
+    }
+
+    constexpr double angle = std::numbers::pi / 2.;
+    drawing->bends.resize(6, {angle, 4., 3., 600., {30., 45.}, false, false, angle});
+    auto choices = projections();
+    drawing->sections.resize(2);
+    for (std::size_t section = 0; section < drawing->sections.size(); ++section) {
+        auto &detail = drawing->sections[section];
+        detail.designation = section == 0 ? "А-А" : "Б-Б";
+        rectangle(detail.view, 180, 120);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const double x = 10. + 40. * i;
+            const double size = 20. + i;
+            detail.view.sectionDimensions.push_back({{x, 40}, {x + size, 40}, size, ""});
+            detail.view.dimensionedBends.push_back(section * 3 + i);
+        }
+        choices.push_back({{ui::DrawingViewKind::Section, section}, true, .5});
+    }
+
+    ui::DrawingLayoutLimits limits;
+    limits.maximumDimensionProbes = 4000;
+    const auto compose = [&](ui::DrawingLayoutLimits budget) {
+        return ui::DrawingSheet::compose(drawing, choices, {}, {}, budget,
+                                         ui::DrawingPaperFormat::A4);
+    };
+    const auto check = [&](const ui::DrawingSheetPlan &plan, std::optional<double> fixed) {
+        require(plan.paperFormat == ui::DrawingPaperFormat::A4 && plan.choices == choices &&
+                    plan.views.size() == choices.size() &&
+                    plan.dimensionProbes <= limits.maximumDimensionProbes &&
+                    plan.recordingBytes > 0 && plan.coverage.total == 6 &&
+                    plan.coverage.dimensioned == 6 && plan.coverage.missing.empty(),
+                "The A4 layout lost a selected view, bend, or layout constraint");
+        auto projectionScale = fixed;
+        for (const auto &choice : choices) {
+            const auto view =
+                std::ranges::find(plan.views, choice.key, &ui::DrawingPlacedView::key);
+            require(view != plan.views.end() && view->recording &&
+                        std::ranges::count(plan.views, choice.key, &ui::DrawingPlacedView::key) ==
+                            1,
+                    "The A4 layout lost or duplicated a view recording");
+            if (choice.key.kind == ui::DrawingViewKind::Projection) {
+                require(!projectionScale || view->scale == projectionScale,
+                        "A4 fallback changed the common projection scale");
+                projectionScale = view->scale;
+                continue;
+            }
+            require(view->scale == choice.scale,
+                    "A4 fallback changed the explicit scale of a section");
+            const auto &measurements = drawing->sections[choice.key.index].view.sectionDimensions;
+            for (std::size_t i = 0; i < measurements.size(); ++i)
+                require(std::ranges::count_if(view->dimensions,
+                                              [&](const auto &dimension) {
+                                                  return dimension.source ==
+                                                             ui::DrawingDimensionSource::Section &&
+                                                         dimension.index == i &&
+                                                         dimension.measurement.valueMm ==
+                                                             measurements[i].valueMm;
+                                              }) == 1,
+                        "A4 fallback lost or altered a required bend measurement");
+        }
+    };
+
+    check(*compose(limits), std::nullopt);
+    choices.front().scale = .05;
+    check(*compose(limits), .05);
+
+    // At 1:10 the projection family needs more height than one A4 content area.
+    choices.front().scale = .1;
+    const auto split = compose(limits);
+    check(*split, .1);
+    const auto main =
+        std::ranges::find(split->views, choices.front().key, &ui::DrawingPlacedView::key);
+    const auto reference = [&](const ui::DrawingPlacedView &view) {
+        return ui::DrawingSheet::viewName(*drawing, view.key) +
+               QStringLiteral(" — лист %1").arg(view.page + 1);
+    };
+    bool separated = false;
+    for (const auto &view : split->views) {
+        if (view.key.kind != ui::DrawingViewKind::Projection || view.page == main->page)
+            continue;
+        separated = true;
+        require(view.sheetLinks == reference(*main) && main->sheetLinks.contains(reference(view)),
+                "A4 projections lost their cross-sheet references at an explicit scale");
+    }
+    require(separated, "The A4 layout did not split the oversized projection family");
+
+    limits.maximumDimensionProbes = 1;
+    bool interrupted = false;
+    try {
+        (void)compose(limits);
+    } catch (const ui::DrawingLayoutInterrupted &error) {
+        interrupted = error.reason == ui::DrawingLayoutInterruption::LimitExceeded;
+    }
+    require(interrupted, "The A4 fallback did not respect the hard dimension probe limit");
+}
 void checkRowSharing(const ui::DrawingSheetPlan &plan) {
     bool shared = false;
     for (const auto &at : plan.views) {
@@ -136,6 +240,7 @@ void interrupted(const std::shared_ptr<application::BendingDrawing> &drawing,
 
 void drawingPaginationChecks() {
     checkTubeBreakScale();
+    checkCrowdedA4ProjectionFamily();
     auto choices = projections();
     const auto compactDrawing = disjointDimensions();
     const auto compact = ui::DrawingSheet::compose(compactDrawing, choices);

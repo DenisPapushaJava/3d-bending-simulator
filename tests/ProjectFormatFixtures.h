@@ -9,14 +9,14 @@
 namespace project_fixture {
 inline constexpr char signature[] = "BENDSIM";
 
-inline QCborMap compactRoot(const QByteArray &bytes) {
+inline QCborMap compactRoot(const QByteArray &bytes, int expectedVersion = 20) {
     const QByteArray header(signature, sizeof(signature));
     if (!bytes.startsWith(header))
         throw std::runtime_error("Missing project signature");
     QCborParserError error;
     const auto value = QCborValue::fromCbor(bytes.sliced(header.size()), &error);
     if (error.error != QCborError::NoError || error.offset != bytes.size() - header.size() ||
-        !value.isMap() || value.toMap().value("version").toInteger() != 20)
+        !value.isMap() || value.toMap().value("version").toInteger() != expectedVersion)
         throw std::runtime_error("Invalid compact project fixture");
     return value.toMap();
 }

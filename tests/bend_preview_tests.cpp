@@ -1,4 +1,5 @@
 #include "BendFixtures.h"
+#include "BendRailFixture.h"
 #include "ToolFixtures.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/cad/StepImporter.h"
@@ -641,7 +642,7 @@ void testWideFlange(const std::filesystem::path &path) {
             .Shape();
     ShapeUpgrade_UnifySameDomain unify(BRepAlgoAPI_Fuse(strip, web).Shape());
     unify.Build();
-    const auto document = load(unify.Shape(), path);
+    const auto document = load(fixtures::splineRails(unify.Shape()), path);
     const auto &bends = document->metadata().bendAnalysis.bends;
     require(bends.size() == 1 && std::abs(bends.front().lengthMm - bendWidth) < 1e-5 &&
                 !bends.front().trimmedEnds,

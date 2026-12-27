@@ -41,6 +41,16 @@
       "dependsOrder": "sequence",
       "group": { "kind": "test", "isDefault": true },
       "problemMatcher": []
+    },
+    {
+      "label": "Linux: проверить скрытие имён C++",
+      "type": "process",
+      "command": "python3",
+      "args": ["scripts/check_cpp_shadow.py"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "dependsOn": "Linux: настроить dev",
+      "dependsOrder": "sequence",
+      "problemMatcher": ["$gcc"]
     }
   ]
 }

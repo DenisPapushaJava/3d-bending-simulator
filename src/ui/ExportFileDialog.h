@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QAbstractButton>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
@@ -20,7 +22,9 @@ inline void closeExportFileDialogs(QWidget *owner, const QString &name) {
 
 inline void chooseExportFile(QWidget *owner, const QString &name, const QString &title,
                              const QString &suggestedPath, const QString &filter,
-                             const QString &suffix, std::function<void(const QString &)> save) {
+                             const QString &suffix, std::function<void(const QString &)> save,
+                             bool keepExplicitSuffix = false,
+                             const QString &destinationSubdirectory = {}) {
     const auto dialogs = owner->findChildren<QDialog *>(name, Qt::FindDirectChildrenOnly);
     for (auto *dialog : dialogs) {
         if (dialog->isVisible()) {
@@ -32,6 +36,13 @@ inline void chooseExportFile(QWidget *owner, const QString &name, const QString 
 
     const QFileInfo suggested(suggestedPath);
     auto *picker = new QFileDialog(owner);
+    if (!destinationSubdirectory.isEmpty()) {
+#ifdef Q_OS_MACOS
+        // The macOS native picker ignores DontConfirmOverwrite.
+        picker->setOption(QFileDialog::DontUseNativeDialog);
+#endif
+        picker->setOption(QFileDialog::DontConfirmOverwrite);
+    }
     picker->setObjectName(name);
     picker->setAttribute(Qt::WA_DeleteOnClose);
     picker->setWindowModality(Qt::WindowModal);
@@ -45,26 +56,42 @@ inline void chooseExportFile(QWidget *owner, const QString &name, const QString 
     picker->selectFile(suggested.fileName());
     QObject::connect(
         picker, &QFileDialog::fileSelected, owner,
-        [owner, name, suffix, save = std::move(save)](const QString &path) {
+        [owner, name, suffix, save = std::move(save), keepExplicitSuffix,
+         destinationSubdirectory](const QString &path) {
             if (path.isEmpty())
                 return;
             const auto extension = QLatin1Char('.') + suffix;
-            const auto destination =
-                path.endsWith(extension, Qt::CaseInsensitive) ? path : path + extension;
-            // The file picker confirms the selected path. Only an appended
-            // extension can change the destination after that confirmation.
-            if (destination == path || !QFileInfo::exists(destination)) {
+            const bool hasSuffix = path.endsWith(extension, Qt::CaseInsensitive) ||
+                                   (keepExplicitSuffix && !QFileInfo(path).suffix().isEmpty());
+            auto destination = hasSuffix ? path : path + extension;
+            const bool grouped = !destinationSubdirectory.isEmpty();
+            if (grouped) {
+                const QFileInfo target(destination);
+                const auto folder = target.absoluteDir();
+                if (folder.dirName().compare(destinationSubdirectory, Qt::CaseInsensitive) != 0)
+                    destination = folder.filePath(destinationSubdirectory + QLatin1Char('/') +
+                                                  target.fileName());
+            }
+            // In grouped mode the application always owns the final overwrite check.
+            const QFileInfo target(destination);
+            if ((!grouped && destination == path) ||
+                (!target.exists() && !(grouped && target.isSymLink())) ||
+                (grouped && target.isDir())) {
                 save(destination);
                 return;
             }
-            auto *confirm =
-                new QMessageBox(QMessageBox::Question, QStringLiteral("Заменить файл?"),
-                                QStringLiteral("Файл «%1» уже существует. Заменить его?")
-                                    .arg(QFileInfo(destination).fileName()),
-                                QMessageBox::Yes | QMessageBox::No, owner);
+            auto *confirm = new QMessageBox(
+                QMessageBox::Question, QStringLiteral("Заменить файл?"),
+                QStringLiteral("Файл «%1» уже существует. Заменить его?")
+                    .arg(grouped ? QDir::toNativeSeparators(destination) : target.fileName()),
+                QMessageBox::Yes | QMessageBox::No, owner);
             confirm->setObjectName(name);
             confirm->setTextFormat(Qt::PlainText);
             confirm->setDefaultButton(QMessageBox::No);
+            if (grouped) {
+                confirm->button(QMessageBox::Yes)->setText(QStringLiteral("Заменить"));
+                confirm->button(QMessageBox::No)->setText(QStringLiteral("Отмена"));
+            }
             confirm->setAttribute(Qt::WA_DeleteOnClose);
             QObject::connect(confirm, &QDialog::finished, owner, [save, destination](int result) {
                 if (result == QMessageBox::Yes)

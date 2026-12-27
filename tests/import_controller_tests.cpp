@@ -6,6 +6,7 @@
 #include <QThread>
 #include <QTimer>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -32,11 +33,22 @@ void waitUntil(const std::function<bool()> &condition) {
 }
 class TestDocument final : public Document {
   public:
-    explicit TestDocument(std::filesystem::path source) {
+    explicit TestDocument(std::filesystem::path source, std::optional<double> radius = {},
+                          std::shared_ptr<const AppliedBendRadius> appliedRadius = {})
+        : step_(radius ? std::to_string(*radius) : std::string{}) {
         data_.sourcePath = std::move(source);
         data_.bendAnalysis.status = BendRecognitionStatus::Completed;
         data_.bendAnalysis.bends = {
             {{0, 0, 0}, {0, 0, 80}, 1.5, 4, 2, 80, 1, 2, {3, 4, 5, 6}, false, 80}};
+        if (data_.sourcePath == "corner.step") {
+            data_.bendAnalysis.bends.push_back(
+                {{1, 0, 0}, {50, 0, 0}, 1.5, 4, 2, 49, 7, 8, {9, 10, 5, 6}, false, 49});
+        }
+        if (radius) {
+            data_.bendRadiusVariant = true;
+            data_.bendAnalysis.bends.front().innerRadiusMm = *radius;
+        }
+        data_.appliedBendRadius = std::move(appliedRadius);
     }
     const DocumentMetadata &metadata() const noexcept override {
         return data_;
@@ -44,10 +56,14 @@ class TestDocument final : public Document {
     const std::vector<FaceInfo> &faces() const noexcept override {
         return faces_;
     }
+    std::string_view sourceStep() const noexcept override {
+        return step_;
+    }
 
   private:
     DocumentMetadata data_{};
     std::vector<FaceInfo> faces_;
+    std::string step_;
 };
 class GatedImporter final : public DocumentImporter {
   public:
@@ -197,12 +213,12 @@ void testShutdown() {
 }
 class GatedWriter final : public ProjectWriter {
   public:
-    std::optional<std::string> save(const std::filesystem::path &path, const Document &,
-                                    std::optional<double>,
-                                    const std::vector<BendPreparation> &bends, std::stop_token stop,
-                                    bending::core::UnfoldSettings,
-                                    const std::optional<ProjectDrawingSettings> &drawing,
-                                    const ProjectDxf &) const override {
+    std::optional<std::string>
+    save(const std::filesystem::path &path, const Document &, std::optional<double>,
+         const std::vector<BendPreparation> &bends, std::stop_token stop,
+         bending::core::UnfoldSettings, const std::optional<ProjectDrawingSettings> &drawing,
+         const ProjectDxf &, double, const std::optional<bending::core::PreferredDieGroove> &,
+         const std::optional<bending::core::SheetProfileRadiusPolicy> &) const override {
         require(QThread::currentThread() != QCoreApplication::instance()->thread(),
                 "Save ran in GUI thread");
         if (path == "failed.bend") {
@@ -284,6 +300,439 @@ void testSaveRace() {
     waitUntil(finished);
     require(!controller.session().document() && controller.session().projectPath().empty(),
             "Late save resurrected a closed project");
+}
+class TestRadiusFlat final : public FlatPattern {
+  public:
+    TestRadiusFlat(const FlatPatternRequest &request, double width, bool withCut = true) {
+        data_.settings = request.settings;
+        data_.thicknessMm = request.manualThicknessMm.value_or(2.);
+        data_.bounds = {{0, 0, 0}, {width, 80, data_.thicknessMm}};
+        if (withCut) {
+            auto cut = std::make_shared<FlatCutProfile>();
+            cut->loops.push_back({{{{0, 0, 0}}, {{width, 0, 0}}, {{width, 80, 0}}, {{0, 80, 0}}}});
+            data_.cutProfile = std::move(cut);
+        }
+    }
+    const FlatPatternInfo &info() const noexcept override {
+        return data_;
+    }
+
+  private:
+    FlatPatternInfo data_;
+};
+class TestRadiusFlatBuilder final : public FlatPatternBuilder {
+  public:
+    FlatPatternResult build(DocumentPtr, FlatPatternRequest request,
+                            std::stop_token) const override {
+        return FlatPatternPtr(std::make_shared<TestRadiusFlat>(request, 104.));
+    }
+};
+class GatedRadiusBuilder final : public BendRadiusBuilder {
+  public:
+    BendRadiusResult build(DocumentPtr source, const std::vector<std::optional<double>> &radiusMm,
+                           FlatPatternRequest request, std::stop_token stop,
+                           FlatPatternPtr sourceFlat, bool allowCornerRelief) const override {
+        preparedSource.store(sourceFlat);
+        require(QThread::currentThread() != QCoreApplication::instance()->thread(),
+                "Radius rebuild ran on GUI thread");
+        const auto radius = *radiusMm.front();
+        if (radius == 6.) {
+            entered.release();
+            if (!finish.tryAcquire(1, 5000))
+                return ImportError{
+                    ImportErrorCode::KernelFailure, "Test radius gate timed out", {}};
+            gateCancelled = stop.stop_requested();
+        }
+        ++calls;
+        if (source->metadata().sourcePath == "axial-relief.step")
+            return ImportError{ImportErrorCode::BendRadiusAxialReliefAvailable,
+                               "The new radius needs an axial relief",
+                               {},
+                               0};
+        if (!sourceFlat)
+            sourceFlat = std::make_shared<TestRadiusFlat>(request, 104.);
+        return BendRadiusVariant{
+            std::make_shared<TestDocument>(
+                source->metadata().sourcePath, radius,
+                std::make_shared<const AppliedBendRadius>(AppliedBendRadius{source, radiusMm})),
+            std::make_shared<TestRadiusFlat>(request, 108. - radius, radius != 9.),
+            std::move(sourceFlat),
+            allowCornerRelief && source->metadata().sourcePath == "corner.step"
+                ? std::optional{BendRadiusCornerChange{0, 1, .95}}
+                : std::nullopt};
+    }
+
+    BendRadiusResult buildWithAxialRelief(DocumentPtr source,
+                                          const std::vector<std::optional<double>> &radiusMm,
+                                          FlatPatternRequest request,
+                                          const BendRadiusAxialRelief &relief, std::stop_token,
+                                          FlatPatternPtr sourceFlat) const override {
+        require(QThread::currentThread() != QCoreApplication::instance()->thread(),
+                "Axial relief ran on GUI thread");
+        ++reliefCalls;
+        auto approved = relief;
+        if (approved.axialInsetsMm.empty())
+            approved.axialInsetsMm = {{relief.clearanceMm + .1, 0.}};
+        auto recipe = std::make_shared<const AppliedBendRadius>(AppliedBendRadius{
+            source, radiusMm, BendRadiusCutoutMode::PreserveContour, std::move(approved)});
+        return BendRadiusVariant{
+            std::make_shared<TestDocument>(source->metadata().sourcePath, radiusMm.front(),
+                                           std::move(recipe)),
+            std::make_shared<TestRadiusFlat>(request, 104.), std::move(sourceFlat)};
+    }
+    mutable QSemaphore entered, finish;
+    mutable std::atomic<int> calls{0};
+    mutable std::atomic<int> reliefCalls{0};
+    mutable std::atomic<bool> gateCancelled{false};
+    mutable std::atomic<FlatPatternPtr> preparedSource;
+};
+
+bool requestRadius(ImportController &controller, std::shared_ptr<const BendRadiusBuilder> builder,
+                   double radius) {
+    return controller.setBendRadiusDraft(std::move(builder),
+                                         std::array<std::optional<double>, 1>{radius}) &&
+           controller.prepareBendRadiusVariant();
+}
+
+void testBendRadiusLifecycle() {
+    auto importer = std::make_shared<GatedImporter>();
+    auto writer = std::make_shared<GatedWriter>();
+    auto builder = std::make_shared<GatedRadiusBuilder>();
+    auto flatBuilder = std::make_shared<TestRadiusFlatBuilder>();
+    bool rejectPresentation = false;
+    DocumentPtr presented;
+    ImportController controller(importer, [&](DocumentPtr document, std::uint64_t) {
+        if (rejectPresentation && document->metadata().bendRadiusVariant)
+            return QString("Presentation failed");
+        presented = std::move(document);
+        return QString{};
+    });
+    const auto idle = [&] { return !controller.hasWork(); };
+    const auto prepared = [&]() {
+        const auto &proposal = controller.bendRadiusProposal();
+        return proposal ? std::get_if<BendRadiusVariant>(&*proposal) : nullptr;
+    };
+    controller.open("original.step");
+    waitUntil(idle);
+    const auto source = controller.session().document();
+    const auto originalRevision = controller.session().revision();
+    require(controller.setManualThickness(2.) == ThicknessValidation::Unverified &&
+                controller.setUnfoldSettings({bending::core::SheetMaterial::MildSteel, .5}),
+            "Cannot set source inputs for the radius variant");
+    ProjectDrawingSettings drawing;
+    drawing.name = "Example";
+    drawing.quantity = 2;
+    drawing.baseFace = 1;
+    require(controller.setDrawingSettings(originalRevision, drawing),
+            "Cannot set source drawing metadata");
+    writer->released = true;
+    controller.saveProject("radius.bend", writer);
+    waitUntil(idle);
+    require(controller.prepareFlatPattern(flatBuilder), "Cannot prepare the original flat");
+    waitUntil(idle);
+    const auto oldFlat = controller.flatPattern();
+    require(requestRadius(controller, builder, 6.), "Cannot start radius proposal");
+    bool entered = false;
+    waitUntil([&] {
+        if (!entered)
+            entered = builder->entered.tryAcquire();
+        return entered;
+    });
+    require(controller.isBendRadiusEditing() && controller.isPreparingBendRadiusVariant() &&
+                controller.flatPattern() == oldFlat && controller.session().document() == source,
+            "A pending radius proposal replaced the current model or flat");
+    require(oldFlat && builder->preparedSource.load() == oldFlat,
+            "The radius worker did not receive the exact prepared source flat");
+    require(requestRadius(controller, builder, 7.) && requestRadius(controller, builder, 7.) &&
+                requestRadius(controller, builder, 8.43),
+            "Cannot request the latest radius while rebuilding");
+    builder->finish.release();
+    waitUntil(idle);
+    require(prepared() &&
+                prepared()->document->metadata().bendAnalysis.bends.front().innerRadiusMm == 8.43 &&
+                builder->calls == 2,
+            "An old radius proposal blocked the latest one");
+    require(builder->preparedSource.load() == oldFlat,
+            "The latest radius request lost the exact source flat");
+    require(presented == source && controller.flatPattern() == oldFlat,
+            "A radius proposal reached presentation before Apply");
+    require(!controller.canPrepareDrawing(), "Drawing was enabled for a pending radius edit");
+    require(controller.setUnfoldSettings({bending::core::SheetMaterial::MildSteel, .47}) &&
+                !controller.bendRadiusProposal() && !controller.applyBendRadiusVariant(),
+            "A radius proposal survived a change to the unfolding inputs");
+    require(requestRadius(controller, builder, 9.), "Cannot prepare invalid variant");
+    waitUntil(idle);
+    require(controller.bendRadiusProposal() &&
+                std::holds_alternative<ImportError>(*controller.bendRadiusProposal()) &&
+                !controller.applyBendRadiusVariant() && controller.session().document() == source,
+            "A variant without a cut profile was accepted");
+    require(!builder->preparedSource.load(),
+            "A radius worker received a source flat built for a different K");
+    require(controller.prepareFlatPattern(flatBuilder), "Cannot rebuild the source flat for K");
+    waitUntil(idle);
+    const auto updatedSourceFlat = controller.flatPattern();
+    require(updatedSourceFlat && updatedSourceFlat != oldFlat &&
+                updatedSourceFlat->info().settings.manualK == .47,
+            "The source flat did not update to the new K");
+    require(requestRadius(controller, builder, 8.43), "Cannot rebuild candidate after a failure");
+    waitUntil(idle);
+    require(prepared() && prepared()->flat->info().settings.manualK == .47,
+            "The rebuild did not receive current unfolding settings");
+    rejectPresentation = true;
+    require(!controller.applyBendRadiusVariant() && presented == source &&
+                controller.session().document() == source,
+            "A presentation failure replaced the published shape");
+    rejectPresentation = false;
+    require(requestRadius(controller, builder, 8.43),
+            "Cannot rebuild candidate after presentation failure");
+    waitUntil(idle);
+    require(prepared(), "No validated radius candidate to apply");
+    const auto newFlat = prepared()->flat;
+    const auto newDocument = prepared()->document;
+    require(controller.applyBendRadiusVariant() && !controller.isBendRadiusEditing() &&
+                !controller.bendRadiusProposal() && presented == newDocument &&
+                controller.session().document() == newDocument &&
+                controller.session().revision() == originalRevision + 1 &&
+                controller.session().projectPath() == "radius.bend" &&
+                controller.session().manualThicknessMm() == 2. && controller.session().modified() &&
+                controller.flatPattern() == newFlat && controller.dxfFlatPattern() == newFlat &&
+                controller.canPrepareDrawing(),
+            "Applying a valid radius did not publish the same revision to the scene and DXF");
+    const auto &savedDrawing = controller.session().drawingSettings();
+    require(savedDrawing && savedDrawing->name == drawing.name &&
+                savedDrawing->quantity == drawing.quantity && !savedDrawing->baseFace,
+            "Replacing the shape retained stale face references or lost drawing metadata");
+
+    require(requestRadius(controller, builder, 6.),
+            "Cannot start a proposal before document replacement");
+    entered = false;
+    waitUntil([&] {
+        if (!entered)
+            entered = builder->entered.tryAcquire();
+        return entered;
+    });
+    require(builder->preparedSource.load() == updatedSourceFlat &&
+                builder->preparedSource.load() != newFlat,
+            "The next radius edit received the applied variant instead of the original flat");
+    controller.open("replacement.step");
+    controller.cancel();
+    builder->finish.release();
+    waitUntil(idle);
+    require(!controller.bendRadiusProposal() && !controller.isBendRadiusEditing() &&
+                controller.session().document() == newDocument,
+            "The cancelled radius job intercepted cancellation of the new import");
+}
+
+void testBendRadiusReuse() {
+    auto importer = std::make_shared<GatedImporter>();
+    auto builder = std::make_shared<GatedRadiusBuilder>();
+    ImportController controller(importer, [](DocumentPtr, std::uint64_t) { return QString{}; });
+    const auto idle = [&] { return !controller.hasWork(); };
+    const auto setK = [&](double k) {
+        return controller.setUnfoldSettings({bending::core::SheetMaterial::MildSteel, k});
+    };
+    const auto open = [&](double k) {
+        controller.open("original.step");
+        waitUntil(idle);
+        require(controller.setManualThickness(2.) == ThicknessValidation::Unverified && setK(k),
+                "Cannot set inputs for radius cache test");
+    };
+    const auto prepared = [&] {
+        const auto &proposal = controller.bendRadiusProposal();
+        const auto *candidate = proposal ? std::get_if<BendRadiusVariant>(&*proposal) : nullptr;
+        require(candidate, "No verified radius proposal");
+        return *candidate;
+    };
+    const auto build = [&](double radius) {
+        require(requestRadius(controller, builder, radius), "Cannot prepare radius");
+        waitUntil(idle);
+        return prepared();
+    };
+
+    open(.5);
+    require(requestRadius(controller, builder, 6.), "Cannot start gated radius");
+    bool entered = false;
+    waitUntil([&] { return entered || (entered = builder->entered.tryAcquire()); });
+    require(requestRadius(controller, builder, 6.), "Cannot join active radius");
+    require(controller.setBendRadiusDraft(builder, std::array<std::optional<double>, 1>{8.43}),
+            "Cannot edit the pending draft");
+    builder->finish.release();
+    waitUntil(idle);
+    require(builder->calls == 1 && !builder->gateCancelled && !controller.bendRadiusProposal() &&
+                !controller.applyBendRadiusVariant(),
+            "The duplicate stopped a healthy job or an obsolete draft became applicable");
+    require(requestRadius(controller, builder, 6.) && idle(),
+            "A completed radius result was not reusable after changing the draft");
+    const auto a = prepared();
+    const auto b = build(8.43);
+    require(builder->preparedSource.load() && builder->preparedSource.load() != a.flat &&
+                builder->preparedSource.load()->info().bounds.maximum.x == 104.,
+            "The original flat built by CAD was not reused for a different radius");
+    require(requestRadius(controller, builder, 6.) && idle() && prepared().document == a.document &&
+                prepared().flat == a.flat && builder->calls == 2,
+            "Returning to the first radius rebuilt the confirmed geometry");
+    build(8.2);
+    require(build(8.43).document != b.document && builder->calls == 4,
+            "The third confirmed radius did not evict the least recently used result");
+
+    require(setK(.43), "Cannot change K for radius cache test");
+    const auto withNewK = build(8.43);
+    require(builder->calls == 5 && withNewK.flat->info().settings.manualK == .43 &&
+                !builder->preparedSource.load(),
+            "A radius variant was reused with a different K");
+    open(.43);
+    require(build(8.43).document != withNewK.document && builder->calls == 6,
+            "A radius variant was reused for a reopened source with the same pathname");
+    require(controller.setManualThickness(3.) == ThicknessValidation::Unverified &&
+                build(8.43).flat->info().thicknessMm == 3. && builder->calls == 7,
+            "A radius variant was reused with a different thickness");
+
+    require(requestRadius(controller, builder, 6.), "Cannot restart gated radius");
+    entered = false;
+    waitUntil([&] { return entered || (entered = builder->entered.tryAcquire()); });
+    require(requestRadius(controller, builder, 7.5), "Cannot queue radius");
+    require(controller.setBendRadiusDraft(builder, std::array<std::optional<double>, 1>{7.8}),
+            "Cannot replace unstarted draft");
+    builder->finish.release();
+    waitUntil(idle);
+    require(builder->calls == 8 && builder->gateCancelled && !controller.bendRadiusProposal(),
+            "An obsolete queued radius ran while waiting for the newest input");
+
+    const auto ready = build(8.43);
+    build(8.2);
+    const auto callsBeforeGate = builder->calls.load();
+    require(requestRadius(controller, builder, 6.), "Cannot start alternate radius");
+    entered = false;
+    waitUntil([&] { return entered || (entered = builder->entered.tryAcquire()); });
+    require(controller.setBendRadiusDraft(builder, std::array<std::optional<double>, 1>{8.43}) &&
+                controller.bendRadiusProposal() && prepared().document == ready.document,
+            "The selected cache entry was not exposed before the busy worker finished");
+    builder->finish.release();
+    waitUntil(idle);
+    require(requestRadius(controller, builder, 8.43) && idle() &&
+                builder->calls == callsBeforeGate + 1 && builder->gateCancelled &&
+                prepared().flat == ready.flat,
+            "A late alternate radius evicted the selected ready result");
+}
+
+void testBendRadiusCornerReuse() {
+    auto importer = std::make_shared<GatedImporter>();
+    auto builder = std::make_shared<GatedRadiusBuilder>();
+    ImportController controller(importer, [](DocumentPtr, std::uint64_t) { return QString{}; });
+    const auto idle = [&] { return !controller.hasWork(); };
+    controller.open("corner.step");
+    waitUntil(idle);
+    const auto source = controller.session().document();
+    require(controller.setManualThickness(2.) == ThicknessValidation::Unverified &&
+                controller.setUnfoldSettings({bending::core::SheetMaterial::MildSteel, .5}),
+            "Cannot set inputs for the corner relief test");
+
+    const auto requestCorner = [&](double radius) {
+        require(controller.setBendRadiusDraft(
+                    builder, std::array<std::optional<double>, 2>{radius, std::nullopt}) &&
+                    controller.prepareBendRadiusVariant(),
+                "Cannot request a radius with a corner relief");
+        waitUntil(idle);
+        const auto &proposal = controller.bendRadiusProposal();
+        const auto *ready = proposal ? std::get_if<BendRadiusVariant>(&*proposal) : nullptr;
+        require(ready && ready->cornerChange && controller.session().document() == source &&
+                    !controller.canPrepareDrawing(),
+                "An unpublished corner relief reached the model or drawing");
+        return ready->document;
+    };
+
+    const auto stale = requestCorner(10.);
+    controller.cancelBendRadiusDraft();
+    require(!controller.applyBendRadiusVariant(), "A cancelled radius was published");
+    const auto current = requestCorner(11.);
+    require(current != stale && controller.session().document() == source,
+            "The current request inherited an obsolete corner contour");
+    controller.cancelBendRadiusDraft();
+    require(requestCorner(11.) == current && builder->calls == 2,
+            "The cached radius variant lost the verified corner relief");
+    require(controller.applyBendRadiusVariant() && controller.session().document() == current &&
+                !controller.isBendRadiusEditing(),
+            "The verified radius with a corner relief did not use ordinary publication");
+}
+
+void testBendRadiusAxialRelief() {
+    auto importer = std::make_shared<GatedImporter>();
+    auto builder = std::make_shared<GatedRadiusBuilder>();
+    DocumentPtr presented;
+    ImportController controller(importer, [&](DocumentPtr document, std::uint64_t) {
+        presented = std::move(document);
+        return QString{};
+    });
+    controller.setBendRadiusBuilder(builder);
+    const auto idle = [&] { return !controller.hasWork(); };
+    const auto setK = [&](double k) {
+        return controller.setUnfoldSettings({bending::core::SheetMaterial::MildSteel, k});
+    };
+    controller.open("axial-relief.step");
+    waitUntil(idle);
+    const auto source = controller.session().document();
+    require(controller.setManualThickness(2.) == ThicknessValidation::Unverified && setK(.5),
+            "Cannot initialize the axial relief fixture");
+    constexpr double radius = 5.;
+    const std::array<std::optional<double>, 1> targets{radius};
+    const auto result = [&]() -> const BendRadiusResult & {
+        const auto &proposal = controller.bendRadiusProposal();
+        require(proposal.has_value(), "Axial relief proposal missing");
+        return *proposal;
+    };
+    require(requestRadius(controller, builder, radius), "Cannot request ordinary radius");
+    waitUntil(idle);
+    const auto *error = std::get_if<ImportError>(&result());
+    require(error && error->code == ImportErrorCode::BendRadiusAxialReliefAvailable &&
+                !controller.applyBendRadiusVariant() && presented == source &&
+                builder->reliefCalls == 0,
+            "The ordinary radius request performed an unsolicited relief");
+    require(!controller.setBendRadiusDraft(builder, targets, BendRadiusAxialRelief{0., .2, {}}),
+            "The controller accepted an unset relief clearance");
+
+    const auto draft = [&](const BendRadiusAxialRelief &relief) {
+        require(controller.setBendRadiusDraft(builder, targets, relief) &&
+                    controller.prepareBendRadiusVariant(),
+                "Cannot start the explicit relief check");
+        waitUntil(idle);
+        const auto *candidate = std::get_if<BendRadiusVariant>(&result());
+        const auto recipe = candidate ? candidate->document->metadata().appliedBendRadius : nullptr;
+        require(recipe && recipe->axialRelief &&
+                    recipe->axialRelief->clearanceMm == relief.clearanceMm && presented == source &&
+                    controller.session().document() == source && !controller.canPrepareDrawing(),
+                "A repaired contour was published before confirmation or came from a stale key");
+        return candidate->document;
+    };
+    const BendRadiusAxialRelief settings{.5, .2, {}};
+    const auto stale = draft(settings);
+    require(setK(.43) && !controller.isBendRadiusEditing() && !controller.bendRadiusProposal() &&
+                !controller.applyBendRadiusVariant(),
+            "A material input change did not invalidate the ready relief");
+    const auto discarded = draft(settings);
+    require(discarded != stale, "The relief cache ignored changed inputs");
+    controller.cancelBendRadiusDraft();
+    require(!controller.bendRadiusProposal() && !controller.applyBendRadiusVariant(),
+            "The cancelled relief was still applicable");
+
+    const auto confirmed = draft({.6, .2, {}});
+    require(confirmed != discarded && builder->reliefCalls == 3 &&
+                controller.applyBendRadiusVariant() && presented == confirmed &&
+                controller.session().document() == confirmed && !controller.isBendRadiusEditing(),
+            "The relief constraints did not reach explicit publication");
+    const auto approved = confirmed->metadata().appliedBendRadius->axialRelief;
+    const auto oldFlat = controller.flatPattern();
+    require(oldFlat && setK(.45) && controller.session().document() == confirmed &&
+                controller.session().document()->metadata().appliedBendRadius->axialRelief ==
+                    approved &&
+                !controller.flatPattern() && !controller.dxfFlatPattern(),
+            "A compensation change lost the approved STEP or retained its old flat");
+    require(controller.prepareFlatPattern(std::make_shared<TestRadiusFlatBuilder>()),
+            "Cannot calculate the new flat for the already approved STEP");
+    waitUntil(idle);
+    require(controller.session().document() == confirmed && builder->reliefCalls == 3 &&
+                controller.flatPattern() && controller.flatPattern() != oldFlat &&
+                controller.flatPattern()->info().settings.manualK == .45,
+            "A compensation change rebuilt the approved folded contours or reused the old flat");
 }
 class TestPreview final : public SingleBendPreview {
   public:
@@ -436,6 +885,22 @@ void testPreviewLifecycle(BendPreviewMode mode = BendPreviewMode::Kinematic) {
     require(controller.bendPreview() && !controller.bendPreviewError() &&
                 controller.session().document() == source,
             "Preview replaced source document");
+    if (mode == BendPreviewMode::Kinematic) {
+        require(controller.setManualThickness(2.) == ThicknessValidation::Unverified &&
+                    controller.setUnfoldSettings({bending::core::SheetMaterial::MildSteel, .5}) &&
+                    requestRadius(controller, std::make_shared<GatedRadiusBuilder>(), 8.43),
+                "Cannot prepare a radius draft before preview cancellation");
+        waitUntil(finished);
+        builder->reset();
+        require(controller.prepareBendPreview(0, false, builder, mode),
+                "Cannot start preview with a ready radius draft");
+        waitUntil([&] { return builder->entered.load(); });
+        controller.cancel();
+        builder->release();
+        waitUntil(finished);
+        require(!controller.bendPreview() && !controller.isBendRadiusEditing(),
+                "A radius draft intercepted cancellation of an active preview");
+    }
     if (mode != BendPreviewMode::Kinematic) {
         require(controller.setBendWorkpieceOrientation(0, true) &&
                     controller.prepareBendPreview(0, false, builder, mode),
@@ -644,6 +1109,10 @@ int main(int argc, char *argv[]) {
         testController();
         testShutdown();
         testSaveRace();
+        testBendRadiusLifecycle();
+        testBendRadiusReuse();
+        testBendRadiusCornerReuse();
+        testBendRadiusAxialRelief();
         testDrawingLifecycle(true);
         testDrawingLifecycle(false);
         testPreviewLifecycle();

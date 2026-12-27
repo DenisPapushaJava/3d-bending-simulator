@@ -1,6 +1,7 @@
 #pragma once
 #include "bending/application/Document.h"
 #include "bending/core/PressTools.h"
+#include "bending/core/ToolCatalog.h"
 #include <algorithm>
 #include <array>
 #include <cmath>

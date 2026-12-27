@@ -20,8 +20,11 @@ class SkinBoundaryLookup {
   public:
     SkinBoundaryLookup(const std::array<TopoDS_Shape, 3> &, double tolerance);
     [[nodiscard]] unsigned membership(const gp_Pnt &, std::stop_token);
+    [[nodiscard]] unsigned excludeDistant(const gp_Pnt &, unsigned candidates, std::stop_token);
 
   private:
+    [[nodiscard]] std::optional<bool> withinTolerance(std::size_t, const gp_Pnt &,
+                                                      const TopoDS_Shape &vertex);
     double tolerance_;
     std::array<Bnd_Box, 3> boxes_;
     std::array<BRepExtrema_DistShapeShape, 3> distances_;

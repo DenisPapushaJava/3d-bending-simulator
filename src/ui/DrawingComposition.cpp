@@ -560,12 +560,19 @@ std::optional<UnplacedItem> packItems(const std::vector<Item> &items,
                 fallback.smallOptionalText = true;
                 std::vector<DrawingPlacedView> at;
                 const auto now = std::chrono::steady_clock::now();
-                const auto deadline = std::min(now + std::chrono::milliseconds(120),
-                                               now + (context.deadline - now) / 10);
+                auto deadline = std::min(now + std::chrono::milliseconds(120),
+                                         now + (context.deadline - now) / 10);
                 const auto remaining = context.limits.maximumDimensionProbes - context.probes;
-                if (deadline > now && remaining >= 8) {
-                    context.retentionBudget = {
-                        deadline, context.probes + std::min<std::size_t>(2048, remaining / 8)};
+                auto probeEnd = context.probes + std::min<std::size_t>(2048, remaining / 8);
+                const auto outerBudget = context.retentionBudget;
+                if (outerBudget) {
+                    deadline = std::min(deadline, outerBudget->deadline);
+                    probeEnd = std::min(probeEnd, outerBudget->probes);
+                }
+                if (deadline > now && probeEnd > context.probes) {
+                    context.retentionBudget = {deadline, probeEnd};
+                    const auto restore =
+                        qScopeGuard([&] { context.retentionBudget = outerBudget; });
                     try {
                         at = fitItem(*plan.source, fallback, fullArea, fullArea, plan.paperFormat,
                                      plan.flatSide, plan.pages, context);
@@ -574,7 +581,6 @@ std::optional<UnplacedItem> packItems(const std::vector<Item> &items,
                         throw;
                     } catch (const std::runtime_error &) {
                     }
-                    context.retentionBudget.reset();
                 }
                 if (at.empty()) {
                     fallback.essentialDimensions = true;
@@ -609,6 +615,16 @@ std::optional<UnplacedItem> packItems(const std::vector<Item> &items,
     }
     return {};
 }
+
+drawing::LayoutContext::RetentionBudget layoutTrialBudget(const drawing::LayoutContext &context,
+                                                          std::chrono::milliseconds maximumTime,
+                                                          std::size_t maximumProbes) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto remaining = context.limits.maximumDimensionProbes - context.probes;
+    return {std::min(now + maximumTime, now + (context.deadline - now) / 4),
+            context.probes + std::min(maximumProbes, remaining / 4)};
+}
+
 // Stable IDs describe immutable inputs, including the annotation policy. Never
 // overwrite an item that already participated in a FitKey.
 std::size_t internItem(std::vector<Item> &items, Item item) {
@@ -726,6 +742,71 @@ void linkProjectionSheets(DrawingSheetPlan &plan, drawing::LayoutContext &contex
                 drawing::paintPlaced(painter, *plan.source, at, plan.flatSide, occupied,
                                      &at.selectionBounds, context);
     }
+}
+
+std::optional<DrawingSheetPlan> fitOnSeparateSheets(const std::vector<Item> &items,
+                                                    DrawingSheetPlan &plan,
+                                                    drawing::LayoutContext &context) {
+    // Prove the whole plan before limiting the preferred search.
+    context.retentionBudget = layoutTrialBudget(context, std::chrono::seconds(1), 16384);
+    const auto restore = qScopeGuard([&] { context.retentionBudget.reset(); });
+    const auto area = drawing::contentArea(DrawingSheet::paperSizeMm(plan.paperFormat));
+    DrawingSheetPlan trial;
+    trial.source = plan.source;
+    trial.flatSide = plan.flatSide;
+    trial.paperFormat = plan.paperFormat;
+    const auto fitOnSheet = [&](Item item) {
+        item.compactDimensions = true;
+        item.essentialDimensions = true;
+        ++plan.fitCalls;
+        try {
+            auto views = fitItem(*plan.source, item, area, area, plan.paperFormat, plan.flatSide,
+                                 trial.pages, context);
+            trial.views.insert(trial.views.end(), views.begin(), views.end());
+            ++trial.pages;
+            return true;
+        } catch (const DrawingLayoutInterrupted &) {
+            throw;
+        } catch (const std::runtime_error &) {
+            return false;
+        }
+    };
+    try {
+        const auto &family = items.front();
+        if (!fitOnSheet(family)) {
+            // Separate projections retain a common scale and verified cross-sheet captions.
+            const auto scales = familyScales(*plan.source, family, context, plan.paperFormat);
+            const bool fitted = std::ranges::any_of(scales, [&](double scale) {
+                trial.views.clear();
+                trial.pages = 0;
+                for (auto choice : family.choices) {
+                    choice.scale = scale;
+                    if (!fitOnSheet(Item{{choice}}))
+                        return false;
+                }
+                try {
+                    linkProjectionSheets(trial, context);
+                    return true;
+                } catch (const DrawingLayoutInterrupted &) {
+                    throw;
+                } catch (const std::runtime_error &) {
+                    return false;
+                }
+            });
+            if (!fitted)
+                return {};
+        }
+        for (std::size_t i = 1; i < items.size(); ++i)
+            if (!fitOnSheet(items[i]))
+                return {};
+    } catch (const drawing::LayoutContext::RetentionLimit &) {
+        return {};
+    } catch (const DrawingLayoutInterrupted &) {
+        throw;
+    } catch (const std::runtime_error &) {
+        return {};
+    }
+    return trial;
 }
 
 void improveTubeProjectionScale(DrawingSheetPlan &plan, const Item &family,
@@ -932,13 +1013,8 @@ DrawingSheet::compose(BendingDrawingPtr source, const std::vector<DrawingViewCho
         plan->views.clear();
         plan->pages = 0;
     };
-    const auto fullLayout = [&]() -> std::optional<UnplacedItem> {
-        auto failure = packItems(items, originalOrder, *plan, fitCache, context);
-        if (!failure)
-            return {};
-        const auto originalFailure = *failure;
-        if (family.choices.empty() || failure->item != 0 || plan->pages != 0)
-            return failure;
+    const auto layoutProjections =
+        [&](const UnplacedItem &originalFailure) -> std::optional<UnplacedItem> {
         // Validate the common explicit scale before considering any new policy.
         const auto scales = familyScales(*source, family, context, format);
         auto compactFamily = family;
@@ -947,7 +1023,7 @@ DrawingSheet::compose(BendingDrawingPtr source, const std::vector<DrawingViewCho
         auto order = originalOrder;
         order.front() = compactId;
         reset();
-        failure = packItems(items, order, *plan, fitCache, context);
+        auto failure = packItems(items, order, *plan, fitCache, context);
         if (failure && failure->item != compactId)
             return failure;
         if (failure) {
@@ -998,10 +1074,38 @@ DrawingSheet::compose(BendingDrawingPtr source, const std::vector<DrawingViewCho
         }
         return {};
     };
-    if (fullLayout()) {
-        reset();
-        if (const auto failure = packItems(items, originalOrder, *plan, fitCache, context, true))
+    if (const auto initialFailure = packItems(items, originalOrder, *plan, fitCache, context)) {
+        const bool retryProjections =
+            !family.choices.empty() && initialFailure->item == 0 && plan->pages == 0;
+        const auto preferredLayout = [&]() -> std::optional<UnplacedItem> {
+            if (retryProjections && !layoutProjections(*initialFailure))
+                return {};
+            reset();
+            return packItems(items, originalOrder, *plan, fitCache, context, true);
+        };
+        auto separate =
+            retryProjections && family.choices.size() > 1 && format == DrawingPaperFormat::A4
+                ? fitOnSeparateSheets(items, *plan, context)
+                : std::nullopt;
+        context.checkpoint();
+        if (separate) {
+            bool preferred = false;
+            try {
+                // Give denser layouts a chance while a complete A4 result is available.
+                context.retentionBudget =
+                    layoutTrialBudget(context, std::chrono::seconds(2), 32768);
+                const auto restore = qScopeGuard([&] { context.retentionBudget.reset(); });
+                preferred = !preferredLayout();
+            } catch (const drawing::LayoutContext::RetentionLimit &) {
+            }
+            context.checkpoint();
+            if (!preferred) {
+                plan->views = std::move(separate->views);
+                plan->pages = separate->pages;
+            }
+        } else if (const auto failure = preferredLayout()) {
             throw std::runtime_error(failure->reason);
+        }
     }
     improveTubeProjectionScale(*plan, family, items, originalOrder, fitCache, context);
     if (iso)

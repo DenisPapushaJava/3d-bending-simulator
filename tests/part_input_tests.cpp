@@ -21,6 +21,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QSettings>
+#include <QSpinBox>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QToolButton>
@@ -143,12 +144,17 @@ void draftTests() {
     auto *d = open("detected.step");
     auto *material = d->findChild<QComboBox *>("sheetMaterial");
     auto *thickness = d->findChild<QDoubleSpinBox *>("partThickness");
-    check(material->currentIndex() == 0 && thickness->value() == 6. &&
+    auto *quantity = d->findChild<QSpinBox *>("partQuantity");
+    check(material->currentIndex() == 0 && thickness->value() == 6. && quantity &&
+              quantity->value() == 0 && c.session().partQuantity() == 0 &&
               !button(d, "partInputContinue")->isEnabled(),
           "Initial data defaults were invented");
     check(d->findChild<QLabel *>("partThicknessOrigin")->text() == QStringLiteral("Из модели"),
           "Detected origin missing");
     material->setCurrentIndex(1);
+    const auto steelGrade = QStringLiteral("09Г2С");
+    auto *grade = d->findChild<QComboBox *>("partMaterialGrade");
+    grade->setCurrentIndex(grade->findData(steelGrade));
     auto *factor = d->findChild<QLineEdit *>("partUnfoldK");
     check(factor && !factor->text().isEmpty(), "Material did not fill the part coefficient");
     const auto defaultFactor = factor->text();
@@ -168,6 +174,7 @@ void draftTests() {
         "Conflict not shown inline");
     check(!c.session().modified(), "Draft edited session before acceptance");
     button(d, "partAutomaticThickness")->click();
+    quantity->setValue(20);
     const auto edit = c.session().editRevision();
     int notifications = 0;
     const auto connection =
@@ -176,20 +183,56 @@ void draftTests() {
     pump();
     QObject::disconnect(connection);
     check(notifications == 1 && c.session().editRevision() == edit + 1 &&
-              !c.session().manualThicknessMm() &&
+              c.session().partQuantity() == 20 && !c.session().manualThicknessMm() &&
+              c.session().partMaterialGrade() == steelGrade.toStdString() &&
               c.session().document()->metadata().thickness.thicknessMm == 6.00000004,
           "Acceptance lost precision, origin or atomicity");
     d = new ui::PartInputDialog(c, &owner);
     d->show();
-    d->findChild<QComboBox *>("sheetMaterial")->setCurrentIndex(3);
+    quantity = d->findChild<QSpinBox *>("partQuantity");
+    check(quantity && quantity->value() == 20, "Existing quantity was not restored in part inputs");
+    quantity->setValue(99);
+    auto *draftMaterial = d->findChild<QComboBox *>("sheetMaterial");
+    grade = d->findChild<QComboBox *>("partMaterialGrade");
+    check(grade->currentData().toString() == steelGrade, "Part inputs did not restore the grade");
+    draftMaterial->setCurrentIndex(2);
+    check(grade->currentIndex() == 0 && grade->findData(steelGrade) == -1 &&
+              grade->findData(QStringLiteral("AISI-304")) > 0,
+          "Changing the category retained the previous grade");
+    grade->setCurrentIndex(grade->findData(QStringLiteral("AISI-304")));
     d->findChild<QDoubleSpinBox *>("partThickness")->setValue(6.000001);
     QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
     QApplication::sendEvent(d, &escape);
     pump();
     check(c.session().editRevision() == edit + 1 && !c.session().manualThicknessMm() &&
+              c.session().partQuantity() == 20 &&
+              c.session().partMaterialGrade() == steelGrade.toStdString() &&
               c.session().unfoldSettings().material == core::SheetMaterial::MildSteel,
           "Cancel leaked draft values");
+    d = new ui::PartInputDialog(c, &owner);
+    d->show();
+    quantity = d->findChild<QSpinBox *>("partQuantity");
+    check(c.setPartQuantity(c.session().revision(), 35), "Cannot update the shared quantity");
+    wait([&] { return quantity->value() == 35; });
+    button(d, "partInputContinue")->click();
+    pump();
+    check(c.session().partQuantity() == 35 && c.session().editRevision() == edit + 1,
+          "Unchanged part inputs overwrote the current quantity");
+    d = new ui::PartInputDialog(c, &owner);
+    d->show();
+    quantity = d->findChild<QSpinBox *>("partQuantity");
+    quantity->findChild<QLineEdit *>()->clear();
+    button(d, "partInputContinue")->click();
+    pump();
+    check(c.session().partQuantity() == 0 && c.session().editRevision() == edit + 1,
+          "Clearing quantity must commit without a geometry edit");
+    check(c.setPartQuantity(c.session().revision(), 9),
+          "Cannot set quantity before opening new STEP");
     d = open("local.step");
+    check(c.session().partQuantity() == 0 &&
+              d->findChild<QSpinBox *>("partQuantity")->value() == 0 &&
+              c.session().partMaterialGrade().empty(),
+          "New STEP inherited the previous document's requisites");
     check(d->findChild<QLabel *>("partThicknessOrigin")->text() ==
               QStringLiteral("По измерениям в модели"),
           "Local measurement source missing");
