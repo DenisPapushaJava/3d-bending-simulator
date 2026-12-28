@@ -242,6 +242,13 @@ std::optional<double> largerWithdrawal(const CadPreview &preview, std::size_t ho
                                        const core::BackgaugeSetup &setup,
                                        const TopoDS_Shape &prototype, double tolerance,
                                        std::stop_token stop) {
+    double limit = std::min(core::maximumBackgaugeRetractionMm, setup.xMaxMm - placement.xMm);
+    // Reconstructing the endpoint can round past the configured X limit.
+    if (placement.xMm + limit > setup.xMaxMm)
+        limit = std::nextafter(limit, 0.);
+    if (limit <= setup.retractMm)
+        return {};
+
     const auto bodies = fingers(placement, setup, prototype);
     const auto left = conservativeGeometryBounds(bodies[0].shape, tolerance);
     const auto right = conservativeGeometryBounds(bodies[1].shape, tolerance);
@@ -274,10 +281,10 @@ std::optional<double> largerWithdrawal(const CadPreview &preview, std::size_t ho
         if (!hasRegions && !consider(frame.shape))
             return {};
     }
-    const double limit = std::min(core::maximumBackgaugeRetractionMm, setup.xMaxMm - placement.xMm);
-    if (distance <= setup.retractMm || distance > limit || placement.xMm + distance > setup.xMaxMm)
+    if (distance <= setup.retractMm)
         return {};
-    return distance;
+    // Conservative bounds may overestimate travel. The caller checks the capped sweep.
+    return std::min(distance, limit);
 }
 bool clearWithdrawalSweep(const PreviewFrame &hold, const core::BackgaugePlacement &placement,
                           const core::BackgaugeSetup &setup, double distance, double tolerance,
@@ -511,7 +518,10 @@ void prepareBackgauge(CadPreview &preview, double tolerance, std::stop_token sto
     const auto prototype = candidates.empty() ? TopoDS_Shape{} : fingerBody(setup.fingerWidthMm);
     std::size_t hold = 0;
     bool movement = preview.frames.size() > 1 && setup.retractMm > 0;
-    if (movement && preview.motion) {
+    const bool usesPressStates = preview.motion.has_value() || preview.draft;
+    const bool hasCompleteStates =
+        usesPressStates && preview.states.size() == preview.frames.size();
+    if (movement && usesPressStates) {
         const auto it =
             std::find_if(preview.states.begin(), preview.states.end(), [](const auto &s) {
                 return s.phase == simulation::PressPhase::Bending &&
@@ -519,7 +529,7 @@ void prepareBackgauge(CadPreview &preview, double tolerance, std::stop_token sto
             });
         // A diagnostic prefix can end before the punch touches. Do not withdraw
         // an unheld sheet merely to complete that prefix.
-        movement = it != preview.states.end();
+        movement = hasCompleteStates && it != preview.states.end();
         if (movement)
             hold = static_cast<std::size_t>(it - preview.states.begin());
     }
@@ -579,7 +589,7 @@ void prepareBackgauge(CadPreview &preview, double tolerance, std::stop_token sto
             chosen = std::move(trial);
             break;
         }
-        if (!retry && movement && preview.motion) {
+        if (!retry && movement && hasCompleteStates) {
             const auto source = poses[trial.prefix].source;
             const auto &state = preview.states[source];
             if (source > hold && state.phase == simulation::PressPhase::Bending &&

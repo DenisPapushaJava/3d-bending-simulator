@@ -29,6 +29,13 @@ int main() {
         invalid = s;
         invalid.retractMm = -1;
         require(!validBackgaugeSetup(invalid), "Negative withdrawal accepted");
+        auto longWithdrawal = s;
+        longWithdrawal.retractMm = maximumBackgaugeRetractionMm;
+        require(validBackgaugeSetup(longWithdrawal), "Extended withdrawal limit rejected");
+        longWithdrawal.retractMm =
+            std::nextafter(maximumBackgaugeRetractionMm, std::numeric_limits<double>::infinity());
+        require(!validBackgaugeSetup(longWithdrawal),
+                "Withdrawal above the software limit accepted");
         std::vector<GaugeContactPatch> patches;
         rectangle(patches, 80, 0, 2, 0, 300);
         auto candidates = backgaugeCandidates(patches, s, 2, 150);

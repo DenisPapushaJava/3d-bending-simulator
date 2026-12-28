@@ -4962,6 +4962,7 @@ int main(int argc, char **argv) {
                       .contains(QStringLiteral("Неактуальная")),
                   "Stale flat accepted by viewer");
             check(viewer->endBendPreview().isEmpty(), "Return to source failed");
+            viewer->setDimensionsVisible(true);
             viewer->highlightFaces({}, revision);
             if (const auto path = qEnvironmentVariable("BENDING_FLAT_SNAPSHOT"); !path.isEmpty()) {
                 viewer->setOrientation(viewer::ViewerWidget::Orientation::Isometric);

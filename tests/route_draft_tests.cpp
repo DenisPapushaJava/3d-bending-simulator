@@ -1,3 +1,5 @@
+#include "Backgauge.h"
+#include "CadPreview.h"
 #include "RouteDraftGeometry.h"
 #include "SheetGeometry.h"
 #include "ToolFixtures.h"
@@ -11,6 +13,8 @@
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepGProp.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
@@ -29,6 +33,55 @@ namespace {
 void require(bool v, const char *why) {
     if (!v)
         throw std::runtime_error(why);
+}
+void checkLimitedGaugeWithdrawal() {
+    // At this X limit the subtraction and addition round towards a position past the limit.
+    constexpr double limit = 220.02;
+    constexpr double tolerance = 1.e-5;
+    const auto held = BRepPrimAPI_MakeBox(gp_Pnt(-30, .2, 0), gp_Pnt(94.53, 2.2, 300)).Shape();
+    BRepMesh_IncrementalMesh mesh(held, .1);
+    require(mesh.IsDone(), "Cannot mesh backgauge contact fixture");
+    gp_Trsf shift;
+    shift.SetTranslation(gp_Vec(140.47, 0, 0));
+    const auto formed = held.Moved(TopLoc_Location(shift));
+    const auto tool = BRepPrimAPI_MakeBox(gp_Pnt(-100, 0, 0), 10, 10, 300).Shape();
+    const auto checkedAt = [&](double maxX) {
+        cad::CadPreview preview;
+        preview.draft = true;
+        preview.geometry.thicknessMm = 2;
+        core::PressTools tools{16, 1, 1, 1, 300, 10};
+        auto &gauge = tools.backgauge.emplace();
+        gauge.xMaxMm = maxX;
+        gauge.rMinMm = -10.5;
+        gauge.rMaxMm = -10.3;
+        preview.setup = simulation::FlatToolSetup{tools, 0, 0, 0, 0, 0};
+        preview.frames.resize(2);
+        preview.frames[0].regions[0] = held;
+        preview.frames[0].shape = held;
+        preview.frames[1].shape = formed;
+        for (auto &frame : preview.frames)
+            frame.tools = {tool, tool};
+        preview.states.resize(2);
+        preview.states[0].phase = preview.states[1].phase = simulation::PressPhase::Bending;
+        preview.states[1].section.angleRadians = .5;
+        cad::prepareBackgauge(preview, tolerance, {});
+        return preview;
+    };
+    const auto limited = checkedAt(limit);
+    const auto *accepted = limited.backgauge();
+    require(accepted && accepted->status == BackgaugeStatus::Checked && accepted->placement &&
+                accepted->appliedRetractionMm > accepted->setup.retractMm &&
+                accepted->placement->xMm + accepted->appliedRetractionMm <= limit &&
+                accepted->placement->xMm + accepted->appliedRetractionMm > limit - tolerance &&
+                accepted->checkedPositions == limited.frameCount() &&
+                !limited.machineCollisionAtFrame(limited.frameCount() - 1),
+            "A clear withdrawal at the X limit was rejected");
+    const auto tooShort = checkedAt(190);
+    const auto *blocked = tooShort.backgauge();
+    require(blocked && blocked->status == BackgaugeStatus::Collision &&
+                blocked->appliedRetractionMm == blocked->setup.retractMm &&
+                tooShort.machineCollisionAtFrame(tooShort.frameCount() - 1),
+            "The X limit hid a backgauge collision");
 }
 double volume(const TopoDS_Shape &s) {
     GProp_GProps p;
@@ -118,6 +171,7 @@ int main(int argc, char **argv) {
         ("draft-route-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
+        checkLimitedGaugeWithdrawal();
         std::filesystem::create_directories(folder);
         const bool sample = argc > 1;
         const auto file = sample ? std::filesystem::path(argv[1]) : folder / "source.step";

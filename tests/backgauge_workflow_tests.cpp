@@ -274,6 +274,32 @@ int main(int argc, char **argv) {
                 "Manual transition omitted backgauge");
         raisedEdge(*std::get<application::BendRoutePtr>(planned)->steps.front().preview);
         raisedEdge(*std::get<application::RouteDraftPtr>(manual)->visual);
+
+        auto shortDraftPair = pair;
+        shortDraftPair.backgauge->retractMm = .005;
+        const auto shortDraftDoc = document(temp.path() + "/draft-gauge.step", 40, 3, 2);
+        const auto &shortDraftBend = shortDraftDoc->metadata().bendAnalysis.bends.front();
+        const application::RouteDraftRequest shortDraftRequest{
+            {{"B01",
+              0,
+              {shortDraftBend.angleRadians, shortDraftBend.innerRadiusMm},
+              core::toolParameters(shortDraftPair),
+              shortDraftPair}},
+            1,
+            true,
+            std::nullopt};
+        const auto shortDraft = builder->buildRouteDraft(shortDraftDoc, shortDraftRequest, {});
+        require(std::holds_alternative<application::RouteDraftPtr>(shortDraft),
+                "Draft with short withdrawal unavailable");
+        const auto &shortVisual = *std::get<application::RouteDraftPtr>(shortDraft)->visual;
+        const auto *shortDraftGauge = shortVisual.backgauge();
+        require(shortVisual.unverifiedDraft() && !shortVisual.pressMotion() && shortDraftGauge &&
+                    shortDraftGauge->status == application::BackgaugeStatus::Checked &&
+                    shortDraftGauge->addedRetractionPositions == 4 &&
+                    shortDraftGauge->checkedPositions == shortVisual.frameCount() &&
+                    shortDraftGauge->setup == *shortDraftPair.backgauge &&
+                    shortDraftGauge->appliedRetractionMm > shortDraftGauge->setup.retractMm,
+                "Draft failed to recover from a forming collision with a backgauge finger");
         const auto starter = project::readStarterToolCatalog();
         require(std::holds_alternative<core::ToolCatalog>(starter), "Starter tools unavailable");
         const auto &catalog = std::get<core::ToolCatalog>(starter);
