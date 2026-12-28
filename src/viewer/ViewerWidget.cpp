@@ -608,8 +608,10 @@ class OcctCanvas final : public QWidget {
         setBendPlacement(false);
         finishReposition();
         const bool sameSource = document && document == document_ && revision == revision_;
+        const bool keepViewSettings = sameSource || keepPartViews;
+        const bool showModelDimensions = keepViewSettings && modelDimensionsVisible_;
         const bool wasDerived = preview_ || flat_;
-        if (sameSource || keepPartViews)
+        if (keepViewSettings)
             rememberSceneCamera();
         else
             sceneCameras_ = {};
@@ -646,7 +648,7 @@ class OcctCanvas final : public QWidget {
                                   displayStyle_ == DisplayStyle::Wireframe ? AIS_WireFrame
                                                                            : AIS_Shaded,
                                   AIS_Shape::SelectionMode(TopAbs_FACE), false);
-                if (dimensionsVisible_)
+                if (showModelDimensions)
                     context_->Activate(candidate, AIS_Shape::SelectionMode(TopAbs_EDGE), false);
                 if (!presentation_.IsNull()) {
                     context_->Remove(presentation_, false);
@@ -655,7 +657,7 @@ class OcctCanvas final : public QWidget {
                 removeDimensions();
                 if (!restoreSceneCamera(CameraSpace::Cad)) {
                     view_->SetProj(V3d_XposYnegZpos);
-                    view_->FitAll(dimensionsVisible_ ? 0.3 : 0.1, false);
+                    view_->FitAll(showModelDimensions ? 0.3 : 0.1, false);
                 }
                 view_->ZFitAll();
                 context_->ClearSelected(false);
@@ -684,6 +686,10 @@ class OcctCanvas final : public QWidget {
             measurements_ = cad::OcctDocumentAccess::measurements(*native);
         document_ = std::move(document);
         revision_ = revision;
+        if (!keepViewSettings) {
+            modelDimensionsVisible_ = false;
+            flatDimensionsVisible_ = true;
+        }
         diagnostic_ = diagnostic;
         sourceOrientation_ = std::move(orientation);
         if (!sameSource)
@@ -880,7 +886,7 @@ class OcctCanvas final : public QWidget {
                     }
                     fitPreview(*preview, index, preview->toolSetup() != nullptr);
                 }
-                if (!dimensionsVisible_) {
+                if (!modelDimensionsVisible_) {
                     view_->Redraw();
                 }
             } catch (const Standard_Failure &error) {
@@ -970,7 +976,7 @@ class OcctCanvas final : public QWidget {
                 context_->ClearSelected(false);
                 if (entering && !restoreSceneCamera(CameraSpace::Flat)) {
                     view_->SetProj(V3d_Zpos);
-                    view_->FitAll(.25, false);
+                    view_->FitAll(flatDimensionsVisible_ ? .3 : .25, false);
                 }
                 view_->ZFitAll();
             } catch (const Standard_Failure &e) {
@@ -1028,6 +1034,8 @@ class OcctCanvas final : public QWidget {
         flat_.reset();
         revision_ = revision;
         sceneCameras_ = {};
+        modelDimensionsVisible_ = false;
+        flatDimensionsVisible_ = true;
         diagnostic_ = false;
         updateDimensionButton();
         refreshOrientation();
@@ -1041,20 +1049,20 @@ class OcctCanvas final : public QWidget {
         setHighlights(highlights_, revision_);
     }
     bool dimensionsVisible() const {
-        return dimensionsVisible_;
+        return flat_ ? flatDimensionsVisible_ : modelDimensionsVisible_;
     }
     void setDimensionDecimals(int decimals) {
         if (dimensionDecimals_ == decimals)
             return;
         dimensionDecimals_ = decimals;
-        if (dimensionsVisible_)
+        if (dimensionsVisible())
             refreshDimensions();
     }
     void setDimensionsVisible(bool visible) {
-        if (dimensionsVisible_ == visible) {
+        auto &viewPreference = flat_ ? flatDimensionsVisible_ : modelDimensionsVisible_;
+        if (viewPreference == visible)
             return;
-        }
-        dimensionsVisible_ = visible;
+        viewPreference = visible;
         guarded([&] {
             if (!preview_ && !flat_ && !presentation_.IsNull()) {
                 if (visible)
@@ -1063,11 +1071,10 @@ class OcctCanvas final : public QWidget {
                     context_->Deactivate(presentation_, AIS_Shape::SelectionMode(TopAbs_EDGE));
             }
         });
-        dimensionsAction_->setChecked(visible);
-        refreshDimensions();
-        if (visible) {
+        if (visible && ready_ && !shape_.IsNull())
             fitAll();
-        }
+        else
+            refreshDimensions();
     }
     void highlightFaces(const std::vector<std::size_t> &indices, quint64 revision) {
         if (revision == revision_)
@@ -1224,7 +1231,7 @@ class OcctCanvas final : public QWidget {
             if (preview_) {
                 fitPreview(*preview_, previewFrame_, false);
             } else {
-                view_->FitAll(dimensionsVisible_ ? 0.3 : 0.1, false);
+                view_->FitAll(dimensionsVisible() ? 0.3 : 0.1, false);
             }
             view_->ZFitAll();
             refreshDimensions();
@@ -1428,7 +1435,7 @@ class OcctCanvas final : public QWidget {
                 } else if (flat_) {
                     const auto *measures = flat_->info().measurements.get();
                     auto feature =
-                        dimensionsVisible_ && measures &&
+                        dimensionsVisible() && measures &&
                                 std::abs(view_->Camera()->Direction().Z()) >= .15
                             ? flatMeasurementAt(*measures, dimensionLayout(), lastPosition_)
                             : MeasurementSelection{};
@@ -1467,7 +1474,7 @@ class OcctCanvas final : public QWidget {
                         const auto shape = context_->SelectedShape();
                         if (shape.ShapeType() == TopAbs_FACE)
                             face = faces_.FindIndex(shape);
-                        if (dimensionsVisible_ && measurements_) {
+                        if (dimensionsVisible() && measurements_) {
                             const auto edge = edges_.FindIndex(shape);
                             MeasurementSelection selected{
                                 face > 0 ? MeasurementKind::Face : MeasurementKind::Edge,
@@ -1504,7 +1511,7 @@ class OcctCanvas final : public QWidget {
                             }
                         }
                     }
-                    if (dimensionsVisible_) {
+                    if (dimensionsVisible()) {
                         selectMeasurement({});
                         return;
                     }
@@ -1606,7 +1613,7 @@ class OcctCanvas final : public QWidget {
         if (event->key() == Qt::Key_Escape && directPlacementPress_) {
             cancelDirectPlacementDrag();
             event->accept();
-        } else if (event->key() == Qt::Key_Escape && dimensionsVisible_ && !preview_) {
+        } else if (event->key() == Qt::Key_Escape && dimensionsVisible() && !preview_) {
             selectMeasurement({});
             event->accept();
         } else if (event->key() == Qt::Key_F) {
@@ -1719,6 +1726,7 @@ class OcctCanvas final : public QWidget {
         }
         updateNavigationCube();
         dimensionsAction_->setEnabled(ready_ && document_ != nullptr);
+        dimensionsAction_->setChecked(dimensionsVisible());
         const auto description =
             dimensions_.labels.join(QStringLiteral("\n")) +
             (dimensions_.crowded
@@ -1743,7 +1751,7 @@ class OcctCanvas final : public QWidget {
             dimensionsNotice_->move(12, topLeftOverlay_ && topLeftOverlay_->isVisible()
                                             ? topLeftOverlay_->geometry().bottom() + 8
                                             : 12);
-            dimensionsNotice_->setVisible(dimensionsVisible_ && document_ && dimensions_.crowded);
+            dimensionsNotice_->setVisible(dimensionsVisible() && document_ && dimensions_.crowded);
             dimensionsNotice_->raise();
         }
     }
@@ -1833,7 +1841,7 @@ class OcctCanvas final : public QWidget {
         }
         updateFlatBendSide();
         context_->Redisplay(presentation_, false);
-        if (!dimensionsVisible_)
+        if (!dimensionsVisible())
             view_->Redraw();
     }
     bool updateFlatBendSide() {
@@ -1895,16 +1903,16 @@ class OcctCanvas final : public QWidget {
             if (updateFlatBendSide())
                 context_->Redisplay(presentation_, false);
             positionPlacementHandle();
-            if (refreshPreviewBendLabels() && !dimensionsVisible_)
+            if (refreshPreviewBendLabels() && !dimensionsVisible())
                 view_->Redraw();
         });
-        if (!dimensionsVisible_ && dimensions_.objects.empty()) {
+        if (!dimensionsVisible() && dimensions_.objects.empty()) {
             updateDimensionButton();
             return;
         }
         guarded([&] {
             removeDimensions();
-            if (dimensionsVisible_ && document_ && !reposition_ && !editingPlacement_) {
+            if (dimensionsVisible() && document_ && !reposition_ && !editingPlacement_) {
                 const auto layout = dimensionLayout();
                 dimensions_ =
                     flat_
@@ -1961,7 +1969,7 @@ class OcctCanvas final : public QWidget {
         if (includeMachine && machineVisibleAction_->isChecked())
             for (const auto &component : cad::OcctPreviewAccess::frame(preview, index).machine)
                 BRepBndLib::Add(component.shape, box);
-        view_->FitAll(box, dimensionsVisible_ ? 0.3 : 0.1, false);
+        view_->FitAll(box, modelDimensionsVisible_ ? 0.3 : 0.1, false);
         reserveTransportSpace();
         view_->ZFitAll();
     }
@@ -2149,7 +2157,8 @@ class OcctCanvas final : public QWidget {
     Handle(AIS_Shape) support_;
     FaceHighlights highlights_;
     bool cutoutsVisible_ = true;
-    bool dimensionsVisible_ = false;
+    bool modelDimensionsVisible_ = false;
+    bool flatDimensionsVisible_ = true;
     int dimensionDecimals_ = application::defaultDimensionDecimalPlaces;
     QToolButton *dimensionsButton_ = nullptr;
     QAction *dimensionsAction_ = nullptr;

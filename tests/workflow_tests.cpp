@@ -1,5 +1,6 @@
 #include "ToolFixtures.h"
 #include "bending/cad/BendingDrawingBuilder.h"
+#include "bending/cad/FlatPatternBuilder.h"
 #include "bending/cad/Kernel.h"
 #include "bending/cad/SingleBendPreviewBuilder.h"
 #include "bending/project/ProjectFiles.h"
@@ -1924,6 +1925,53 @@ void testViewportControls(bool graphics) {
         QApplication::processEvents();
         require(canvas->rect().contains(controls->geometry()),
                 "Viewport controls escaped after resize");
+
+        auto *dimensions = viewer->findChild<QToolButton *>("showDimensions");
+        auto *modelButton = window.findChild<QPushButton *>("showPartModel");
+        auto *flatButton = window.findChild<QPushButton *>("showFlatPattern");
+        require(dimensions && modelButton && flatButton, "Missing view or dimensions control");
+        const auto checkDimensions = [&](bool visible, const char *why) {
+            require(viewer->dimensionsVisible() == visible && dimensions->isChecked() == visible,
+                    why);
+        };
+        checkDimensions(false, "New model showed dimensions");
+        window.setFlatPatternBuilder(std::make_shared<cad::FlatPatternBuilder>());
+        require(controller.setUnfoldSettings({core::SheetMaterial::MildSteel, .5, 1}),
+                "Cannot set inputs for the flat view");
+        const auto flatEditRevision = controller.session().editRevision();
+        flatButton->click();
+        waitUntil(finished);
+        const auto flat = controller.flatPattern();
+        require(flat != nullptr && flatButton->isChecked(), "Cannot show the flat view");
+        checkDimensions(true, "Default flat dimensions are hidden");
+        modelButton->click();
+        checkDimensions(false, "Flat dimensions leaked into the source view");
+        flatButton->click();
+        checkDimensions(true, "Flat dimensions were lost on return");
+        dimensions->click();
+        modelButton->click();
+        checkDimensions(false, "Hiding flat dimensions changed the source view");
+        window.activateWindow();
+        canvas->setFocus();
+        waitUntil([&] { return window.isActiveWindow(); });
+        QKeyEvent shortcut(QEvent::KeyPress, Qt::Key_D, Qt::ControlModifier);
+        QApplication::sendEvent(canvas, &shortcut);
+        checkDimensions(true, "Ctrl+D did not show the source dimensions");
+        require(dimensions->accessibleDescription().contains(QStringLiteral("\nX ")),
+                "Source dimension annotations were not placed");
+        flatButton->click();
+        checkDimensions(false, "Showing model dimensions overrode hidden flat dimensions");
+        modelButton->click();
+        checkDimensions(true, "Explicit model dimension choice was lost");
+        flatButton->click();
+        dimensions->click();
+        checkDimensions(true, "Flat dimensions did not follow the dimensions button");
+        require(dimensions->accessibleDescription().contains(QStringLiteral("\nШирина ")),
+                "Flat dimension annotations were not placed");
+        require(controller.flatPattern() == flat && !controller.hasWork() &&
+                    controller.session().editRevision() == flatEditRevision,
+                "Dimension visibility recomputed a flat pattern or edited the project");
+        modelButton->click();
     }
     controller.setManualThickness(5);
     require(controller.session().modified(), "Close fixture has no unsaved changes");

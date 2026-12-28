@@ -1531,10 +1531,8 @@ class MainWindow::Impl {
             QString displayError;
             if (displayedFlat != flat) {
                 displayError = viewer->presentFlatPattern(flat, s.revision());
-                if (displayError.isEmpty()) {
+                if (displayError.isEmpty())
                     displayedFlat = flat;
-                    viewer->setDimensionsVisible(true);
-                }
             }
             const auto &statusFlat = displayedFlat ? displayedFlat : flat;
             const auto &info = statusFlat->info();
